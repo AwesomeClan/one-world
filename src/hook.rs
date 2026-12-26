@@ -561,7 +561,11 @@ const WEAR_PART: usize = 0x269_0870;
 /// base when `how` says so.
 const SET_LOOSE: usize = 0x53F_8770;
 /// Script functions: how fast something moves; push it, spin it.
-const PUSH_OF: usize = 0x3C0_A880;
+/// How fast the body of something moves: `fn(its physics, out)`.
+const PUSH_OF: usize = 0x4E4_0A00;
+/// What stands first in something the game is still making or already taking
+/// apart. It is in the game's list, but none of its functions work.
+const BARE: usize = 0x66C_7160;
 const PUSH: usize = 0x3C1_4F10;
 const SPIN: usize = 0x3C1_2E90;
 /// What scripts change about the map, in the order of `map`.
@@ -1292,8 +1296,8 @@ const EXPECTED: [(usize, &[u8]); 323] = [
     (
         PUSH_OF,
         &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
-            0x78, 0x4f,
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0xf8,
         ],
     ),
     (
@@ -3399,6 +3403,15 @@ pub unsafe fn switch(name: u32) {
 /// What scripts know a person by. Stays safe to use when they are gone.
 pub type Handle = [u64; 2];
 
+/// Whether the game is neither still making this nor already taking it apart.
+///
+/// # Safety
+/// `thing` is in one of the game's lists. See `set_clock`.
+pub unsafe fn is_intact(thing: *const u8) -> bool {
+    let functions = unsafe { thing.cast::<usize>().read_volatile() };
+    functions != BASE.load(Ordering::Acquire) + BARE
+}
+
 /// Whether something has a handle already, as all have that a script uses.
 ///
 /// # Safety
@@ -3407,6 +3420,9 @@ pub unsafe fn has_handle(thing: *const u8) -> bool {
     type Find = unsafe extern "system" fn(*const u8, u32) -> *const u8;
     unsafe {
         let _lock = ScriptLock::take();
+        if !is_intact(thing) {
+            return false;
+        }
         let kind = ((BASE.load(Ordering::Acquire) + NAME) as *const u32).read();
         let name = game::<Find>(SCRIPT_PART)(thing.add(EXTRAS), kind);
         !name.is_null() && name.add(8).cast::<usize>().read() != 0
@@ -3428,7 +3444,8 @@ pub unsafe fn handles_left() -> u32 {
     }
 }
 
-/// Zeros when there are nearly no more, which the game takes for nobody.
+/// Zeros when there are nearly no more, which the game takes for nobody, and
+/// for something that is being taken apart.
 ///
 /// # Safety
 /// `person` is a living person. See `set_clock`.
@@ -3439,6 +3456,9 @@ pub unsafe fn handle(person: *const u8) -> Handle {
             return out;
         }
         let _lock = ScriptLock::take();
+        if !is_intact(person) {
+            return out;
+        }
         game::<unsafe extern "system" fn(*const u8, *mut Handle, u32)>(HANDLE)(person, &mut out, 2);
     }
     out
@@ -3531,6 +3551,14 @@ pub unsafe fn draw(drawable: *const u8, flags: u8) {
         }
         game::<Step>(COPY)(drawable, flags);
     }
+}
+
+/// The skeleton `COPY` writes, which is the one that is drawn.
+///
+/// # Safety
+/// `drawable` is what the game passed and not null.
+pub unsafe fn picture(drawable: *const u8) -> *const u8 {
+    unsafe { drawable.add(0x110).cast::<*const u8>().read() }
 }
 
 /// The skeleton `COPY` reads.
@@ -4813,7 +4841,8 @@ pub unsafe fn everyone(kind: usize) -> Vec<(u32, *const u8)> {
             .filter_map(|at| {
                 let used = list.used(at)?;
                 let number = at | (kind as u32) << 17 | used << 22;
-                Some((number, list.first.add(at as usize * list.size)))
+                let one = list.first.add(at as usize * list.size);
+                is_intact(one).then_some((number, one))
             })
             .collect()
     }
@@ -8011,6 +8040,8 @@ pub struct Loose {
     pub off: u64,
     /// The parts that still hang on it but are damaged.
     pub worn: u64,
+    /// The physics have it. Nothing without a body stands or falls.
+    pub solid: bool,
     /// It stands on its base and falls only when that gives way.
     pub rooted: bool,
     /// It moves by itself now.
@@ -8032,6 +8063,7 @@ pub unsafe fn loose_things(place: [f32; 3], reach: f32) -> Vec<Loose> {
             matrix,
             off: parts_off(at).unwrap_or(0),
             worn: parts_worn(at),
+            solid: body_of(at).is_some(),
             rooted: rooted(at),
             active: body_of(at).is_some_and(|b| b.add(BODY_STATE).read() == MOVES),
             piece: at.add(0xB0).cast::<u32>().read() & CAME_OFF != 0,
@@ -8234,13 +8266,29 @@ unsafe fn rooted(thing: *const u8) -> bool {
     }
 }
 
-/// Metres a second.
+/// Metres a second, none for something without a body. Not by the script
+/// function: that one asks the thing what it is, and what is being taken apart
+/// has no answer to that.
 ///
 /// # Safety
-/// See `set_clock`.
-pub unsafe fn push_of([a, b]: Handle) -> [f32; 3] {
-    let back = unsafe { call_wide(PUSH_OF, &mut [a, b, 0]) };
-    [back[0] as u32, (back[0] >> 32) as u32, back[1] as u32].map(f32::from_bits)
+/// `thing` is in one of the game's lists. See `set_clock`.
+pub unsafe fn push_of(thing: *const u8) -> [f32; 3] {
+    #[repr(C, align(16))]
+    struct Push([f32; 4]);
+    type Physics = unsafe extern "system" fn(u32) -> *const u8;
+    type Fast = unsafe extern "system" fn(*const u8, *mut Push);
+    let mut push = Push([0.0; 4]);
+    unsafe {
+        let _lock = ScriptLock::take();
+        if is_intact(thing) && body_of(thing).is_some() {
+            let physics = game::<Physics>(PHYSICS)(thing.add(0x9C).cast::<u32>().read());
+            if !physics.is_null() {
+                game::<Fast>(PUSH_OF)(physics, &mut push);
+            }
+        }
+    }
+    let [x, y, z, _] = push.0;
+    [x, y, z]
 }
 
 /// Something flies as it does in the other game, off its base if need be.

@@ -185,6 +185,10 @@ struct Counts {
     /// The same for people of the street, and those without a pose.
     passers: u32,
     passers_not: u32,
+    /// Bones of clothes that the game's copy for the picture left out: those of
+    /// the friend in the last frame, and all of the street's people.
+    left_out: usize,
+    passers_left_out: u32,
     other_body: u32,
     errors: u32,
 }
@@ -195,6 +199,8 @@ struct State {
     player: Option<([f32; 3], Instant)>,
     /// The player as drawn last, not sent yet: place, heading, pose.
     drawn: Option<([f32; 3], f32, Source)>,
+    /// That one has no clothes as they are drawn yet.
+    undressed: bool,
     played: u32,
     clock: u32,
     /// Our car and seat, for the friend.
@@ -310,12 +316,66 @@ unsafe fn heading_of(entity: *const u8) -> f32 {
 
 /// In place of the game's function: one entity, about to be drawn.
 unsafe extern "system" fn drawn(drawable: *const u8, flags: u8) {
-    if !drawable.is_null()
-        && std::panic::catch_unwind(|| hook::busy(|| unsafe { look(drawable) })).is_err()
-    {
-        failed();
+    let own = |step: unsafe fn(*const u8)| {
+        if !drawable.is_null()
+            && std::panic::catch_unwind(|| hook::busy(|| unsafe { step(drawable) })).is_err()
+        {
+            failed();
+        }
+    };
+    own(look);
+    unsafe { hook::draw(drawable, flags) };
+    own(dress);
+}
+
+/// After the game's copy for the picture: it leaves out some bones of clothes.
+/// Those are put where we want them, and read where they are for our own.
+unsafe fn dress(drawable: *const u8) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
     }
-    unsafe { hook::draw(drawable, flags) }
+    let mut guard = state();
+    let st = guard.get_or_insert_default();
+    let (at, picture) = unsafe { (hook::skeleton(drawable), hook::picture(drawable)) };
+    if at == picture {
+        return;
+    }
+    let both = unsafe { Skeleton::read(at).zip(Skeleton::read(picture)) };
+    let Some((skel, picture)) = both else {
+        return;
+    };
+    // The skeleton points at the matrix inside its entity.
+    let Some(id) = (unsafe { person_id(skel.parent.sub(0x40)) }) else {
+        return;
+    };
+    let player = unsafe { hook::is_player(id) };
+    if player && std::mem::take(&mut st.undressed) {
+        if let Some((_, _, body)) = &mut st.drawn {
+            unsafe { skeleton::as_drawn(&skel, &mut body.pose, &picture) };
+        }
+        return;
+    }
+    if !player && st.actor == Some(id) {
+        if let Some(acted) = &mut st.acted {
+            unsafe { skeleton::as_drawn(&skel, &mut acted.body.pose, &picture) };
+        }
+        return;
+    }
+    let passer = st.street.get(&id).filter(|_| !player);
+    let posed = match passer {
+        Some(passer) => &passer.posed,
+        None if player => &st.acts_posed,
+        None => &st.posed,
+    };
+    let Some(posed) = posed.as_ref().filter(|p| p.skeleton == at as usize) else {
+        return;
+    };
+    let left_out = unsafe { skeleton::dress(&skel, &posed.written, &picture) };
+    if passer.is_some() {
+        st.counts.passers_left_out += left_out as u32;
+    } else if !player {
+        st.counts.left_out = left_out;
+    }
 }
 
 unsafe fn look(drawable: *const u8) {
@@ -361,6 +421,8 @@ unsafe fn look(drawable: *const u8) {
         if on && st.drawn.is_none() {
             let heading = unsafe { heading_of(entity) };
             st.drawn = Some((place, heading, unsafe { source_of(&skel) }));
+            // In a scene of the host's the picture shows another pose.
+            st.undressed = st.acts.is_none();
         }
         st.player = Some((place, Instant::now()));
         // Someone who became the player keeps the game's pose.
@@ -1724,8 +1786,8 @@ fn report(link: &Link, since: Duration) {
             c.posed, c.other_body, c.car_posed
         ));
         say(&format!(
-            "  their clothes: {} bones as over there, {} carried along",
-            c.worn.0, c.worn.1
+            "  their clothes: {} bones as over there, {} carried along, {} the game left out",
+            c.worn.0, c.worn.1, c.left_out
         ));
     }
     let (people, cars, removed) = with_street(|s| {
@@ -1734,8 +1796,8 @@ fn report(link: &Link, since: Duration) {
     });
     if people + cars > 0 || removed > 0 {
         say(&format!(
-            "  the host's street: {people} people, {cars} cars, {} times in their pose, {} not; {removed} of this game's own taken away",
-            c.passers, c.passers_not
+            "  the host's street: {people} people, {cars} cars, {} times in their pose, {} not, {} bones of clothes the game left out; {removed} of this game's own taken away",
+            c.passers, c.passers_not, c.passers_left_out
         ));
     }
     let fights = with_battle(|b| std::mem::take(&mut b.counts));

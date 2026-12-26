@@ -43,6 +43,16 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.11.2:
+
+- The game no longer crashes when a sign or something like it is knocked over while the
+  game is already removing it.
+- Shirts and other clothes stay on people who lie or lean. The game left out some of their
+  bones, so shirts stood upright next to the body.
+
+It connects to 0.11.1, but the clothes are only right when both of you have 0.11.2. Not
+tried in the real game yet.
+
 New in 0.11.1:
 
 - Dents: a car is made like your friend's once, then only new dents are put on it. 0.11.0
@@ -135,7 +145,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.11.1`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.11.2`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

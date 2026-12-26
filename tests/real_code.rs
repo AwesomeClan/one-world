@@ -2175,9 +2175,8 @@ static PARTS_WORN: Mutex<Vec<(usize, i64, f32)>> = Mutex::new(Vec::new());
 extern "system" fn wear_part(body: usize, group: i64, health: f32, _: u64, _: u32, _: u8) {
     PARTS_WORN.lock().unwrap().push((body, group, health));
 }
-extern "system" fn push_of(call: *const *mut u64) {
-    let [x, y] = [3.0f32, 4.0].map(|v| u64::from(v.to_bits()));
-    unsafe { (*call.add(1)).write(x | y << 32) };
+extern "system" fn push_of(_physics: *const u8, out: *mut [f32; 4]) {
+    unsafe { out.write([3.0, 4.0, 0.0, 0.0]) };
 }
 static PUSHES: Mutex<Vec<(u64, usize, f32)>> = Mutex::new(Vec::new());
 extern "system" fn set_push<const SPIN: usize>(call: *const *const u64) {
@@ -2667,7 +2666,7 @@ fn the_friend_goes_along() {
         (0x4C1_2D80, break_part as *const () as usize),
         (0x53F_8770, set_loose as *const () as usize),
         (0x269_0870, wear_part as *const () as usize),
-        (0x3C0_A880, push_of as *const () as usize),
+        (0x4E4_0A00, push_of as *const () as usize),
         (0x3C1_4F10, set_push::<0> as *const () as usize),
         (0x3C1_2E90, set_push::<1> as *const () as usize),
         (0x4DE_6230, fastened as *const () as usize),

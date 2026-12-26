@@ -662,6 +662,7 @@ fn sign(id: u32, x: f32) -> Loose {
         matrix: standing(x),
         off: 0,
         worn: 0,
+        solid: true,
         rooted: true,
         active: false,
         piece: false,

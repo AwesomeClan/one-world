@@ -239,7 +239,9 @@ impl Broken {
             known.worn = thing.worn;
             let before = std::mem::replace(&mut known.now, thing.matrix);
             let rests = !differs(&before, &thing.matrix, RESTS);
-            let uprooted = std::mem::replace(&mut known.rooted, thing.rooted) && !thing.rooted;
+            // The game takes the body first from what it removes.
+            let uprooted =
+                thing.solid && std::mem::replace(&mut known.rooted, thing.rooted) && !thing.rooted;
             let nudged = || {
                 let told = known.told.as_ref();
                 told.is_some_and(|told| differs(told, &thing.matrix, NUDGED))
@@ -404,7 +406,7 @@ impl Broken {
                 false => hook::entity_model(thing.at),
             }
         };
-        let push = |thing: &Loose| unsafe { hook::push_of(hook::handle(thing.at)) };
+        let push = |thing: &Loose| unsafe { hook::push_of(thing.at) };
         let events = self.look(&near, seconds, model, push);
         events.iter().for_each(|event| link.tell(event));
         let which = |id: u32| near.iter().find(|thing| thing.id == id);

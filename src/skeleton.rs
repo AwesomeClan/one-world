@@ -432,6 +432,57 @@ fn same_clothes(own: &[Piece], from: &[Piece]) -> Vec<Option<usize>> {
     out
 }
 
+/// Where each bone of the clothes is in both skeletons of a person, `to` first.
+unsafe fn worn_in_both(from: &Skeleton, to: &Skeleton) -> Vec<(usize, usize)> {
+    let (own, theirs) = unsafe { (from.layout(), to.layout()) };
+    let (own_slots, their_slots) = unsafe { (from.slots(), to.slots()) };
+    let same = same_clothes(&theirs.pieces, &own.pieces).into_iter();
+    same.enumerate()
+        .filter_map(|(more, same)| {
+            let to = slot_of(&their_slots, to.base_bones + more, to.n)?;
+            Some((to, slot_of(&own_slots, from.base_bones + same?, from.n)?))
+        })
+        .collect()
+}
+
+/// Puts the clothes of a person in `pose` into the skeleton that is drawn. The
+/// game's copy leaves out their bones that hang on nothing and that its own
+/// cloth does not move: a shirt stayed upright on somebody who lies. Says how
+/// many it had left out.
+///
+/// # Safety
+/// Both are alive, and `drawn` is written by nobody else meanwhile.
+pub unsafe fn dress(from: &Skeleton, pose: &[Bone], drawn: &Skeleton) -> usize {
+    if pose.len() != from.n {
+        return 0;
+    }
+    let mut left_out = 0;
+    for (to, own) in unsafe { worn_in_both(from, drawn) } {
+        let bone = unsafe { &mut *drawn.body.add(to) };
+        if !same(&[*bone], &[pose[own]]) {
+            *bone = pose[own];
+            left_out += 1;
+        }
+    }
+    left_out
+}
+
+/// The other way round: `pose` gets the clothes as they are drawn.
+///
+/// # Safety
+/// Both are alive.
+pub unsafe fn as_drawn(from: &Skeleton, pose: &mut [Bone], drawn: &Skeleton) {
+    if pose.len() != from.n {
+        return;
+    }
+    for (there, own) in unsafe { worn_in_both(from, drawn) } {
+        let bone = unsafe { drawn.body.add(there).read() };
+        if bone[..7].iter().all(|v| v.is_finite()) {
+            pose[own] = bone;
+        }
+    }
+}
+
 /// `own` in the pose of `from`, `None` when the bodies do not match.
 pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
     if own.base_bones != from.base_bones {
