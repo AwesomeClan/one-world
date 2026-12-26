@@ -68,6 +68,9 @@ const SET_CALM: usize = 0x4BD_5CB0;
 const HOURS: usize = 0x3CE_3130;
 const MINUTES: usize = 0x3CE_3120;
 const SECONDS: usize = 0x3CE_3100;
+/// `fn()`: sets up the game's saves, once, before it looks at any.
+const SAVES: usize = 0x28D_4690;
+const SAVES_CODE: [u8; 8] = [0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74];
 
 /// The names of the two main characters, as the game's numbers.
 pub const JASON: u32 = 0x072B_3FF4;
@@ -83,7 +86,8 @@ pub fn other_than(name: u32) -> Option<u32> {
 }
 
 /// The start of each function, so that another build is left alone.
-const EXPECTED: [(usize, &[u8]); 24] = [
+const EXPECTED: [(usize, &[u8]); 25] = [
+    (SAVES, &SAVES_CODE),
     (
         HAND_OVER,
         &[
@@ -310,12 +314,15 @@ fn jump_to(to: usize) -> Vec<u8> {
     code
 }
 
-/// Takes both places.
-pub fn install(base: usize, drawn: Drawn, scripts: Scripts) -> Result<(), String> {
+/// Takes the places.
+pub fn install(base: usize, drawn: Drawn, scripts: Scripts, saves: Scripts) -> Result<(), String> {
     let page = page_near(base + HAND_OVER).ok_or("no free memory near the game's code")?;
     // SAFETY: `page` is ours and large enough for the two jumps.
     unsafe {
-        for (i, to) in [drawn as usize, scripts as usize].into_iter().enumerate() {
+        for (i, to) in [drawn as usize, scripts as usize, saves as usize]
+            .into_iter()
+            .enumerate()
+        {
             let code = jump_to(to);
             std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(i * 64), code.len());
         }
@@ -325,7 +332,40 @@ pub fn install(base: usize, drawn: Drawn, scripts: Scripts) -> Result<(), String
         }
         BASE.store(base, Ordering::Release);
         redirect(base + HAND_OVER, page as usize)?;
-        redirect(base + SCRIPTS, page as usize + 64)
+        redirect(base + SCRIPTS, page as usize + 64)?;
+        redirect(base + SAVES, page as usize + 128)
+    }
+}
+
+/// The game's own set-up of its saves, which gets its place back.
+///
+/// # Safety
+/// Called by the function in place of `SAVES`.
+pub unsafe fn saves() {
+    let at = BASE.load(Ordering::Acquire) + SAVES;
+    let mut old = 0u32;
+    unsafe {
+        if VirtualProtect(at as _, 8, EXECUTE_READWRITE, &mut old) != 0 {
+            let code = u64::from_le_bytes(SAVES_CODE);
+            (*(at as *const AtomicU64)).store(code, Ordering::SeqCst);
+            VirtualProtect(at as _, 8, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as _, 8);
+        }
+        // Still our own jump would call us forever.
+        if (at as *const [u8; 8]).read() == SAVES_CODE {
+            game::<Scripts>(SAVES)();
+        }
+    }
+}
+
+/// Who is played, 0 for nobody.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn played() -> u32 {
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<unsafe extern "system" fn(u8) -> u32>(PLAYED)(0)
     }
 }
 

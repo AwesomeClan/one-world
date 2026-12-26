@@ -2,8 +2,9 @@
 //! UDP. Both send first, which opens most home routers for the answer.
 
 use crate::playback::Playback;
-use crate::seal::{Opened, Refused, Seal};
-use crate::wire::{self, Assembler, Packet, Player};
+use crate::saves;
+use crate::seal::{self, Opened, Refused, Seal};
+use crate::wire::{self, Assembler, Id, Packet, Player};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -12,6 +13,10 @@ use std::time::{Duration, Instant};
 
 /// Without a word for this long, the friend is gone.
 const SILENT_US: u64 = 5_000_000;
+/// Saves go in pieces of this size, at most 33 for each time they are asked
+/// for: about 3 megabits a second, which leaves room for the game.
+const PIECE: usize = 1100;
+const ASK_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct Counts {
@@ -31,7 +36,72 @@ pub struct Counts {
     pub other_host: AtomicBool,
 }
 
+/// A set of saves on its way in.
+struct Fetch {
+    id: Id,
+    bytes: Vec<u8>,
+    have: Vec<bool>,
+    left: usize,
+}
+
+impl Fetch {
+    fn new(id: Id, size: u32) -> Option<Fetch> {
+        let size = usize::try_from(size).ok()?;
+        if !(1..=saves::MOST).contains(&size) {
+            return None;
+        }
+        let left = size.div_ceil(PIECE);
+        Some(Fetch {
+            id,
+            bytes: vec![0; size],
+            have: vec![false; left],
+            left,
+        })
+    }
+
+    fn missing(&self) -> Option<Packet<'static>> {
+        let first = self.have.iter().position(|h| !h)?;
+        let more = (0..32)
+            .filter(|i| self.have.get(first + 1 + i) == Some(&false))
+            .fold(0, |m, i| m | 1 << i);
+        Some(Packet::Want {
+            id: self.id,
+            first: first as u32,
+            more,
+        })
+    }
+
+    fn add(&mut self, index: u32, data: &[u8]) {
+        let index = index as usize;
+        if self.have.get(index) != Some(&false) {
+            return;
+        }
+        let at = index * PIECE;
+        let end = (at + PIECE).min(self.bytes.len());
+        if data.len() == end - at {
+            self.bytes[at..end].copy_from_slice(data);
+            self.have[index] = true;
+            self.left -= 1;
+        }
+    }
+}
+
+fn id_of(bytes: &[u8]) -> Option<Id> {
+    seal::hmac(b"one-world saves", bytes)?
+        .first_chunk()
+        .copied()
+}
+
 struct Shared {
+    /// The host's saves, on offer.
+    offer: Mutex<Option<(Id, Vec<u8>)>>,
+    fetch: Mutex<Option<Fetch>>,
+    /// The last set that came in, and the set itself until it is collected.
+    got: Mutex<(Option<Id>, Option<Vec<u8>>)>,
+    /// A guest who plays on the host's saves.
+    wants_saves: AtomicBool,
+    /// The host's newest set is the one that is here.
+    current: AtomicBool,
     socket: UdpSocket,
     /// Where the friend should be, as far as anyone said.
     told: Option<SocketAddr>,
@@ -67,6 +137,11 @@ impl Link {
     ) -> std::io::Result<Link> {
         let seal = Seal::new(key).ok_or_else(|| std::io::Error::other("Windows has no key"))?;
         let shared = Arc::new(Shared {
+            offer: Mutex::default(),
+            fetch: Mutex::default(),
+            got: Mutex::default(),
+            wants_saves: AtomicBool::new(false),
+            current: AtomicBool::new(false),
             socket,
             told: friend,
             found: Mutex::default(),
@@ -99,6 +174,31 @@ impl Link {
 
     pub fn connected(&self) -> bool {
         self.shared.connected()
+    }
+
+    /// The host's side.
+    pub fn offer_saves(&self, bytes: Vec<u8>) {
+        if let Some(id) = id_of(&bytes) {
+            *locked(&self.shared.offer) = Some((id, bytes));
+        }
+    }
+
+    /// The guest's side. `have` is the set they already hold.
+    pub fn want_saves(&self, have: Option<Id>) {
+        locked(&self.shared.got).0 = have;
+        self.shared.wants_saves.store(true, Ordering::Relaxed);
+    }
+
+    /// The host's newest set needs no fetching.
+    pub fn saves_current(&self) -> bool {
+        self.shared.current.load(Ordering::Relaxed)
+    }
+
+    /// A complete set, once.
+    pub fn new_saves(&self) -> Option<(Id, Vec<u8>)> {
+        let mut got = locked(&self.shared.got);
+        let bytes = got.1.take()?;
+        Some((got.0?, bytes))
     }
 
     /// Never waits: a player that can't go out now is old news anyway.
@@ -141,6 +241,54 @@ impl Shared {
         }
     }
 
+    fn offered(&self, id: Id, size: u32) {
+        if self.host || !self.wants_saves.load(Ordering::Relaxed) {
+            return;
+        }
+        let current = locked(&self.got).0 == Some(id);
+        self.current.store(current, Ordering::Relaxed);
+        if current {
+            return;
+        }
+        let mut fetch = locked(&self.fetch);
+        if fetch.as_ref().is_none_or(|f| f.id != id) {
+            *fetch = Fetch::new(id, size);
+        }
+    }
+
+    fn give(&self, id: Id, first: u32, more: u32) {
+        let offer = locked(&self.offer);
+        let Some((_, bytes)) = offer.as_ref().filter(|(i, _)| *i == id) else {
+            return;
+        };
+        let asked = (0..32).filter(|i| more >> i & 1 == 1).map(|i| i + 1);
+        for n in std::iter::once(0).chain(asked) {
+            let Some(index) = first.checked_add(n) else {
+                return;
+            };
+            let Some(data) = bytes.chunks(PIECE).nth(index as usize) else {
+                return;
+            };
+            self.say(&Packet::Piece { id, index, data });
+        }
+    }
+
+    fn piece(&self, id: Id, index: u32, data: &[u8]) {
+        let mut fetch = locked(&self.fetch);
+        let Some(f) = fetch.as_mut().filter(|f| f.id == id) else {
+            return;
+        };
+        f.add(index, data);
+        if f.left > 0 {
+            return;
+        }
+        let Some(done) = fetch.take() else { return };
+        // Never the wrong content under the right name.
+        if id_of(&done.bytes) == Some(id) {
+            *locked(&self.got) = (Some(id), Some(done.bytes));
+        }
+    }
+
     fn greet(&self, to: SocketAddr) {
         let greeting = locked(&self.seal).greet();
         if let Some(bytes) = greeting {
@@ -152,6 +300,7 @@ impl Shared {
 fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
     let mut number = 0u32;
     let mut greeted: Option<Instant> = None;
+    let mut asked = Instant::now();
     loop {
         if greeted.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             greeted = Some(Instant::now());
@@ -163,6 +312,11 @@ fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
                     host: shared.host,
                 });
                 shared.say(&Packet::Ping(shared.now()));
+                let offer = locked(&shared.offer).as_ref().map(|(i, b)| (*i, b.len()));
+                if let Some((id, size)) = offer {
+                    let size = size as u32;
+                    shared.say(&Packet::Saves { id, size });
+                }
             }
             if let Some(to) = shared.told
                 && Some(to) != found
@@ -171,7 +325,14 @@ fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
                 shared.greet(to);
             }
         }
-        let (sent, player) = match players.recv_timeout(Duration::from_millis(250)) {
+        if asked.elapsed() >= ASK_EVERY && shared.connected() {
+            asked = Instant::now();
+            let want = locked(&shared.fetch).as_ref().and_then(Fetch::missing);
+            if let Some(want) = want {
+                shared.say(&want);
+            }
+        }
+        let (sent, player) = match players.recv_timeout(ASK_EVERY) {
             Ok(p) => p,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -245,6 +406,9 @@ fn receive(shared: &Shared) {
                 c.round_trip
                     .store(shared.now().saturating_sub(time), Ordering::Relaxed);
             }
+            Some(Packet::Saves { id, size }) => shared.offered(id, size),
+            Some(Packet::Want { id, first, more }) => shared.give(id, first, more),
+            Some(Packet::Piece { id, index, data }) => shared.piece(id, index, data),
             Some(Packet::Part {
                 number,
                 sent,

@@ -32,7 +32,26 @@ pub enum Packet<'a> {
         count: u8,
         data: &'a [u8],
     },
+    /// The host has this set of saves.
+    Saves {
+        id: Id,
+        size: u32,
+    },
+    /// The guest wants piece `first`, and those after it whose bit is set.
+    Want {
+        id: Id,
+        first: u32,
+        more: u32,
+    },
+    Piece {
+        id: Id,
+        index: u32,
+        data: &'a [u8],
+    },
 }
+
+/// Says which set of saves it is, from its content.
+pub type Id = [u8; 16];
 
 /// One player at one moment.
 #[derive(Clone)]
@@ -99,6 +118,23 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             out.push(*count);
             out.extend(*data);
         }
+        Packet::Saves { id, size } => {
+            out.push(4);
+            out.extend(id);
+            out.extend(size.to_le_bytes());
+        }
+        Packet::Want { id, first, more } => {
+            out.push(5);
+            out.extend(id);
+            out.extend(first.to_le_bytes());
+            out.extend(more.to_le_bytes());
+        }
+        Packet::Piece { id, index, data } => {
+            out.push(6);
+            out.extend(id);
+            out.extend(index.to_le_bytes());
+            out.extend(*data);
+        }
     }
     out
 }
@@ -113,6 +149,20 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
         1 => r.take().map(|b| Packet::Ping(u64::from_le_bytes(b))),
         2 => r.take().map(|b| Packet::Pong(u64::from_le_bytes(b))),
         3 => part(r),
+        4 => Some(Packet::Saves {
+            id: r.take()?,
+            size: u32::from_le_bytes(r.take()?),
+        }),
+        5 => Some(Packet::Want {
+            id: r.take()?,
+            first: u32::from_le_bytes(r.take()?),
+            more: u32::from_le_bytes(r.take()?),
+        }),
+        6 => Some(Packet::Piece {
+            id: r.take()?,
+            index: u32::from_le_bytes(r.take()?),
+            data: r.0,
+        }),
         _ => None,
     }
 }

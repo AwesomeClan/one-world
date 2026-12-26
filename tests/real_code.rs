@@ -145,6 +145,7 @@ static HIDDEN_BODY: AtomicUsize = AtomicUsize::new(0);
 static DEFINITION: AtomicUsize = AtomicUsize::new(0);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static CLOCK: AtomicU32 = AtomicU32::new(0);
+static TELEPORT: AtomicU32 = AtomicU32::new(0);
 static SWITCHES: Mutex<Vec<(u32, [u8; 3], usize)>> = Mutex::new(Vec::new());
 static NEWS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Script function, handle and on or off.
@@ -199,6 +200,10 @@ extern "system" fn set_clock(call: *const *const u64) {
     let args = unsafe { std::slice::from_raw_parts(*call, 3) };
     CLOCK.store((args[0] * 3600 + args[1] * 60 + args[2]) as u32, SeqCst);
 }
+extern "system" fn teleport(call: *const *const u64) {
+    let x = unsafe { (*call).add(1).cast::<f32>().read() };
+    TELEPORT.store(x.to_bits(), SeqCst);
+}
 extern "system" fn hours() -> u32 {
     CLOCK.load(SeqCst) / 3600
 }
@@ -239,13 +244,32 @@ fn the_friend_goes_along() {
         put(game as *mut u8, 0xABB_EEE8, pools);
     }
 
+    // A larp folder with a story of its own, and the host's newer one.
     let exe = std::env::current_exe().unwrap();
-    let dll = exe
+    let larp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("larp-real");
+    let _ = std::fs::remove_dir_all(&larp);
+    let slot = "0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0015~f3ad/v7";
+    let live = larp.join("data/7952987A/saves").join(slot);
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(larp.join("mods")).unwrap();
+    std::fs::write(live.join("0"), b"own").unwrap();
+    std::fs::write(live.join("manifest"), b"m").unwrap();
+    let mut set = Vec::new();
+    for (file, data) in [("0", b"host"), ("manifest", b"mmmm")] {
+        let name = format!("{slot}/{file}");
+        set.extend((name.len() as u16).to_le_bytes());
+        set.extend(name.as_bytes());
+        set.extend(4u32.to_le_bytes());
+        set.extend(data);
+    }
+    let built = exe
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .join("one_world.dll");
+    let dll = larp.join("mods/one-world.dll");
+    std::fs::copy(built, &dll).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let own = UdpSocket::bind("127.0.0.1:0")
@@ -258,19 +282,33 @@ fn the_friend_goes_along() {
     std::fs::write(dll.with_file_name("one-world-link.txt"), file).unwrap();
     let _ = std::fs::remove_file(dll.with_file_name("one-world.log"));
     let friend = Link::start(socket, None, [7; 32], one_world::hook::TIMESTAMP, true).unwrap();
+    friend.offer_saves(set);
 
     let module = load(&dll, 0);
     let start = Instant::now();
-    // The second of the two hooks: the jump there now goes to the mod.
-    while unsafe { ((game + 0xB1_AE01) as *const u8).read_volatile() } == 0x0B {
+    // The last of the hooks: the jump there now goes to the mod.
+    while unsafe { ((game + 0x28D_4690) as *const u8).read_volatile() } == 0x48 {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "no hook, see one-world.log"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The game sets up its saves: held until the host's are in place. Of the
+    // game's own function only its frame stays here.
+    patch(0x28D_469A, &[0x48, 0x83, 0xC4, 0x38, 0xC3]);
+    let saves: extern "system" fn() = unsafe { std::mem::transmute(game + 0x28D_4690) };
+    let start = Instant::now();
+    saves();
+    println!("the game's start was held for {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(std::fs::read(live.join("0")).unwrap(), b"host");
+    let own_saves = larp.join("data/7952987A/saves-own").join(slot);
+    assert_eq!(std::fs::read(own_saves.join("0")).unwrap(), b"own");
+    // Its own code is back.
+    assert_eq!(unsafe { ((game + 0x28D_4690) as *const u8).read() }, 0x48);
     // What needs a running game.
-    for rva in [0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910] {
+    for rva in [0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910, 0x450_AC70] {
         patch(rva, &[0xC3]);
     }
     patch(0x4DD_7510, &[0x31, 0xC0, 0xC3]);
@@ -288,6 +326,7 @@ fn the_friend_goes_along() {
         (0x2A_6520, handle as *const () as usize),
         (0x3C1_4370, invincible as *const () as usize),
         (0x4BD_5CB0, calm as *const () as usize),
+        (0x450_9330, teleport as *const () as usize),
         (0x3CD_69A0, set_clock as *const () as usize),
         // Only eight bytes fit here: jumps to free places in the image's code.
         (0x20F_0000, hours as *const () as usize),
@@ -383,8 +422,17 @@ fn the_friend_goes_along() {
     assert!(placed().is_empty(), "off moves nobody");
     assert!(friend.friend().is_none(), "off sends nothing");
 
+    // It turns itself on and goes to the host, once.
+    let start = Instant::now();
+    while TELEPORT.load(SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "did not join");
+        frame(host([900.0, 50.0, 7.0], LUCIA, 0.1));
+    }
+    let x = f32::from_bits(TELEPORT.swap(0, SeqCst));
+    assert!(near(x, 900.0, 2.0), "{x}");
+    println!("joined after {:?}", start.elapsed());
+
     // The host is Lucia, we are Jason: she is brought into the world and moved.
-    on(1);
     (0..60).for_each(|_| frame(host(near_me, LUCIA, 0.1)));
     assert_eq!(ASKED.load(SeqCst), LUCIA);
     let ([x, y, z, h], rest) = *placed().last().unwrap();
@@ -450,6 +498,7 @@ fn the_friend_goes_along() {
     ] {
         assert!(log.contains(part), "{part}\n{log}");
     }
+    assert_eq!(TELEPORT.load(SeqCst), 0, "only once");
     assert!(!log.contains("errors 1") && !log.contains(&key), "{log}");
 
     on(0);

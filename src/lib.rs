@@ -7,6 +7,7 @@
 pub mod hook;
 pub mod link;
 pub mod playback;
+pub mod saves;
 pub mod seal;
 pub mod setup;
 pub mod skeleton;
@@ -17,7 +18,7 @@ use skeleton::{Body, Bone, Skeleton, Source};
 use std::ffi::c_void;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use wire::Player;
@@ -105,6 +106,8 @@ struct State {
     posed: Option<Posed>,
     counts: Counts,
     asked_switch: Option<Instant>,
+    /// Since when both are there and a character is played.
+    ready: Option<Instant>,
     asked_body: Option<Instant>,
     set_clock: Option<Instant>,
     /// Why the friend is not to be seen, for the log.
@@ -117,6 +120,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 fn failed() {
     ON.store(false, Ordering::Relaxed);
+    JOIN.store(2, Ordering::Relaxed);
     state().get_or_insert_default().counts.errors += 1;
 }
 
@@ -244,10 +248,81 @@ unsafe fn look(drawable: *const u8) {
     }
 }
 
+/// The game opened its saves: from now on they stay as they are.
+static SAVES_OPEN: Mutex<bool> = Mutex::new(false);
+/// Nothing newer is on its way from the host.
+static SAVES_SETTLED: AtomicBool = AtomicBool::new(false);
+/// The longest the game's start is held for the host's save.
+const HOLD: Duration = Duration::from_secs(20);
+
+/// In place of the game's set-up of its saves.
+unsafe extern "system" fn before_saves() {
+    let start = Instant::now();
+    while !SAVES_SETTLED.load(Ordering::Acquire) && start.elapsed() < HOLD {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    *SAVES_OPEN.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    say(&format!(
+        "the game opens its saves, held for {:.1} s",
+        start.elapsed().as_secs_f32()
+    ));
+    unsafe { hook::saves() }
+}
+
+/// How far joining by itself has come: 0 waits for both, 1 is on, 2 is done.
+static JOIN: AtomicU32 = AtomicU32::new(0);
+/// After loading, before anything is done by itself.
+const CALM: Duration = Duration::from_secs(5);
+/// Closer than this there is nowhere to go.
+const TOGETHER: f32 = 15.0;
+
+/// Turns the mod on when both are there, then takes the guest to the host.
+unsafe fn join() {
+    let stage = JOIN.load(Ordering::Relaxed);
+    let Some(link) = LINK.get().filter(|_| stage < 2) else {
+        return;
+    };
+    let ready = match stage {
+        0 => link.connected() && hook::other_than(unsafe { hook::played() }).is_some(),
+        _ => link.friend().is_some_and(|f| !f.in_vehicle),
+    };
+    let mut guard = state();
+    let st = guard.get_or_insert_default();
+    let here = st.player.filter(|p| p.1.elapsed() < FRESH).map(|p| p.0);
+    if !ready || (stage == 1 && here.is_none()) {
+        st.ready = None;
+        return;
+    }
+    if st.ready.get_or_insert_with(Instant::now).elapsed() < CALM {
+        return;
+    }
+    st.ready = None;
+    drop(guard);
+    if stage == 0 {
+        JOIN.store(1, Ordering::Relaxed);
+        ON.store(true, Ordering::Relaxed);
+        say("on by itself: you are both there");
+        return;
+    }
+    JOIN.store(2, Ordering::Relaxed);
+    let apart = link.friend().zip(here).map(|(f, h)| flat(f.place, h));
+    if !HOST.load(Ordering::Relaxed) && apart.is_some_and(|a| a > TOGETHER) {
+        say("joining the friend");
+        ORDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Order::Friend);
+    }
+}
+
 /// In place of the game's step: its scripts, then ours, so ours is the last word.
 unsafe extern "system" fn after_scripts() {
     unsafe { hook::scripts() };
-    if std::panic::catch_unwind(|| unsafe { orders() }).is_err() {
+    let own = || unsafe {
+        join();
+        orders();
+    };
+    if std::panic::catch_unwind(own).is_err() {
         failed();
     }
     // Our lock is free again before any of the game's functions run: those may
@@ -620,7 +695,102 @@ fn report(link: &Link, since: Duration) {
     }
 }
 
-fn connect() -> Result<Link, String> {
+/// Where larp keeps this game's saves.
+fn save_folder() -> Option<std::path::PathBuf> {
+    saves::folder(&beside_dll(""))
+}
+
+/// Before the game opens its saves. Without a readable link file the player's
+/// own saves are the right ones.
+fn arrange_saves() {
+    let Some(folder) = save_folder() else {
+        return;
+    };
+    let shared = std::fs::read_to_string(beside_dll("one-world-link.txt"))
+        .ok()
+        .and_then(|t| setup::read(&t).ok())
+        .is_some_and(|s| !s.host && s.shared_saves);
+    match saves::arrange(&folder, shared) {
+        Ok(Some(done)) => say(&format!("saves: {done}")),
+        Ok(None) => {}
+        Err(e) => say(&format!("saves: left as they are: {e}")),
+    }
+}
+
+/// Which set of the host's is here already, next to the saves.
+const SAVE_ID: &str = "saves-id";
+
+/// Without a word from the host for this long, the game starts without them.
+const ALONE: Duration = Duration::from_secs(6);
+
+struct Saves {
+    watch: saves::Watch,
+    looked: Option<Instant>,
+    begun: Instant,
+    /// A guest on the host's saves.
+    shared: bool,
+}
+
+impl Saves {
+    fn begin(link: &Link, shared: bool) -> Saves {
+        if shared && let Some(folder) = save_folder() {
+            let have = std::fs::read(folder.join(SAVE_ID))
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            link.want_saves(have);
+        }
+        Saves {
+            watch: saves::Watch::default(),
+            looked: None,
+            begun: Instant::now(),
+            shared: shared && save_folder().is_some(),
+        }
+    }
+
+    fn step(&mut self, link: &Link) {
+        if !SAVES_SETTLED.load(Ordering::Relaxed) {
+            // Nobody there, or nothing new: the game need not wait.
+            let alone = self.begun.elapsed() > ALONE && !link.connected();
+            if !self.shared || alone || link.saves_current() {
+                SAVES_SETTLED.store(true, Ordering::Release);
+            }
+        } else if self
+            .looked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.looked = Some(Instant::now());
+        let Some(folder) = save_folder() else {
+            return;
+        };
+        if HOST.load(Ordering::Relaxed) {
+            // An error here is a save being written: the next look is soon.
+            if let Ok(Some(bytes)) = self.watch.look(&folder) {
+                link.offer_saves(bytes);
+            }
+            return;
+        }
+        let Some((id, bytes)) = link.new_saves() else {
+            return;
+        };
+        let stored =
+            saves::store(&folder, &bytes).and_then(|()| std::fs::write(folder.join(SAVE_ID), id));
+        // Held until the end, so that the game can't open them in between.
+        let open = SAVES_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        match stored {
+            Err(e) => say(&format!("saves: the host's could not be stored: {e}")),
+            Ok(()) if *open => {
+                say("saves: the host's newest is here, it is used from the next start of larp");
+            }
+            Ok(()) => arrange_saves(),
+        }
+        drop(open);
+        SAVES_SETTLED.store(true, Ordering::Release);
+    }
+}
+
+fn connect() -> Result<(Link, bool), String> {
     let file = beside_dll("one-world-link.txt");
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("one-world-link.txt next to the mod can't be read: {e}"))?;
@@ -636,7 +806,9 @@ fn connect() -> Result<Link, String> {
         _ => (Ipv4Addr::UNSPECIFIED, setup.port).into(),
     };
     let socket = UdpSocket::bind(own).map_err(|e| format!("port {}: {e}", setup.port))?;
-    Link::start(socket, friend, setup.key, hook::TIMESTAMP, setup.host).map_err(|e| e.to_string())
+    Link::start(socket, friend, setup.key, hook::TIMESTAMP, setup.host)
+        .map(|link| (link, !setup.host && setup.shared_saves))
+        .map_err(|e| e.to_string())
 }
 
 fn game_in_front() -> bool {
@@ -649,7 +821,7 @@ fn game_in_front() -> bool {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
-    say("one world 0.2.0, waiting for the game");
+    say("one world 0.3.0, waiting for the game");
     // Orders from an earlier start don't count.
     let mut file = std::fs::metadata(beside_dll("one-world.txt"))
         .and_then(|m| m.modified())
@@ -670,17 +842,21 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let link = match connect() {
-        Ok(link) => LINK.get_or_init(|| link),
-        Err(e) => {
-            say(&format!("no connection, nothing changed: {e}"));
-            return 0;
-        }
-    };
-    if let Err(e) = hook::install(base, drawn, after_scripts) {
+    // First, so that the game's start can wait for the host's save.
+    if let Err(e) = hook::install(base, drawn, after_scripts, before_saves) {
+        SAVES_SETTLED.store(true, Ordering::Release);
         say(&format!("not started: {e}"));
         return 0;
     }
+    let (link, shared) = match connect() {
+        Ok((link, shared)) => (LINK.get_or_init(|| link), shared),
+        Err(e) => {
+            say(&format!("no connection: {e}"));
+            SAVES_SETTLED.store(true, Ordering::Release);
+            return 0;
+        }
+    };
+    let mut saves = Saves::begin(link, shared);
     let role = if HOST.load(Ordering::Relaxed) {
         "host: you decide who plays whom"
     } else {
@@ -722,6 +898,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
                 "the friend is gone"
             });
         }
+        saves.step(link);
         read_file(&mut file);
         if last.elapsed() >= Duration::from_secs(2) {
             let since = last.elapsed();
@@ -735,6 +912,8 @@ extern "system" fn run(_: *mut c_void) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn one_world_on(on: u32) {
+    // Whoever decides themselves is not overruled.
+    JOIN.store(2, Ordering::Relaxed);
     ON.store(on != 0, Ordering::Relaxed);
     say(if on != 0 { "on" } else { "off" });
 }
@@ -767,6 +946,9 @@ unsafe extern "system" {
 extern "system" fn DllMain(module: *mut c_void, reason: u32, _: *mut c_void) -> i32 {
     if reason == 1 {
         MODULE.store(module as usize, Ordering::Relaxed);
+        // Here and not in the thread: larp goes on only after this. Files are
+        // all it touches, which is fine while a DLL loads.
+        let _ = std::panic::catch_unwind(arrange_saves);
         // SAFETY: the thread starts after the loader is done with this file.
         unsafe {
             let thread = CreateThread(

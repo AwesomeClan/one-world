@@ -11,11 +11,14 @@ pub struct Setup {
     pub port: u16,
     /// `address` or `address:port`.
     pub friend: Option<String>,
+    /// As a guest, play on the host's saves.
+    pub shared_saves: bool,
 }
 
 /// The error is for the log and never holds the key.
 pub fn read(text: &str) -> Result<Setup, String> {
     let (mut host, mut key, mut port, mut friend) = (None, None, PORT, None);
+    let mut shared = true;
     // Notepad may put a mark in front.
     for line in text.trim_start_matches('\u{FEFF}').lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -39,6 +42,13 @@ pub fn read(text: &str) -> Result<Setup, String> {
                     .filter(|p| *p > 0)
                     .ok_or("the port is not a number")?;
             }
+            "saves" => {
+                shared = match value {
+                    "shared" => true,
+                    "own" => false,
+                    _ => return Err("saves must be shared or own".into()),
+                };
+            }
             "friend" => friend = (!value.is_empty()).then(|| value.to_owned()),
             _ => return Err(format!("\"{word}\" is not known")),
         }
@@ -48,6 +58,7 @@ pub fn read(text: &str) -> Result<Setup, String> {
         key: key.ok_or("no line with key")?,
         port,
         friend,
+        shared_saves: shared,
     })
 }
 
