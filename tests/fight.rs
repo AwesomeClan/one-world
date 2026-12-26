@@ -276,6 +276,7 @@ fn nonsense_is_refused() {
     };
     assert!(read(light(59_999, None)) && read(light(0, Some(held))));
     assert!(!read(light(60_000, None)), "no such moment");
+    assert!(read(Event::Arm(5, 6)) && !read(Event::Arm(0, 6)));
     for on in [Some(true), Some(false), None] {
         assert!(read(Event::Flag(528, on)) && !read(Event::Flag(1200, on)));
     }

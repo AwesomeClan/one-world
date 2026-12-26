@@ -2,7 +2,8 @@
 //! body is moved to the friend's place every frame and takes their pose. The
 //! host decides who plays whom; the guest always gets the other one.
 //!
-//! F6 turns it on and off, F7 goes to the friend, F8 gets into their car.
+//! F6 turns it on and off, F7 goes to the friend, F8 gets into their car, and
+//! with F5 the host has the friend come to them.
 
 pub mod battle;
 pub mod broken;
@@ -14,6 +15,7 @@ pub mod effect;
 pub mod fight;
 pub mod garage;
 pub mod hook;
+pub mod law;
 pub mod lights;
 pub mod link;
 pub mod map;
@@ -71,6 +73,8 @@ const CHANGING: Duration = Duration::from_secs(5);
 const CLOCK_APART: u32 = 90;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// The host pressed F5.
+static CALLED: AtomicBool = AtomicBool::new(false);
 /// This side decides who plays whom and what time it is.
 static HOST: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -201,6 +205,7 @@ struct State {
     effect: effect::Effect,
     stand_in: stand_in::StandIn,
     follow: Follow,
+    law: law::Law,
     /// The friend has a body of their own, not the other main character's.
     apart: bool,
     /// Since when there is nobody to change to.
@@ -515,6 +520,8 @@ unsafe extern "system" fn after_scripts() {
 }
 
 enum Step {
+    /// Somebody's stars.
+    Stars(hook::Handle, u8),
     Move {
         person: *const u8,
         to: [f32; 3],
@@ -607,6 +614,7 @@ impl Step {
                     hook::switch(name);
                 }
                 Step::Clock(clock) => hook::set_clock(clock),
+                Step::Stars(who, to) => hook::put_stars(who, to),
                 Step::World(act) => match act {
                     Act::Weather(to) => hook::set_weather(to),
                     Act::FreeWeather => hook::free_weather(),
@@ -801,6 +809,10 @@ unsafe fn body_of(
     let wanted = friend
         .filter(|f| st.apart && here.is_some_and(|h| flat(f.place, h) <= IN_SIGHT))
         .map(|f| (f.character, f.place));
+    let unsure = st.apart && (friend.is_none() || here.is_none());
+    if st.stand_in.waits(unsure, Instant::now()) {
+        return (None, Vec::new());
+    }
     let (own, work) = unsafe { st.stand_in.step(wanted) };
     let body = if st.apart {
         unsafe { someone(own) }
@@ -856,6 +868,7 @@ unsafe fn lead(
     us: Option<&story::Us>,
     me: Option<Someone>,
     real: Option<Someone>,
+    called: bool,
 ) {
     let told = hook::take_story();
     let (Some(friend), Some(link)) = (friend, LINK.get()) else {
@@ -885,6 +898,7 @@ unsafe fn lead(
                     let id = known.or_else(|| unsafe { hook::number(at) })?;
                     story::Order::Enter(id, seat, car)
                 }
+                hook::Told::Arm(which, why) => story::Order::Arm(which, why),
                 hook::Told::Flag(which, on) => story::Order::Flag(which, on),
                 hook::Told::Go {
                     car,
@@ -910,6 +924,13 @@ unsafe fn lead(
             say(&format!("the story: {order:?}"));
         }
         event.iter().for_each(|e| link.tell(e));
+    }
+    if let Some(event) = us
+        .filter(|_| called)
+        .and_then(|us| st.led.call(us, friend, now))
+    {
+        say("the host calls the friend over");
+        link.tell(&event);
     }
     if let Some(event) = us.and_then(|us| st.led.bring(us, friend, now)) {
         say("the story went on somewhere else, the friend is brought along");
@@ -976,7 +997,7 @@ unsafe fn follow(host: Option<&World>, me: Option<Someone>) -> Vec<Step> {
     if host.is_none() && state().get_or_insert_default().follow.is_idle() {
         return Vec::new();
     }
-    let here = unsafe { hook::world([me, None]) };
+    let here = unsafe { hook::world(me) };
     let mut guard = state();
     let acts = guard.get_or_insert_default().follow.step(host, &here);
     acts.into_iter().map(Step::World).collect()
@@ -1073,7 +1094,8 @@ unsafe fn next_steps() -> Vec<Step> {
         }
     });
     if host {
-        unsafe { lead(friend.as_mut(), us.as_ref(), me, real) };
+        let called = CALLED.swap(false, Ordering::Relaxed);
+        unsafe { lead(friend.as_mut(), us.as_ref(), me, real, called) };
     }
     let (body, work) = unsafe { body_of(friend.as_ref(), &facts, real) };
     steps.extend(work.into_iter().map(Step::Body));
@@ -1101,12 +1123,39 @@ unsafe fn next_steps() -> Vec<Step> {
         None => Vec::new(),
     });
     let things = with_props(|p| unsafe { p.ours(me, props) });
-    let mut world = host.then(|| unsafe { hook::world([me, real]) });
+    let mut world = host.then(|| unsafe { hook::world(real) });
     if let (Some(world), Some(us), Some(friend)) = (&mut world, &us, &friend) {
         let goal = std::mem::take(&mut world.goal);
         let mut guard = state();
         let led = &mut guard.get_or_insert_default().led;
         world.goal = led.goal(goal, us, name_of(us.character), friend.place);
+    }
+    if let (Some(world), Some(us), Some(me), Some(friend)) = (&mut world, &us, me, &friend) {
+        let ours = unsafe { hook::record(me.handle) }.unwrap_or_default();
+        let theirs = real.and_then(|r| unsafe { hook::record(r.handle) });
+        let both = law::Both {
+            who: [me.id, real.map_or(0, |r| r.id)],
+            ours,
+            friend: theirs,
+            alive: [!unsafe { hook::dead(me.person) }, friend.health != 0],
+            near: flat(us.place, friend.place) < law::WITH,
+            mission,
+        };
+        let mut guard = state();
+        let law = &mut guard.get_or_insert_default().law;
+        let (stars, act) = law.step(&both, Instant::now());
+        world.stars = stars;
+        if let Some(act) = act {
+            let record = theirs.map(|t| t.stars);
+            say(&format!(
+                "police: {act:?}, we have {} stars, the friend {record:?}",
+                ours.stars
+            ));
+            steps.extend(match act {
+                law::Act::Ours(to) => Some(Step::Stars(me.handle, to)),
+                law::Act::Friend(to) => real.map(|r| Step::Stars(r.handle, to)),
+            });
+        }
     }
     let mut guns = Vec::new();
     hook::hold_missions(!host && friend.is_some());
@@ -1605,6 +1654,11 @@ fn report(link: &Link, since: Duration) {
         "  there and back {} ms, shown {delay:.0} ms after arrival, guessed {guessed} frames",
         n.round_trip.load(Ordering::Relaxed) / 1000,
     ));
+    // SAFETY: only turned on once the game runs.
+    let left = unsafe { hook::handles_left() };
+    if left != u32::MAX {
+        say(&format!("  the game has {left} handles left"));
+    }
     let lost = n.lost_events.load(Ordering::Relaxed);
     if lost > 0 {
         say(&format!("  hits and damage that never went out: {lost}"));
@@ -1800,27 +1854,36 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         "guest"
     };
     say(&format!(
-        "ready, {role}. F6 = on or off, F7 = to the friend, F8 = into their car"
+        "ready, {role}. F6 = on or off, F7 = to the friend, F8 = into their car, \
+         F5 = the host brings the friend over"
     ));
 
     const F6: i32 = 0x75;
     const F7: i32 = 0x76;
     const F8: i32 = 0x77;
-    let mut down = [false; 3];
+    const F5: i32 = 0x74;
+    let mut down = [false; 4];
     let mut connected = false;
     let mut last = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(30));
         // Not 0 also for a press since the last look that is over already.
         // SAFETY: a plain query.
-        let now = [F6, F7, F8].map(|key| unsafe { GetAsyncKeyState(key) } != 0);
-        let pressed = [0, 1, 2].map(|i| now[i] && !down[i]);
+        let now = [F6, F7, F8, F5].map(|key| unsafe { GetAsyncKeyState(key) } != 0);
+        let pressed = [0, 1, 2, 3].map(|i| now[i] && !down[i]);
         down = now;
         if pressed[0] && game_in_front() {
             let on = !ON.load(Ordering::Relaxed);
             one_world_on(on.into());
             // SAFETY: a plain call.
             unsafe { Beep(if on { 880 } else { 330 }, 110) };
+        }
+        if pressed[3]
+            && HOST.load(Ordering::Relaxed)
+            && ON.load(Ordering::Relaxed)
+            && game_in_front()
+        {
+            CALLED.store(true, Ordering::Relaxed);
         }
         for (key, order) in [(1, Order::Friend), (2, Order::Ride)] {
             if pressed[key] && game_in_front() {

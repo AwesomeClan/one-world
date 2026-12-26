@@ -12,6 +12,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const CHECK: Duration = Duration::from_secs(5);
 /// Clothes that did not come.
 const LATE: Duration = Duration::from_secs(15);
+/// Before clothes that did not come are tried again: the PC may have been busy.
+const REST: Duration = Duration::from_secs(30);
 
 /// Clothes on their way onto somebody.
 struct Job {
@@ -42,7 +44,7 @@ pub struct Wardrobe {
     /// Clothes to be given back.
     back: Vec<(Handle, Clothes)>,
     /// What this game would not make.
-    refused: Option<Clothes>,
+    refused: Option<(Clothes, Instant)>,
 }
 
 impl Wardrobe {
@@ -174,7 +176,7 @@ impl Wardrobe {
 
     fn refuse(&mut self, clothes: Clothes) {
         crate::say("clothes: the game could not put these on");
-        self.refused = Some(clothes);
+        self.refused = Some((clothes, Instant::now()));
     }
 
     /// What is to be put on next.
@@ -200,7 +202,7 @@ impl Wardrobe {
         let who = body.handle;
         if !wanted.items.is_empty()
             && body.wears.as_ref() != Some(wanted)
-            && self.refused.as_ref() != Some(wanted)
+            && !(self.refused.as_ref()).is_some_and(|r| r.0 == *wanted && r.1.elapsed() < REST)
         {
             unsafe { self.begin(who, wanted.clone()) };
         }

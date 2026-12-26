@@ -33,6 +33,8 @@ const CLOSE: f32 = 30.0;
 /// does not wait for ever, they are put in.
 const BOARDS: Duration = Duration::from_secs(5);
 const AT_CAR: f32 = 8.0;
+/// The same weapons again within this time: a script that repeats itself.
+const REARMS: Duration = Duration::from_secs(5);
 /// The seat next to the driver.
 const BESIDE: i8 = 0;
 
@@ -43,6 +45,8 @@ pub enum Order {
     /// They should get into that car themselves; -2 is any seat.
     Enter(u32, i8, Handle),
     Flag(u16, Option<bool>),
+    /// Weapons, by which ones and why.
+    Arm(u32, u32),
     /// The friend, or the car they drive.
     Go {
         car: bool,
@@ -69,6 +73,7 @@ pub struct Led {
     enter: Option<(u32, i8, Handle, Option<Instant>)>,
     car: Option<(Instant, [f32; 3])>,
     health: Option<(Instant, u8)>,
+    armed: Option<(Instant, (u32, u32))>,
     failed: bool,
     bring: Option<Instant>,
     strays: bool,
@@ -97,6 +102,15 @@ impl Led {
                     self.enter = Some((car, seat, handle, None));
                 }
                 None
+            }
+            Order::Arm(which, why) => {
+                let again = self.armed.is_some_and(|(at, a)| {
+                    a == (which, why) && now.saturating_duration_since(at) < REARMS
+                });
+                if !again {
+                    self.armed = Some((now, (which, why)));
+                }
+                (!again).then_some(Event::Arm(which, why))
             }
             Order::Flag(which, on) => Some(Event::Flag(which, on)),
             Order::Sit(car, seat) => {
@@ -218,6 +232,16 @@ impl Led {
         if flat(friend.place, us.place) <= TOGETHER {
             return None;
         }
+        self.call(us, friend, now)
+    }
+
+    /// The host wants the friend next to them, however near they are.
+    pub fn call(&mut self, us: &Us, friend: &Player, now: Instant) -> Option<Event> {
+        if friend.health == 0 {
+            return None;
+        }
+        // They may have been here before.
+        self.place = None;
         // Behind us, not into us.
         let (sin, cos) = us.heading.sin_cos();
         let [x, y, z] = us.place;

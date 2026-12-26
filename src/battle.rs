@@ -676,6 +676,13 @@ impl Battle {
                     }
                 }
                 Event::Sit(..) | Event::Go { .. } | Event::Flag(..) => {}
+                Event::Arm(which, why) => {
+                    if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null())
+                        && !unsafe { hook::dead(me) }
+                    {
+                        unsafe { hook::hand_weapons(us.handle, which, why) };
+                    }
+                }
                 Event::Burn => {
                     if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null()) {
                         unsafe { hook::set_burning(us.handle, true) };

@@ -76,6 +76,14 @@ const NEWS_END: usize = 0x529_F910;
 const NEWS_DESK: usize = 0xAB7_F658;
 /// `fn(person, out, 2)`: the 16 bytes scripts know a person by.
 const HANDLE: usize = 0x2A_6520;
+/// `SCRIPT_PART` finds what a thing has besides, in the list at `EXTRAS` in it.
+/// Of the kind at `NAME`, the first handle is at +8.
+const EXTRAS: usize = 0x10;
+const NAME: usize = 0x744_5E14;
+/// Where names come from. There are 1850, and the game stops itself without.
+const NAMES: usize = 0x98F_84A0;
+/// This many are left to the game.
+const NAMES_LEFT: u32 = 300;
 /// Script functions, `(handle, on)`.
 const SET_INVINCIBLE: usize = 0x3C1_4370;
 /// They no longer react to what happens around them.
@@ -100,6 +108,12 @@ const SEAT: usize = 0x214_6820;
 const SIT: usize = 0x4BF_8EA0;
 /// Walks to a car and gets in: `(person, car, wait, seat, speed, how)`.
 const ENTER: usize = 0x4BF_A020;
+/// Orders one after the other: those for nobody go into the list until it is
+/// closed `(list)`, then somebody does them `(person, list)`.
+const CLOSE_LIST: usize = 0x44B_D930;
+const DO_LIST: usize = 0x44C_77F0;
+/// Weapons a script hands out: `(person, which ones, why)`.
+const ARM: usize = 0x4A8_7EA0;
 /// `(person, which, on)` and `(person, which) -> on`.
 const SET_FLAG: usize = 0x4BD_8670;
 const GET_FLAG: usize = 0x4BC_C150;
@@ -331,6 +345,8 @@ const SHOW_GUN: usize = 0x4A9_0A10;
 const GUN_OF: usize = 0x4A8_2850;
 const STARS: usize = 0x3E8_85A0;
 const SET_STARS: usize = 0x3E9_1DB0;
+/// The points the stars come from, or -1 for somebody without a record.
+const SCORE: usize = 0x3E8_8620;
 const NO_STARS: usize = 0x3E8_3400;
 const MARK_AT: usize = 0x44B_BFE0;
 const MARK_ON: usize = 0x44B_C040;
@@ -584,7 +600,35 @@ const THIS_THREAD: usize = 0x117_12A0;
 const THREAD_LIVES: usize = 0x446_9A40;
 
 /// The start of each function, so that another build is left alone.
-const EXPECTED: [(usize, &[u8]); 278] = [
+const EXPECTED: [(usize, &[u8]); 282] = [
+    (
+        SCORE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x55,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        CLOSE_LIST,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x27, 0x48,
+        ],
+    ),
+    (
+        DO_LIST,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        ARM,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x58, 0x48,
+        ],
+    ),
     (
         ENTER,
         &[
@@ -2846,17 +2890,12 @@ pub unsafe fn facts() -> Facts {
         }
     }
 }
-/// What the story does to the world here, and the stars of the one of `who`
-/// that has the most.
+/// What the story does to the world here, and the stars of `who`.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn world(who: [Option<Someone>; 2]) -> World {
-    let stars = who
-        .into_iter()
-        .flatten()
-        .map(|w| unsafe { stars(w.handle) });
-    let stars = stars.max().unwrap_or(0);
+pub unsafe fn world(who: Option<Someone>) -> World {
+    let stars = who.map_or(0, |w| unsafe { stars(w.handle) });
     unsafe {
         let _lock = ScriptLock::take();
         let at = |rva: usize| (BASE.load(Ordering::Acquire) + rva) as *const u32;
@@ -2984,11 +3023,45 @@ pub unsafe fn switch(name: u32) {
 /// What scripts know a person by. Stays safe to use when they are gone.
 pub type Handle = [u64; 2];
 
+/// Whether something has a handle already, as all have that a script uses.
+///
+/// # Safety
+/// `thing` is a living person, vehicle or thing. See `set_clock`.
+pub unsafe fn has_handle(thing: *const u8) -> bool {
+    type Find = unsafe extern "system" fn(*const u8, u32) -> *const u8;
+    unsafe {
+        let _lock = ScriptLock::take();
+        let kind = ((BASE.load(Ordering::Acquire) + NAME) as *const u32).read();
+        let name = game::<Find>(SCRIPT_PART)(thing.add(EXTRAS), kind);
+        !name.is_null() && name.add(8).cast::<usize>().read() != 0
+    }
+}
+
+/// How many handles the game can still make.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn handles_left() -> u32 {
+    unsafe {
+        let names = ((BASE.load(Ordering::Acquire) + NAMES) as *const *const u8).read();
+        if names.is_null() {
+            return u32::MAX;
+        }
+        let number = |at| names.add(at).cast::<u32>().read_volatile();
+        number(0xC).saturating_sub(number(0x10))
+    }
+}
+
+/// Zeros when there are nearly no more, which the game takes for nobody.
+///
 /// # Safety
 /// `person` is a living person. See `set_clock`.
 pub unsafe fn handle(person: *const u8) -> Handle {
     let mut out = [0u64; 2];
     unsafe {
+        if handles_left() < NAMES_LEFT && !has_handle(person) {
+            return out;
+        }
         let _lock = ScriptLock::take();
         game::<unsafe extern "system" fn(*const u8, *mut Handle, u32)>(HANDLE)(person, &mut out, 2);
     }
@@ -3108,6 +3181,9 @@ pub unsafe fn vehicle(car: Handle) -> *const u8 {
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn model(car: Handle) -> u64 {
+    if car[0] == 0 {
+        return 0;
+    }
     unsafe {
         let _lock = ScriptLock::take();
         game::<unsafe extern "system" fn(*const Handle) -> u64>(MODEL)(&car)
@@ -3947,6 +4023,20 @@ pub unsafe fn delete_person(who: Handle) {
     }
 }
 
+/// The last order for someone the game gave up on, and its reason.
+static FAILED_PERSON: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+pub fn failed_person() -> Option<(u32, u32)> {
+    (FAILED_PERSON.lock().unwrap_or_else(PoisonError::into_inner)).take()
+}
+
+unsafe extern "system" fn person_failed(number: *const u32, why: u32) {
+    if !number.is_null() {
+        let failed = Some((unsafe { number.read() }, why));
+        *FAILED_PERSON.lock().unwrap_or_else(PoisonError::into_inner) = failed;
+    }
+}
+
 static MADE_PEOPLE: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
 
 /// Who came since the last time, with the numbers they were ordered under.
@@ -4057,7 +4147,7 @@ unsafe fn have_person_made(
         }
         let sent = game::<Send>(PERSON_SEND)(
             &later(made),
-            &later(car_failed as *const c_void),
+            &later(person_failed as *const c_void),
             &later(car_wanted as *const c_void),
             &mut order,
             1,
@@ -4568,7 +4658,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 46;
+const HOOKS: usize = 49;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -4649,6 +4739,19 @@ fn fights() -> [Fight; HOOKS] {
         (BLAST, BLAST_BEGIN, blast as *const () as usize, &OWN_BLAST),
         (SIT, 5, story::<0> as *const () as usize, &OWN_STORY[0]),
         (ENTER, 6, enter as *const () as usize, &OWN_ENTER),
+        (
+            CLOSE_LIST,
+            6,
+            order_list::<0> as *const () as usize,
+            &OWN_LIST[0],
+        ),
+        (
+            DO_LIST,
+            6,
+            order_list::<1> as *const () as usize,
+            &OWN_LIST[1],
+        ),
+        (ARM, 6, arm as *const () as usize, &OWN_ARM),
         (SET_FLAG, 6, set_flag as *const () as usize, &OWN_SET_FLAG),
         (
             PUT_HEADING,
@@ -5397,6 +5500,8 @@ pub enum Told {
     Sit(usize, i8),
     /// Told to walk there and get in; -2 is any seat.
     Enter(Handle, i8),
+    /// Handed weapons: which ones, and why.
+    Arm(u32, u32),
     /// Something a mission sets for both main characters, or no longer.
     Flag(u16, Option<bool>),
     Go {
@@ -5411,6 +5516,8 @@ pub enum Told {
 
 static OWN_STORY: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
 static OWN_ENTER: AtomicUsize = AtomicUsize::new(0);
+static OWN_LIST: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static OWN_ARM: AtomicUsize = AtomicUsize::new(0);
 static OWN_SET_FLAG: AtomicUsize = AtomicUsize::new(0);
 static STORY: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 /// The friend's body and the car they drive, while the story is listened to.
@@ -5513,19 +5620,90 @@ unsafe fn by_mission(asked: *mut Call) -> Option<u32> {
 /// In place of `ENTER`. The friend walks themselves.
 unsafe extern "system" fn enter(asked: *mut Call) {
     unsafe {
-        if by_mission(asked).is_some() {
+        if let Some(thread) = by_mission(asked) {
             let arg = |at: usize| (*asked).args.add(at).read();
             let car = [arg(2), arg(3)];
-            if person([arg(0), arg(1)]) as usize == PARTNER.load(Ordering::Relaxed)
-                && let Ok(seat @ -2..) = i8::try_from(arg(5) as i32)
+            let partner = PARTNER.load(Ordering::Relaxed);
+            if let Ok(seat @ -2..) = i8::try_from(arg(5) as i32)
                 && !vehicle(car).is_null()
             {
-                tell_story(Told::Enter(car, seat));
+                if arg(0) == 0 {
+                    lists().open = Some((thread, car, seat));
+                } else if person([arg(0), arg(1)]) as usize == partner {
+                    tell_story(Told::Enter(car, seat));
+                }
             }
         }
         let own = OWN_ENTER.load(Ordering::Acquire);
         std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked);
     }
+}
+
+/// Cars to get into, in lists of orders.
+struct Lists {
+    /// In the one a script writes now.
+    open: Option<(u32, Handle, i8)>,
+    closed: Vec<(u32, Handle, i8)>,
+}
+static ORDER_LISTS: Mutex<Lists> = Mutex::new(Lists {
+    open: None,
+    closed: Vec::new(),
+});
+const MOST_LISTS: usize = 32;
+
+fn lists() -> MutexGuard<'static, Lists> {
+    ORDER_LISTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// In place of `CLOSE_LIST` and `DO_LIST`. Of all the orders in a list, the
+/// friend has to know which car to get into.
+unsafe extern "system" fn order_list<const WHICH: usize>(asked: *mut Call) {
+    unsafe {
+        if let Some(thread) = by_mission(asked) {
+            let arg = |at: usize| (*asked).args.add(at).read();
+            if WHICH == 0 {
+                let list = arg(0) as u32;
+                let mut lists = lists();
+                lists.closed.retain(|l| l.0 != list);
+                if let Some((_, car, seat)) = lists.open.take_if(|o| o.0 == thread) {
+                    if lists.closed.len() >= MOST_LISTS {
+                        lists.closed.remove(0);
+                    }
+                    lists.closed.push((list, car, seat));
+                }
+            } else if person([arg(0), arg(1)]) as usize == PARTNER.load(Ordering::Relaxed) {
+                let list = arg(2) as u32;
+                let known = lists().closed.iter().find(|l| l.0 == list).copied();
+                if let Some((_, car, seat)) = known {
+                    tell_story(Told::Enter(car, seat));
+                }
+            }
+        }
+        let own = OWN_LIST[WHICH].load(Ordering::Acquire);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked);
+    }
+}
+
+/// In place of `ARM`. What it takes away stays with the friend.
+unsafe extern "system" fn arm(asked: *mut Call) {
+    unsafe {
+        if by_mission(asked).is_some() {
+            let arg = |at: usize| (*asked).args.add(at).read();
+            let partner = PARTNER.load(Ordering::Relaxed);
+            let which = arg(2) as u32;
+            if which != 0 && person([arg(0), arg(1)]) as usize == partner {
+                tell_story(Told::Arm(which, arg(3) as u32));
+            }
+        }
+        let own = OWN_ARM.load(Ordering::Acquire);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked);
+    }
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn hand_weapons([a, b]: Handle, which: u32, why: u32) {
+    unsafe { call(ARM, &mut [a, b, which.into(), why.into()]) };
 }
 
 /// What a mission set for the friend's body and for our own player.
@@ -5788,7 +5966,19 @@ pub unsafe fn stars([a, b]: Handle) -> u8 {
     stars.clamp(0, MOST_STARS.into()) as u8
 }
 
-/// The same for our own player from now on.
+/// What the police have on somebody, if the game keeps that for them.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn record([a, b]: Handle) -> Option<crate::law::Record> {
+    let score = unsafe { call(SCORE, &mut [a, b]) } as i32;
+    (score >= 0).then(|| crate::law::Record {
+        stars: unsafe { stars([a, b]) },
+        score,
+    })
+}
+
+/// The stars of our own player from now on.
 ///
 /// # Safety
 /// See `set_clock`.
@@ -5798,7 +5988,16 @@ pub unsafe fn set_stars(to: u8) {
         if me.is_null() {
             return;
         }
-        let [a, b] = handle(me);
+        put_stars(handle(me), to);
+    }
+}
+
+/// The same for anybody.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn put_stars([a, b]: Handle, to: u8) {
+    unsafe {
         if to == 0 {
             call(NO_STARS, &mut [a, b]);
         } else {
@@ -6196,7 +6395,8 @@ pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
     }
 }
 
-/// The things that have a part in a scene around here, the nearest first.
+/// The things that have a part in a scene around here, the nearest first. A
+/// script put them there, so they have a handle; the others must not get one.
 ///
 /// # Safety
 /// See `set_clock`.
@@ -6210,7 +6410,7 @@ pub unsafe fn scene_things(place: [f32; 3]) -> Vec<Handle> {
             let there = crate::car::place_of(&unsafe { matrix(t.1) });
             (apart(there, place), t.1)
         })
-        .filter(|t| t.0 < REACH)
+        .filter(|t| t.0 < REACH && unsafe { has_handle(t.1) })
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.into_iter()

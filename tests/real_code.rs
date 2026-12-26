@@ -203,6 +203,19 @@ extern "system" fn switch(at: usize, name: u32, a: u8, b: u8, c: u8, task: usize
     SWITCHES.lock().unwrap().push((name, [a, b, c], task));
     PLAYED.store(name, SeqCst);
 }
+/// Those that have no handle yet, and how many were made anew.
+static NAMELESS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const NAME_KIND: u32 = 0x4E41;
+extern "system" fn extra(list: u64, kind: u32) -> *const u64 {
+    static HAS: [u64; 2] = [0, 1];
+    if kind != NAME_KIND {
+        return script_part(list as usize, kind) as *const u64;
+    }
+    match NAMELESS.lock().unwrap().contains(&(list - 0x10)) {
+        true => std::ptr::null(),
+        false => HAS.as_ptr(),
+    }
+}
 extern "system" fn handle(person: u64, out: *mut [u64; 2], how: u32) {
     assert_eq!(how, 2);
     unsafe { out.write([person, 1]) }
@@ -1067,6 +1080,8 @@ extern "system" fn door_order<const WHICH: usize>(call: *const *const u64) {
     DOOR_ORDERS.lock().unwrap().push((WHICH, args[0], with));
 }
 
+/// Somebody the police keep nothing about.
+const NO_RECORD: u64 = 0xF00;
 /// Who has how many stars.
 static STARS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 extern "system" fn stars(call: *const *mut u64) {
@@ -1076,7 +1091,15 @@ extern "system" fn stars(call: *const *mut u64) {
 }
 extern "system" fn set_stars(call: *const *const u64) {
     let [who, _, to] = args::<3>(call);
-    STARS.lock().unwrap().push((who, to as u32));
+    let mut stars = STARS.lock().unwrap();
+    stars.retain(|s| s.0 != who);
+    stars.push((who, to as u32));
+}
+extern "system" fn score(call: *const *mut u64) {
+    let [who] = args::<1>(call.cast());
+    let stars = STARS.lock().unwrap();
+    let score = stars.iter().find(|s| s.0 == who).map_or(0, |s| s.1 * 100);
+    answer(call, if who == NO_RECORD { u32::MAX } else { score });
 }
 extern "system" fn no_stars(call: *const *const u64) {
     let [who, _] = args::<2>(call);
@@ -1591,6 +1614,12 @@ extern "system" fn horn(car: usize, how: u32, long: i32) {
 extern "system" fn no_horn(car: usize, _: u32) {
     HONKS.lock().unwrap().retain(|c| *c != car);
 }
+/// Weapons handed out: which ones, and why.
+static HANDED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+extern "system" fn hand(call: *const *const u64) {
+    let [_, _, which, why] = args::<4>(call);
+    HANDED.lock().unwrap().push((which, why));
+}
 /// What is set for whom: person, which one, on.
 static FLAGS_SET: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 extern "system" fn put_flag(call: *const *const u64) {
@@ -1753,7 +1782,7 @@ fn script(at: usize, args: &mut [u64]) {
 /// The mod plays the guest's PC, this test is the host.
 #[test]
 fn the_friend_goes_along() {
-    // `story` or `street`: only that half, so that both can run at once.
+    // `things`, `story`, `scene` or `street`: only that part, so that all can run at once.
     let half = std::env::var_os("REAL_CODE_HALF");
     let Some(image) = std::env::var_os("POSE_TEST_IMAGE") else {
         panic!("set POSE_TEST_IMAGE")
@@ -1777,6 +1806,7 @@ fn the_friend_goes_along() {
         table.add(0x33).write(0);
         let pools = zeroed(0x400);
         put(pools, 0x330, 1u64);
+        put(game as *mut u8, 0x744_5E14, NAME_KIND);
         put(game as *mut u8, 0xABB_EECC, 0x40u32);
         put(game as *mut u8, 0xABB_EED8, table);
         put(game as *mut u8, 0xABB_EEE8, pools);
@@ -1874,7 +1904,6 @@ fn the_friend_goes_along() {
         (0x4BC_DF30, model_of as *const () as usize),
         (0x446_1060, load_model as *const () as usize),
         (0x446_95E0, model_loaded as *const () as usize),
-        (0x4E8_F430, script_part as *const () as usize),
         (0x4E9_29D0, model_known as *const () as usize),
         (0x1A2_3380, remove_person as *const () as usize),
         (0x9E_A7E0, remove_car as *const () as usize),
@@ -1894,6 +1923,7 @@ fn the_friend_goes_along() {
         (0x5CC_9AC0, news as *const () as usize),
         (0x284_AA10, switch as *const () as usize),
         (0x2A_6520, handle as *const () as usize),
+        (0x4E8_F430, extra as *const () as usize),
         (0x3C1_4370, invincible as *const () as usize),
         (0x4BD_5CB0, calm as *const () as usize),
         (0x450_9330, teleport as *const () as usize),
@@ -1919,6 +1949,7 @@ fn the_friend_goes_along() {
         (0x4A8_2850, gun as *const () as usize),
         (0x4A9_0A10, show_gun as *const () as usize),
         (0x3E8_85A0, stars as *const () as usize),
+        (0x3E8_8620, score as *const () as usize),
         (0x3C0_E450, in_scene as *const () as usize),
         (0x446_A220, focus as *const () as usize),
         (0x445_C750, no_focus as *const () as usize),
@@ -2084,7 +2115,22 @@ fn the_friend_goes_along() {
     }
     // Behind what the hooks moved: undoes the beginning, then these.
     GAME.store(game, SeqCst);
-    let undone: [(usize, &[u8], usize); 16] = [
+    let undone: [(usize, &[u8], usize); 19] = [
+        (
+            0x44B_D930 + 6,
+            &[0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E],
+            nothing as *const () as usize,
+        ),
+        (
+            0x44C_77F0 + 6,
+            &[0x48, 0x83, 0xC4, 0x38, 0x5F, 0x5E],
+            nothing as *const () as usize,
+        ),
+        (
+            0x4A8_7EA0 + 6,
+            &[0x48, 0x83, 0xC4, 0x38, 0x5F, 0x5E],
+            hand as *const () as usize,
+        ),
         (
             0x4BF_A020 + 6,
             &[0x48, 0x83, 0xC4, 0x58, 0x5F, 0x5E],
@@ -2533,7 +2579,7 @@ fn the_friend_goes_along() {
         stand(thing, [x, 50.0, 8.0], 0.0);
         thing
     };
-    if half != Some("story".into()) {
+    if half.is_none() || half == Some("things".into()) {
         // They get out and we take the wheel: now we say where it is.
         let mut on_foot = drives(at(125.0, 1.0), None);
         (0..40).for_each(|_| frame(on_foot.clone()));
@@ -2803,6 +2849,9 @@ fn the_friend_goes_along() {
         calm();
         log();
     }
+    if half == Some("things".into()) {
+        return;
+    }
     if half != Some("street".into()) {
         // The host's weather, slow motion and goal, through the game's own code.
         let kinds = zeroed(3 * 0x38);
@@ -2976,338 +3025,348 @@ fn the_friend_goes_along() {
         calm();
         let heard = std::mem::take(&mut *MUSIC.lock().unwrap());
         assert_eq!(heard, [0x4086_2D5C]);
-        // A fence that breaks here is told, and one that broke there breaks.
-        let around = Row8::new(game, 4);
-        let fence = |at: usize, x: f32| {
-            let one = around.fill(at, 0x8_0020 + at as u32, 0);
-            let (whole, kind, parts) = (zeroed(0x200), zeroed(0x40), zeroed(0x200));
-            let (cache, left) = (zeroed(0x200), zeroed(0x20));
-            unsafe {
-                put(one.entity, 0x30, 4u8);
-                put(one.entity, 0x34, 1u8);
-                put(one.entity, 0xB0, 0x10u32);
-                put(one.entity, 0x38, whole);
-                put(whole, 0x1A8, kind);
-                put(kind, 0x36, 3u16);
-                put(kind, 0x28, parts);
-                (0..3).for_each(|i| put(parts, 0x48 + i * 0x50, i as i16));
-                put(whole, 0x170, cache);
-                put(cache, 0x180, left);
-            }
-            stand(one.entity, [x, 50.0, 7.0], 0.0);
-            (one.entity, left)
-        };
-        let (fences, wait) = ([fence(0, 101.0), fence(1, 110.0)], |ms| {
+        if half != Some("scene".into()) {
+            // A fence that breaks here is told, and one that broke there breaks.
+            let around = Row8::new(game, 4);
+            let fence = |at: usize, x: f32| {
+                let one = around.fill(at, 0x8_0020 + at as u32, 0);
+                let (whole, kind, parts) = (zeroed(0x200), zeroed(0x40), zeroed(0x200));
+                let (cache, left) = (zeroed(0x200), zeroed(0x20));
+                unsafe {
+                    put(one.entity, 0x30, 4u8);
+                    put(one.entity, 0x34, 1u8);
+                    put(one.entity, 0xB0, 0x10u32);
+                    put(one.entity, 0x38, whole);
+                    put(whole, 0x1A8, kind);
+                    put(kind, 0x36, 3u16);
+                    put(kind, 0x28, parts);
+                    (0..3).for_each(|i| put(parts, 0x48 + i * 0x50, i as i16));
+                    put(whole, 0x170, cache);
+                    put(cache, 0x180, left);
+                }
+                stand(one.entity, [x, 50.0, 7.0], 0.0);
+                (one.entity, left)
+            };
+            let (fences, wait) = ([fence(0, 101.0), fence(1, 110.0)], |ms| {
+                let from = Instant::now();
+                while from.elapsed() < Duration::from_millis(ms) {
+                    frame(host(near_me, JASON, 0.2));
+                }
+            });
+            wait(250);
+            friend.events();
+            unsafe { put(fences[0].1, 2, -1i16) };
+            stand(fences[0].0, [102.5, 50.0, 7.0], 0.0);
+            wait(300);
+            let broke = |x: f32, off: u64| {
+                Event::Broke(Broke {
+                    model: 0xCAFE,
+                    place: [x, 50.0, 7.0],
+                    off,
+                })
+            };
+            assert_eq!(friend.events(), [broke(101.0, 0b010)], "where it stood");
+            asks(broke(110.2, 0b101));
+            wait(250);
+            let second = fences[1].0 as u64;
+            let broken = std::mem::take(&mut *PARTS_BROKEN.lock().unwrap());
+            assert_eq!(broken, [(second, 0), (second, 2)]);
+            unsafe { (0..3).for_each(|i| put(fences[1].1, i * 2, if i == 1 { 0 } else { -1i16 })) };
+            wait(250);
+            assert_eq!(friend.events(), [], "that is theirs");
+            unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
+            // The same for one that is pushed, once it lies still.
+            let around = Row8::new(game, 4);
+            let bins = [0usize, 1].map(|at| {
+                let one = around.fill(at, 0x8_0030 + at as u32, 0).entity;
+                unsafe {
+                    put(one, 0, ways);
+                    put(one, 0x30, 4u8);
+                    put(one, 0x34, 1u8);
+                }
+                stand(one, [101.0 + at as f32 * 9.0, 50.0, 7.0], 0.0);
+                one
+            });
+            wait(500);
+            friend.events();
+            stand(bins[0], [103.0, 50.0, 7.0], 0.0);
+            wait(500);
+            let moved = |from: f32, to: f32| {
+                Event::Moved(Moved {
+                    model: 0xCAFE,
+                    from: [from, 50.0, 7.0],
+                    place: [to, 50.0, 7.0],
+                    turn: [0.0, 0.0, 0.0, 1.0],
+                })
+            };
+            let told = friend.events();
+            let [Event::Moved(told)] = told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!((told.model, told.from, told.place), {
+                (0xCAFE, [101.0, 50.0, 7.0], [103.0, 50.0, 7.0])
+            });
+            assert!(near(told.turn[3], 1.0, 0.001));
+            asks(moved(110.0, 107.0));
+            wait(500);
+            assert!(close(where_is(bins[1]), [107.0, 50.0, 7.0]));
+            assert_eq!(friend.events(), [], "that is theirs");
+            unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
+            // The map as the host's scripts have it; rooms wait for their building.
+            let change = |what, a, b, place| Change {
+                what,
+                a,
+                b,
+                place,
+                round: 5.0,
+                flags: [false, true],
+            };
+            let chair = change(map::SET, 0xC4A1, 0xB1D6, [10.0, 20.0, 30.0]);
+            let map_asked = || std::mem::take(&mut *MAP_ASKED.lock().unwrap());
+            asks(Event::Map(change(map::NO_PIECE, 0x1111, 0, [0.0; 3])));
+            asks(Event::Map(chair));
+            asks(Event::Map(change(map::HIDE, 0x2222, 0, [1.0, 2.0, 3.0])));
+            let float = |v: f32| u64::from(v.to_bits());
+            assert_eq!(
+                map_asked(),
+                [
+                    (1, vec![0x1111]),
+                    (
+                        4,
+                        vec![
+                            float(1.0) | float(2.0) << 32,
+                            float(3.0),
+                            float(5.0),
+                            0x2222,
+                            0,
+                            1
+                        ]
+                    )
+                ]
+            );
+            BUILT.store(1, SeqCst);
             let from = Instant::now();
-            while from.elapsed() < Duration::from_millis(ms) {
+            while from.elapsed() < Duration::from_millis(1_100) {
                 frame(host(near_me, JASON, 0.2));
             }
-        });
-        wait(250);
-        friend.events();
-        unsafe { put(fences[0].1, 2, -1i16) };
-        stand(fences[0].0, [102.5, 50.0, 7.0], 0.0);
-        wait(300);
-        let broke = |x: f32, off: u64| {
-            Event::Broke(Broke {
-                model: 0xCAFE,
-                place: [x, 50.0, 7.0],
-                off,
-            })
-        };
-        assert_eq!(friend.events(), [broke(101.0, 0b010)], "where it stood");
-        asks(broke(110.2, 0b101));
-        wait(250);
-        let second = fences[1].0 as u64;
-        let broken = std::mem::take(&mut *PARTS_BROKEN.lock().unwrap());
-        assert_eq!(broken, [(second, 0), (second, 2)]);
-        unsafe { (0..3).for_each(|i| put(fences[1].1, i * 2, if i == 1 { 0 } else { -1i16 })) };
-        wait(250);
-        assert_eq!(friend.events(), [], "that is theirs");
-        unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
-        // The same for one that is pushed, once it lies still.
-        let around = Row8::new(game, 4);
-        let bins = [0usize, 1].map(|at| {
-            let one = around.fill(at, 0x8_0030 + at as u32, 0).entity;
-            unsafe {
-                put(one, 0, ways);
-                put(one, 0x30, 4u8);
-                put(one, 0x34, 1u8);
-            }
-            stand(one, [101.0 + at as f32 * 9.0, 50.0, 7.0], 0.0);
-            one
-        });
-        wait(500);
-        friend.events();
-        stand(bins[0], [103.0, 50.0, 7.0], 0.0);
-        wait(500);
-        let moved = |from: f32, to: f32| {
-            Event::Moved(Moved {
-                model: 0xCAFE,
-                from: [from, 50.0, 7.0],
-                place: [to, 50.0, 7.0],
-                turn: [0.0, 0.0, 0.0, 1.0],
-            })
-        };
-        let told = friend.events();
-        let [Event::Moved(told)] = told[..] else {
-            panic!("{told:?}")
-        };
-        assert_eq!((told.model, told.from, told.place), {
-            (0xCAFE, [101.0, 50.0, 7.0], [103.0, 50.0, 7.0])
-        });
-        assert!(near(told.turn[3], 1.0, 0.001));
-        asks(moved(110.0, 107.0));
-        wait(500);
-        assert!(close(where_is(bins[1]), [107.0, 50.0, 7.0]));
-        assert_eq!(friend.events(), [], "that is theirs");
-        unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
-        // The map as the host's scripts have it; rooms wait for their building.
-        let change = |what, a, b, place| Change {
-            what,
-            a,
-            b,
-            place,
-            round: 5.0,
-            flags: [false, true],
-        };
-        let chair = change(map::SET, 0xC4A1, 0xB1D6, [10.0, 20.0, 30.0]);
-        let map_asked = || std::mem::take(&mut *MAP_ASKED.lock().unwrap());
-        asks(Event::Map(change(map::NO_PIECE, 0x1111, 0, [0.0; 3])));
-        asks(Event::Map(chair));
-        asks(Event::Map(change(map::HIDE, 0x2222, 0, [1.0, 2.0, 3.0])));
-        let float = |v: f32| u64::from(v.to_bits());
-        assert_eq!(
-            map_asked(),
-            [
-                (1, vec![0x1111]),
-                (
-                    4,
-                    vec![
-                        float(1.0) | float(2.0) << 32,
-                        float(3.0),
-                        float(5.0),
-                        0x2222,
-                        0,
-                        1
-                    ]
-                )
-            ]
-        );
-        BUILT.store(1, SeqCst);
-        let from = Instant::now();
-        while from.elapsed() < Duration::from_millis(1_100) {
-            frame(host(near_me, JASON, 0.2));
-        }
-        assert_eq!(map_asked(), [(2, vec![0x77, 0xC4A1, 0, 1])]);
-        // What the host's people say: with our bodies, and at the host's line.
-        let talking = zeroed(0xC00);
-        TALKING.store(talking as usize, SeqCst);
-        unsafe { put(game as *mut u8, 0xAB7_39C0, talking) };
-        let says = |line: u16| {
-            asks(Event::Talk(Talk {
-                id: 0x5CE,
-                line,
-                cast: vec![(7, talk::HOST), (8, talk::FRIEND), (9, 0x7_7777)],
-            }))
-        };
-        let asked = || std::mem::take(&mut *TALK_ASKED.lock().unwrap());
-        says(0);
-        let (theirs, ours) = (body.entity as u64, me.entity as u64);
-        assert_eq!(
-            asked(),
-            [(0, 0x5CE, 0, 0), (1, 0x5CE, theirs, 7), (1, 0x5CE, ours, 8)]
-        );
-        says(3);
-        assert_eq!(asked(), [(3, 0x5CE, 3, 0)]);
-        asks(Event::NoTalk(0x5CE));
-        let from = Instant::now();
-        while from.elapsed() < Duration::from_millis(2_200) {
-            frame(host(near_me, JASON, 0.2));
-        }
-        assert_eq!(asked(), [(2, 0x5CE, 0, 0)]);
-        unsafe { put(game as *mut u8, 0xAB7_39C0, 0usize) };
-        // What we call out goes there, and theirs comes from their body.
-        calm();
-        friend.events();
-        LAST_SAID.lock().unwrap().push((ours, 0x369A_D86F));
-        calm();
-        assert_eq!(friend.events(), [Event::Words(talk::FRIEND, 0x369A_D86F)]);
-        asks(Event::Words(talk::HOST, 0x9D6E_2D2F));
-        asks(Event::Words(talk::FRIEND, 1));
-        asks(Event::Words(0x7_7777, 1));
-        calm();
-        assert_eq!(*SAID.lock().unwrap(), [(theirs, 0x9D6E_2D2F)]);
-        // Their blood is on their body here, and goes off again.
-        let wounds = Blood {
-            pack: 0x44FE_F28F,
-            how: [0.0, 1.0],
-            flags: [false, true, false],
-        };
-        asks(Event::Blood(talk::HOST, wounds));
-        asks(Event::Blood(talk::FRIEND, wounds));
-        asks(Event::Blood(0x7_7777, wounds));
-        asks(Event::Blood(talk::HOST, Blood::default()));
-        let theirs = theirs as usize;
-        assert_eq!(
-            std::mem::take(&mut *BLED.lock().unwrap()),
-            [(theirs, wounds), (theirs, Blood::default())]
-        );
-        // Glass they hit breaks here, once.
-        panes(game as *mut u8, [5.0, 6.0, 7.0]);
-        let hit = Glass {
-            pane: [5.0, 6.0, 7.0],
-            how: 2,
-            at: [5.0, 6.5, 7.0],
-            push: [9.0, 0.0, 0.0],
-        };
-        asks(Event::Glass(hit));
-        asks(Event::Glass(hit));
-        asks(Event::Glass(Glass {
-            pane: [50.0, 6.0, 7.0],
-            ..hit
-        }));
-        let same = (2, 2, [5.0, 6.5, 7.0, 0.0], [9.0, 0.0, 0.0, 0.0]);
-        assert_eq!(std::mem::take(&mut *GLASS_HITS.lock().unwrap()), [same]);
-        // How marked they look, when ours looks different.
-        let looks = zeroed(0x980);
-        unsafe { put(looks, 0x970, 0.5f32) };
-        LOOKS_PART.store(looks as usize, SeqCst);
-        let skin = zeroed(0x3C0);
-        unsafe { put(skin, 0x374, 0.2f32) };
-        SKIN_PART.store(skin as usize, SeqCst);
-        asks(Event::Marked(talk::HOST, [52, 22, 1, 2, 3]));
-        asks(Event::Marked(0x7_7777, [90; 5]));
-        let skins =
-            || [0x374, 0x3A0, 0x3AC, 0x3A4].map(|at| unsafe { skin.add(at).cast::<f32>().read() });
-        assert_eq!(skins(), [0.2, 0.0, 0.0, 0.0], "near enough");
-        asks(Event::Marked(talk::HOST, [75, 25, 100, 50, 0]));
-        assert_eq!(skins(), [0.25, 1.0, 0.5, 0.0]);
-        LOOKS_PART.store(0, SeqCst);
-        assert_eq!(
-            std::mem::take(&mut *LEVELS.lock().unwrap()),
-            [(theirs, 0.75)]
-        );
-        // What the host's mission sets for both, until it is over.
-        FLAGS_SET.lock().unwrap().clear();
-        let set = || {
-            let all = FLAGS_SET.lock().unwrap();
-            all.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>()
-        };
-        for (on, now) in [
-            (Some(true), 1),
-            (Some(false), 0),
-            (Some(true), 1),
-            (None, 0),
-        ] {
-            asks(Event::Flag(528, on));
-            calm();
-            assert_eq!(set(), [(528, now)], "{on:?}");
-        }
-        // A junction goes on from where the host's is, by the game's own sums.
-        {
-            let junction = zeroed(0xD00);
-            let table = zeroed(0x220);
-            unsafe {
-                for at in 0..32 {
-                    put(table, at / 16 * 0x110 + at % 16, 0x80u8);
-                }
-                // Where the game itself looks for this node.
-                let hash = |n: u32| {
-                    let n = (n >> 16 ^ n).wrapping_mul(0x85EB_CA6B);
-                    let n = (n >> 13 ^ n).wrapping_mul(0xC2B2_AE35);
-                    n >> 16 ^ n
-                };
-                let node = 0x0005_0123u32;
-                let group = (hash(node) >> 7 & 1) as usize * 0x110;
-                put(table, group + 3, hash(node) as u8 & 0x7F);
-                put(table, group + 0x10 + 3 * 16, node);
-                put(table, group + 0x18 + 3 * 16, junction);
-                put(junction, 0xBE0, node);
-                put(junction, 0xBE4, 60_000u32);
-                put(junction, 0xBE8, 500u32);
-                put(junction, 0xC64, 1u8);
-                put(game as *mut u8, 0xA95_5174, 1_000_000u32);
-                put(game as *mut u8, 0xABB_EF40, 777u32);
-                put(game as *mut u8, 0xA1E_78C8, table);
-                put(game as *mut u8, 0xA1E_78C0, 2u32);
-            }
-            type Where = unsafe extern "system" fn(u32, u32) -> u32;
-            let goes: Where = unsafe { std::mem::transmute(game + 0x51E_BB90) };
-            let read = |at: usize| unsafe { junction.add(at).cast::<u32>().read() };
-            let at = || unsafe { goes(60_000, read(0xBE8)) };
-            let mut to = Light {
-                node: 0x0005_0123,
-                round: 60_000,
-                at: 40_500,
-                held: None,
+            assert_eq!(map_asked(), [(2, vec![0x77, 0xC4A1, 0, 1])]);
+            // What the host's people say: with our bodies, and at the host's line.
+            let talking = zeroed(0xC00);
+            TALKING.store(talking as usize, SeqCst);
+            unsafe { put(game as *mut u8, 0xAB7_39C0, talking) };
+            let says = |line: u16| {
+                asks(Event::Talk(Talk {
+                    id: 0x5CE,
+                    line,
+                    cast: vec![(7, talk::HOST), (8, talk::FRIEND), (9, 0x7_7777)],
+                }))
             };
-            assert_eq!(at(), 40_500);
-            to.at = 20_000;
-            to.held = Some(Stop {
-                how: [1, 0, 1, 0],
-                ways: 6,
-                left: 9_000,
-            });
-            asks(Event::Light(to));
+            let asked = || std::mem::take(&mut *TALK_ASKED.lock().unwrap());
+            says(0);
+            let (theirs, ours) = (body.entity as u64, me.entity as u64);
+            assert_eq!(
+                asked(),
+                [(0, 0x5CE, 0, 0), (1, 0x5CE, theirs, 7), (1, 0x5CE, ours, 8)]
+            );
+            says(3);
+            assert_eq!(asked(), [(3, 0x5CE, 3, 0)]);
+            asks(Event::NoTalk(0x5CE));
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_millis(2_200) {
+                frame(host(near_me, JASON, 0.2));
+            }
+            assert_eq!(asked(), [(2, 0x5CE, 0, 0)]);
+            unsafe { put(game as *mut u8, 0xAB7_39C0, 0usize) };
+            // What we call out goes there, and theirs comes from their body.
             calm();
-            assert!((20_000..21_000).contains(&at()), "{}", at());
-            assert_eq!((read(0xC30), read(0xC34)), (0x1_0001, 6));
-            assert!((8_000..=9_000).contains(&read(0xC38)) && read(0xC3C) == 777);
-            to.held = None;
-            to.round = 50_000;
-            asks(Event::Light(to));
+            friend.events();
+            LAST_SAID.lock().unwrap().push((ours, 0x369A_D86F));
             calm();
-            assert_eq!(read(0xC30), 0x1_0001, "not the same junction");
-            to.round = 60_000;
-            asks(Event::Light(to));
+            assert_eq!(friend.events(), [Event::Words(talk::FRIEND, 0x369A_D86F)]);
+            asks(Event::Words(talk::HOST, 0x9D6E_2D2F));
+            asks(Event::Words(talk::FRIEND, 1));
+            asks(Event::Words(0x7_7777, 1));
             calm();
-            assert_eq!((read(0xC30), read(0xC38)), (0, 0));
-            unsafe { put(game as *mut u8, 0xA1E_78C0, 0u32) };
+            assert_eq!(*SAID.lock().unwrap(), [(theirs, 0x9D6E_2D2F)]);
+            // Their blood is on their body here, and goes off again.
+            let wounds = Blood {
+                pack: 0x44FE_F28F,
+                how: [0.0, 1.0],
+                flags: [false, true, false],
+            };
+            asks(Event::Blood(talk::HOST, wounds));
+            asks(Event::Blood(talk::FRIEND, wounds));
+            asks(Event::Blood(0x7_7777, wounds));
+            asks(Event::Blood(talk::HOST, Blood::default()));
+            let theirs = theirs as usize;
+            assert_eq!(
+                std::mem::take(&mut *BLED.lock().unwrap()),
+                [(theirs, wounds), (theirs, Blood::default())]
+            );
+            // Glass they hit breaks here, once.
+            panes(game as *mut u8, [5.0, 6.0, 7.0]);
+            let hit = Glass {
+                pane: [5.0, 6.0, 7.0],
+                how: 2,
+                at: [5.0, 6.5, 7.0],
+                push: [9.0, 0.0, 0.0],
+            };
+            asks(Event::Glass(hit));
+            asks(Event::Glass(hit));
+            asks(Event::Glass(Glass {
+                pane: [50.0, 6.0, 7.0],
+                ..hit
+            }));
+            let same = (2, 2, [5.0, 6.5, 7.0, 0.0], [9.0, 0.0, 0.0, 0.0]);
+            assert_eq!(std::mem::take(&mut *GLASS_HITS.lock().unwrap()), [same]);
+            // How marked they look, when ours looks different.
+            let looks = zeroed(0x980);
+            unsafe { put(looks, 0x970, 0.5f32) };
+            LOOKS_PART.store(looks as usize, SeqCst);
+            let skin = zeroed(0x3C0);
+            unsafe { put(skin, 0x374, 0.2f32) };
+            SKIN_PART.store(skin as usize, SeqCst);
+            asks(Event::Marked(talk::HOST, [52, 22, 1, 2, 3]));
+            asks(Event::Marked(0x7_7777, [90; 5]));
+            let skins = || {
+                [0x374, 0x3A0, 0x3AC, 0x3A4].map(|at| unsafe { skin.add(at).cast::<f32>().read() })
+            };
+            assert_eq!(skins(), [0.2, 0.0, 0.0, 0.0], "near enough");
+            asks(Event::Marked(talk::HOST, [75, 25, 100, 50, 0]));
+            assert_eq!(skins(), [0.25, 1.0, 0.5, 0.0]);
+            LOOKS_PART.store(0, SeqCst);
+            assert_eq!(
+                std::mem::take(&mut *LEVELS.lock().unwrap()),
+                [(theirs, 0.75)]
+            );
+            HANDED.lock().unwrap().clear();
+            asks(Event::Arm(0xBEEF, 0x10AD));
+            calm();
+            assert_eq!(*HANDED.lock().unwrap(), [(0xBEEF, 0x10AD)]);
+            // What the host's mission sets for both, until it is over.
+            FLAGS_SET.lock().unwrap().clear();
+            let set = || {
+                let all = FLAGS_SET.lock().unwrap();
+                all.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>()
+            };
+            for (on, now) in [
+                (Some(true), 1),
+                (Some(false), 0),
+                (Some(true), 1),
+                (None, 0),
+            ] {
+                asks(Event::Flag(528, on));
+                calm();
+                assert_eq!(set(), [(528, now)], "{on:?}");
+            }
+            // A junction goes on from where the host's is, by the game's own sums.
+            {
+                let junction = zeroed(0xD00);
+                let table = zeroed(0x220);
+                unsafe {
+                    for at in 0..32 {
+                        put(table, at / 16 * 0x110 + at % 16, 0x80u8);
+                    }
+                    // Where the game itself looks for this node.
+                    let hash = |n: u32| {
+                        let n = (n >> 16 ^ n).wrapping_mul(0x85EB_CA6B);
+                        let n = (n >> 13 ^ n).wrapping_mul(0xC2B2_AE35);
+                        n >> 16 ^ n
+                    };
+                    let node = 0x0005_0123u32;
+                    let group = (hash(node) >> 7 & 1) as usize * 0x110;
+                    put(table, group + 3, hash(node) as u8 & 0x7F);
+                    put(table, group + 0x10 + 3 * 16, node);
+                    put(table, group + 0x18 + 3 * 16, junction);
+                    put(junction, 0xBE0, node);
+                    put(junction, 0xBE4, 60_000u32);
+                    put(junction, 0xBE8, 500u32);
+                    put(junction, 0xC64, 1u8);
+                    put(game as *mut u8, 0xA95_5174, 1_000_000u32);
+                    put(game as *mut u8, 0xABB_EF40, 777u32);
+                    put(game as *mut u8, 0xA1E_78C8, table);
+                    put(game as *mut u8, 0xA1E_78C0, 2u32);
+                }
+                type Where = unsafe extern "system" fn(u32, u32) -> u32;
+                let goes: Where = unsafe { std::mem::transmute(game + 0x51E_BB90) };
+                let read = |at: usize| unsafe { junction.add(at).cast::<u32>().read() };
+                let at = || unsafe { goes(60_000, read(0xBE8)) };
+                let mut to = Light {
+                    node: 0x0005_0123,
+                    round: 60_000,
+                    at: 40_500,
+                    held: None,
+                };
+                assert_eq!(at(), 40_500);
+                to.at = 20_000;
+                to.held = Some(Stop {
+                    how: [1, 0, 1, 0],
+                    ways: 6,
+                    left: 9_000,
+                });
+                asks(Event::Light(to));
+                calm();
+                assert!((20_000..21_000).contains(&at()), "{}", at());
+                assert_eq!((read(0xC30), read(0xC34)), (0x1_0001, 6));
+                assert!((8_000..=9_000).contains(&read(0xC38)) && read(0xC3C) == 777);
+                to.held = None;
+                to.round = 50_000;
+                asks(Event::Light(to));
+                calm();
+                assert_eq!(read(0xC30), 0x1_0001, "not the same junction");
+                to.round = 60_000;
+                asks(Event::Light(to));
+                calm();
+                assert_eq!((read(0xC30), read(0xC38)), (0, 0));
+                unsafe { put(game as *mut u8, 0xA1E_78C0, 0u32) };
+            }
+            // The song of the host's radio, if ours plays the same one.
+            unsafe { put(game as *mut u8, 0xAB5_CDF8, 0x50usize) };
+            let moved = || std::mem::take(&mut *SONG_MOVED.lock().unwrap());
+            *SONG.lock().unwrap() = [20.0, 180.5];
+            line_up(&[0x51]);
+            let told = |now: u32, at: f32, next: Option<u32>| fight::Song {
+                at,
+                long: 180.5,
+                now: [SORT, now],
+                next: next.map(|n| [SORT, n]),
+            };
+            let sings = |station: u32, at: f32, long: f32| {
+                assert_eq!(long, 180.5);
+                asks(Event::Song(station, told(0x51, at, None)));
+                calm();
+                moved()
+            };
+            assert_eq!(sings(0x4AEC_77DA, 20.4, 180.5), [], "close enough");
+            assert_eq!(sings(0x1234, 90.0, 180.5), [], "no such station");
+            // It plays something else: away with that, then with what was next.
+            let station = the_station();
+            let skipped = || unsafe {
+                let at = (station as *mut u8).add(0x3A8).cast::<f64>();
+                at.replace(0.0) as f32
+            };
+            assert_eq!(skipped(), 0.0);
+            asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
+            calm();
+            assert_eq!(skipped(), 0.0, "nothing is lined up");
+            line_up(&[0x51, 0x99]);
+            asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
+            calm();
+            assert_eq!(skipped(), 161.0);
+            line_up(&[0x99, 0x53]);
+            asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
+            calm();
+            assert_eq!(skipped(), 200.5);
+            line_up(&[0x51]);
+            moved();
+            for _ in 0..5 {
+                assert_eq!(sings(0x4AEC_77DA, 90.0, 180.5), [(0x4AEC_77DA, 90.0)]);
+            }
+            assert_eq!(sings(0x4AEC_77DA, 90.0, 180.5), [], "it does not move");
         }
-        // The song of the host's radio, if ours plays the same one.
-        unsafe { put(game as *mut u8, 0xAB5_CDF8, 0x50usize) };
-        let moved = || std::mem::take(&mut *SONG_MOVED.lock().unwrap());
-        *SONG.lock().unwrap() = [20.0, 180.5];
-        line_up(&[0x51]);
-        let told = |now: u32, at: f32, next: Option<u32>| fight::Song {
-            at,
-            long: 180.5,
-            now: [SORT, now],
-            next: next.map(|n| [SORT, n]),
-        };
-        let sings = |station: u32, at: f32, long: f32| {
-            assert_eq!(long, 180.5);
-            asks(Event::Song(station, told(0x51, at, None)));
-            calm();
-            moved()
-        };
-        assert_eq!(sings(0x4AEC_77DA, 20.4, 180.5), [], "close enough");
-        assert_eq!(sings(0x1234, 90.0, 180.5), [], "no such station");
-        // It plays something else: away with that, then with what was next.
-        let station = the_station();
-        let skipped = || unsafe {
-            let at = (station as *mut u8).add(0x3A8).cast::<f64>();
-            at.replace(0.0) as f32
-        };
-        assert_eq!(skipped(), 0.0);
-        asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
-        calm();
-        assert_eq!(skipped(), 0.0, "nothing is lined up");
-        line_up(&[0x51, 0x99]);
-        asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
-        calm();
-        assert_eq!(skipped(), 161.0);
-        line_up(&[0x99, 0x53]);
-        asks(Event::Song(0x4AEC_77DA, told(0x53, 40.0, None)));
-        calm();
-        assert_eq!(skipped(), 200.5);
-        line_up(&[0x51]);
-        moved();
-        for _ in 0..5 {
-            assert_eq!(sings(0x4AEC_77DA, 90.0, 180.5), [(0x4AEC_77DA, 90.0)]);
+        if half == Some("story".into()) {
+            return;
         }
-        assert_eq!(sings(0x4AEC_77DA, 90.0, 180.5), [], "it does not move");
         // The host's money, and a game that will not do it.
         make_purses(game);
         let second = || {
@@ -3427,7 +3486,7 @@ fn the_friend_goes_along() {
         assert_eq!(&words().0, &"", "taken away");
         on(1);
     }
-    if half == Some("story".into()) {
+    if half == Some("scene".into()) {
         return;
     }
     // Left from before.
@@ -4380,6 +4439,20 @@ fn the_friend_goes_along() {
         ACTORS.lock().unwrap().extend(playing);
         let found = unsafe { hook::scene_things([1.0, 2.0, 3.0]) };
         assert_eq!(found, [[cup.entity as u64, 1]]);
+        // Handles are few: none for those in no scene, and none of the last.
+        NAMELESS.lock().unwrap().push(cup.entity as u64);
+        assert_eq!(unsafe { hook::scene_things([1.0, 2.0, 3.0]) }, [[0; 2]; 0]);
+        let names = zeroed(0x40);
+        for (used, gets) in [(1000u32, true), (1700, false)] {
+            unsafe {
+                put(names, 0xC, [1850, used]);
+                put(game as *mut u8, 0x98F_84A0, names);
+                assert_eq!(hook::handle(cup.entity)[0] != 0, gets, "{used}");
+                assert_ne!(hook::handle(far.entity)[0], 0, "has one");
+            }
+        }
+        unsafe { put(game as *mut u8, 0x98F_84A0, 0usize) };
+        NAMELESS.lock().unwrap().clear();
         unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
         // Who says what here.
         let (all, line) = (zeroed(0xC00), 5u32);
@@ -4438,6 +4511,13 @@ fn the_friend_goes_along() {
         STARS.lock().unwrap().push((who, 4));
         assert_eq!(unsafe { hook::stars([who, 1]) }, 4);
         assert_eq!(unsafe { hook::stars([van_handle, 1]) }, 0);
+        let record = |who| unsafe { hook::record([who, 1]) }.map(|r| (r.stars, r.score));
+        assert_eq!(record(who), Some((4, 400)));
+        unsafe { hook::put_stars([who, 1], 2) };
+        assert_eq!(record(who), Some((2, 200)));
+        unsafe { hook::put_stars([who, 1], 0) };
+        assert_eq!(record(who), Some((0, 0)));
+        assert_eq!(record(NO_RECORD), None, "not everybody has one");
         STARS.lock().unwrap().clear();
         THREAD.store(6, SeqCst);
         go(0x3C1_3640, who);
@@ -4472,6 +4552,29 @@ fn the_friend_goes_along() {
         );
         assert_eq!(gets_in(other.entity as u64, van_handle, -1), []);
         assert_eq!(gets_in(who, 0, -1), []);
+        // The same in a list of orders, which says for whom only at its end.
+        let list = |number: u64, car: u64| {
+            if car != 0 {
+                assert_eq!(gets_in(0, car, 0), []);
+            }
+            ask(0x44B_D930, &mut [number]);
+        };
+        let does = |who: u64, number: u64| {
+            ask(0x44C_77F0, &mut [who, 1, number]);
+            take_story()
+        };
+        list(3, van_handle);
+        list(4, 0);
+        assert_eq!(does(who, 4), [], "nothing about a car");
+        assert_eq!(does(other.entity as u64, 3), []);
+        assert_eq!(does(who, 3), [Told::Enter([van_handle, 1], 0)]);
+        list(3, 0);
+        assert_eq!(does(who, 3), [], "the number is used again");
+        // Weapons, but never taken away.
+        ask(0x4A8_7EA0, &mut [who, 1, 0xBEEF, 0x10AD]);
+        ask(0x4A8_7EA0, &mut [who, 1, 0, 0xD15C]);
+        ask(0x4A8_7EA0, &mut [other.entity as u64, 1, 0xBEEF, 0x10AD]);
+        assert_eq!(take_story(), [Told::Arm(0xBEEF, 0x10AD)]);
         // What it sets for both of us, and not what is only for the partner.
         let flags = |who: u64, which: u64, on: u64| {
             ask(0x4BD_8670, &mut [who, 1, which, on]);

@@ -27,20 +27,32 @@ once while doing so and shared cars are barely tried. Make a manual save first.
 - Hits, shots, explosions, fire, blood, breaking glass, wrecked cars and flat tyres.
   You can't hurt each other.
 - You can ride a train together.
-- Weather, slow motion, stars, trains, and things that break or get pushed around.
+- Weather, slow motion, trains, and things that break or get pushed around.
 - Story missions of the host: goals, markers, doors, music, talk with subtitles and
   cutscenes show on the guest's side too. The host's game runs the mission.
 - When a mission wants the guest in a car, they are told to get in, and are put in the
-  right seat if they stand at it for a few seconds.
+  right seat if they stand at it for a few seconds. Weapons a mission hands the partner
+  go to the guest.
+- Each of you has your own wanted stars. Only what you do together, or right next to each
+  other, gives them to both.
 - Bank money (BucketMe) is shared: what the guest earns or spends there counts for the
   host too. Cash in the pocket is each player's own.
 
-**Nearly everything since 0.4.0 was only checked without the game running.** Expect
-crashes. Try it outside a mission first. New in 0.7.0:
-missions tell the guest to get into cars, and what a mission sets for both characters
-reaches both. It does not connect to 0.6.0 or older, so both of you have to update.
+**Most of it was only checked without the game running.** Tried in the real game, with two
+copies on one PC: connecting, seeing each other move, clothes, time of day, and the host's
+people and cars. Not tried there: driving together, weapons, stars and missions. Expect
+crashes, and try it outside a mission first.
 
-Not in it yet: dents in cars, weapons a mission hands to the partner. News, adverts and DJ talk on the radio can differ.
+New in 0.8.0:
+
+- Fixed a crash during cutscenes while both are connected. 0.5.0 to 0.7.0 have it, so update.
+- Your friend's body stays when the game hangs for a moment, and is no longer thrown away
+  when it comes late on a slow PC. Clothes that didn't load are tried again.
+- Own stars for each player, weapons from missions, and F5.
+
+It does not connect to 0.7.0 or older, so both of you have to update.
+
+Not in it yet: dents in cars. News, adverts and DJ talk on the radio can differ.
 
 ## Install
 
@@ -82,7 +94,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.5.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.8.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -91,7 +103,7 @@ Give it the link to this page. For the assistant:
 
 It turns itself on when both are in the game and takes the guest to the host.
 **F6** turns it on or off, **F7** takes you to your friend, **F8** gets you into
-their car.
+their car. **F5** is for the host only and brings the friend over.
 `one-world.log` in the `mods` folder says what is wrong if it doesn't work. After a
 crash, a line with `TROUBLE` in it says where: the log of the start
 before is kept as `one-world-before.log`.

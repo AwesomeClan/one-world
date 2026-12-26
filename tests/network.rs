@@ -670,8 +670,9 @@ fn only_the_friend_gets_in() {
     }
     assert_eq!(b.open(&three), Ok(Opened::Data(b"three".to_vec())));
     let mut other = three.clone();
-    other[4] = 9;
-    assert_eq!(b.open(&other), Err(Refused::OtherVersion(9)));
+    other[4] += 1;
+    let version = other[4];
+    assert_eq!(b.open(&other), Err(Refused::OtherVersion(version)));
     assert_eq!(b.open(b"GET / HTTP/1.1"), Err(Refused::NotOurs));
 
     // Another key.

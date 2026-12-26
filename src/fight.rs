@@ -162,6 +162,8 @@ pub enum Event {
     /// Something the host's mission sets for both main characters; without a
     /// value it is over.
     Flag(u16, Option<bool>),
+    /// The host's mission hands the friend weapons: which ones, and why.
+    Arm(u32, u32),
     /// A junction of the host's, and what its traffic lights do.
     Light(Light),
     /// What a station of the host's plays.
@@ -235,6 +237,11 @@ impl Event {
                 out.push(2);
                 out.extend(car.to_le_bytes());
                 out.extend(loss.pack());
+            }
+            Event::Arm(which, why) => {
+                out.push(26);
+                out.extend(which.to_le_bytes());
+                out.extend(why.to_le_bytes());
             }
             Event::Flag(which, on) => {
                 out.push(25);
@@ -519,6 +526,10 @@ impl Event {
                 };
                 (train.kind != 0).then_some(Event::Train(train))
             }
+            26 => match (number(r)?, number(r)?) {
+                (0, _) => None,
+                (which, why) => Some(Event::Arm(which, why)),
+            },
             25 => {
                 let which = u16::from_le_bytes(r.take()?);
                 let on = match r.byte()? {

@@ -136,6 +136,23 @@ fn failing_and_starting_again() {
 }
 
 #[test]
+fn the_host_calls_the_friend() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    // Also from close by, where a wall may be between us.
+    for (x, s) in [(500.0, 0), (6.0, 20)] {
+        let then = now + Duration::from_secs(s);
+        let Some(Event::Go { place, car, .. }) = led.call(&us(0.0), &friend(x), then) else {
+            panic!("not from {x}")
+        };
+        assert!(!car && place[0].hypot(place[1]) < 2.0);
+    }
+    let mut dead = friend(500.0);
+    dead.health = 0;
+    assert_eq!(led.call(&us(0.0), &dead, now), None);
+}
+
+#[test]
 fn the_story_jumps() {
     let mut led = Led::default();
     let mut now = Instant::now() + Duration::from_secs(60);
@@ -222,4 +239,44 @@ fn the_friend_gets_in_themselves() {
         led.hear(flag, &friend(0.0), now),
         Some(Event::Flag(528, Some(true)))
     );
+}
+
+#[test]
+fn weapons_are_handed_over_once() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    let mut arm = |which, s| {
+        let order = Order::Arm(which, 1);
+        led.hear(order, &friend(0.0), now + Duration::from_secs(s))
+    };
+    assert_eq!(arm(5, 0), Some(Event::Arm(5, 1)));
+    assert_eq!(arm(5, 2), None);
+    assert_eq!(arm(6, 2), Some(Event::Arm(6, 1)));
+    assert_eq!(arm(6, 9), Some(Event::Arm(6, 1)), "the mission began again");
+}
+
+#[test]
+fn a_late_body_is_taken() {
+    let mut orders = one_world::stand_in::Orders::default();
+    assert!(!orders.has(0) && !orders.has(1));
+    let (first, second) = (orders.another(), orders.another());
+    assert!(orders.has(first) && orders.has(second) && !orders.has(second + 1));
+    // Somebody else's looks now.
+    orders.forget();
+    assert!(!orders.has(first) && !orders.has(second));
+    let third = orders.another();
+    assert!(orders.has(third) && !orders.has(second));
+}
+
+#[test]
+fn a_body_stays_while_the_game_hangs() {
+    let mut body = one_world::stand_in::StandIn::default();
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    assert!(!body.waits(false, at(0)));
+    assert!(body.waits(true, at(1)) && body.waits(true, at(5)));
+    // Back in time: the next gap counts from its own start.
+    assert!(!body.waits(false, at(5)));
+    assert!(body.waits(true, at(8)) && body.waits(true, at(12)));
+    assert!(!body.waits(true, at(13)), "really gone");
 }

@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 /// A body that was ordered and did not come.
 const LATE: Duration = Duration::from_secs(10);
+/// How long a body waits while nothing comes from the friend: a new one can
+/// take longer than the game hung.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub enum Make {
     Load(u64),
@@ -31,16 +34,53 @@ impl Make {
     }
 }
 
+/// The numbers of the orders that still count. A slow PC brings a body after
+/// the next one was ordered already, and it is as good.
+#[derive(Default)]
+pub struct Orders {
+    last: u32,
+    many: u32,
+}
+
+impl Orders {
+    pub fn another(&mut self) -> u32 {
+        self.last = self.last.wrapping_add(1);
+        self.many += 1;
+        self.last
+    }
+
+    pub fn has(&self, number: u32) -> bool {
+        self.last.wrapping_sub(number) < self.many
+    }
+
+    /// What is still on its way is not for us any more.
+    pub fn forget(&mut self) {
+        self.many = 0;
+    }
+}
+
 #[derive(Default)]
 pub struct StandIn {
     /// Whose looks the body has.
     character: u32,
     body: Option<Handle>,
     ordered: Option<Instant>,
-    number: u32,
+    orders: Orders,
+    /// Since when we don't know where the friend is.
+    unsure: Option<Instant>,
 }
 
 impl StandIn {
+    /// Whether what we have stays through a frame in which we don't know where
+    /// the friend is.
+    pub fn waits(&mut self, unsure: bool, now: Instant) -> bool {
+        if !unsure {
+            self.unsure = None;
+            return false;
+        }
+        now - *self.unsure.get_or_insert(now) < PATIENCE
+    }
+
     /// One frame: the body if it is there, and what has to be done.
     ///
     /// # Safety
@@ -53,11 +93,17 @@ impl StandIn {
             self.character = character;
             self.ordered = None;
             // What is still on its way is not for us any more.
-            self.number = self.number.wrapping_add(1);
+            self.orders.forget();
+        }
+        if let Some((number, why)) = hook::failed_person().filter(|f| self.orders.has(f.0)) {
+            crate::say(&format!(
+                "the friend's body {number} did not come, reason {why}"
+            ));
         }
         for (number, handle) in hook::made_people() {
-            if number == self.number && wanted.is_some() && self.body.is_none() {
+            if self.orders.has(number) && wanted.is_some() && self.body.is_none() {
                 self.body = Some(handle);
+                crate::say(&format!("the friend's body {number} is here"));
                 self.ordered = None;
             } else {
                 work.push(Make::Delete(handle));
@@ -72,13 +118,15 @@ impl StandIn {
                 return (person, work);
             }
             self.body = None;
+            crate::say("the game took the friend's body away");
         }
         if self.ordered.is_none_or(|t| t.elapsed() >= LATE) {
             let model = unsafe { hook::model_of(character) };
             if model != 0 && unsafe { hook::model_loaded(model) } {
-                self.number = self.number.wrapping_add(1);
+                let number = self.orders.another();
                 self.ordered = Some(Instant::now());
-                work.push(Make::Order(self.number, model, place));
+                crate::say(&format!("the friend's body {number} is ordered"));
+                work.push(Make::Order(number, model, place));
             } else if model != 0 {
                 work.push(Make::Load(model));
             }
