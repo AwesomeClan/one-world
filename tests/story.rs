@@ -37,6 +37,7 @@ fn friend(x: f32) -> Player {
         shot: None,
         dark: false,
         ride: None,
+        slips: Vec::new(),
     }
 }
 

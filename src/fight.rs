@@ -2,12 +2,13 @@
 //! game decides about its people and cars, and each player's own game about
 //! that player; whoever moves a car decides about its damage.
 
-use crate::broken::{Broke, Moved};
+use crate::broken::{Broke, Knocked, MOST_PUSH, MOST_SPIN, Moved, Worn};
 use crate::dented::Dent;
 use crate::doors::Order;
 use crate::lights::{self, Held, Light};
 use crate::map::Change;
 use crate::marks::{MOST_CHANGES, Mark};
+use crate::shed::{MOST_GROUPS, Off};
 use crate::skeleton::apart;
 use crate::talk::{MOST_CAST, MOST_LINE, Talk};
 use crate::trains::{self, Train};
@@ -150,7 +151,8 @@ pub enum Event {
     /// How far one of us has pushed a door open, in hundredths.
     Swing(u64, i8),
     /// What Jason and Lucia have in the bank.
-    Cash(crate::cash::Told),
+    /// `true`: what they carry, else what is in the bank.
+    Cash(bool, crate::cash::Told),
     /// What a mission of the host does with its music.
     Music(u32),
     /// Something that is said in the host's game, and one that is over.
@@ -181,12 +183,21 @@ pub enum Event {
     Broke(Broke),
     /// Something of the world was pushed and lies still again.
     Moved(Moved),
+    /// Something of the world was knocked over, or a piece of it flew off.
+    Knocked(Knocked),
+    /// Something of the world was damaged and still holds together.
+    Worn(Worn),
     /// Out of this car: whoever sends it takes the wheel.
     Take(u32),
+    /// We are on the way into this car of theirs, to this seat; `garage::NOT`
+    /// for no longer.
+    Enter(u32, i8),
     /// Something typed in the chat.
     Say(String),
     /// How a car is dented, or a part of it.
     Dent(u32, Dent),
+    /// These parts of a car are gone, and with `true` all others are there again.
+    Shed(u32, bool, Off),
 }
 
 /// In seconds; some stations play one mix for hours.
@@ -357,6 +368,23 @@ impl Event {
                 floats(out, &moved.place);
                 out.extend(crate::wire::pack_turn(moved.turn).to_le_bytes());
             }
+            Event::Knocked(knocked) => {
+                out.push(31);
+                out.extend(knocked.model.to_le_bytes());
+                floats(out, &knocked.from);
+                floats(out, &knocked.place);
+                out.extend(crate::wire::pack_turn(knocked.turn).to_le_bytes());
+                floats(out, &knocked.push);
+                floats(out, &knocked.spin);
+                out.push(u8::from(knocked.piece.is_some()));
+                out.extend(knocked.piece.unwrap_or(0).to_le_bytes());
+            }
+            Event::Worn(worn) => {
+                out.push(34);
+                out.extend(worn.model.to_le_bytes());
+                floats(out, &worn.place);
+                out.extend(worn.parts.to_le_bytes());
+            }
             Event::Broke(broke) => {
                 out.push(16);
                 out.extend(broke.model.to_le_bytes());
@@ -382,12 +410,18 @@ impl Event {
                 out.push(12);
                 out.extend(which.to_le_bytes());
             }
-            Event::Cash(told) => {
+            Event::Cash(wallet, told) => {
                 out.push(11);
+                out.push(u8::from(*wallet));
                 let now = told.now.map(|now| now.unwrap_or(-1));
                 let all = now.iter().chain(&told.sums);
                 all.for_each(|a| out.extend(a.to_le_bytes()));
                 out.extend(told.start.to_le_bytes());
+            }
+            Event::Enter(car, seat) => {
+                out.push(33);
+                out.extend(car.to_le_bytes());
+                out.push(*seat as u8);
             }
             Event::Take(car) => {
                 out.push(29);
@@ -409,6 +443,13 @@ impl Event {
                     out.push(*on);
                     out.extend(by.map(|v| v as u8));
                 }
+            }
+            Event::Shed(car, anew, off) => {
+                out.push(30);
+                out.extend(car.to_le_bytes());
+                out.push(*anew as u8);
+                out.push(off.len() as u8);
+                out.extend(off);
             }
             Event::Swing(door, open) => {
                 out.push(10);
@@ -554,6 +595,25 @@ impl Event {
                 };
                 (train.kind != 0).then_some(Event::Train(train))
             }
+            33 => {
+                let car = u32::from_le_bytes(r.take()?);
+                let [seat] = r.take::<1>()?.map(|s| s as i8);
+                (crate::garage::NOT..16)
+                    .contains(&seat)
+                    .then_some(Event::Enter(car, seat))
+            }
+            30 => {
+                let car = number(r)?;
+                let anew = match r.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let count = r.byte()?;
+                let one = |_| r.byte().filter(|g| *g < MOST_GROUPS);
+                let off = (0..count).map(one).collect::<Option<Off>>()?;
+                (car != 0 && (anew || count > 0)).then_some(Event::Shed(car, anew, off))
+            }
             29 => Some(Event::Take(u32::from_le_bytes(r.take()?))),
             28 => {
                 let long = usize::from(u16::from_le_bytes(r.take()?));
@@ -644,6 +704,33 @@ impl Event {
                 };
                 (moved.model != 0).then_some(Event::Moved(moved))
             }
+            31 => {
+                let vector = |r: &mut Reader, most: f32| {
+                    Some([r.float(most)?, r.float(most)?, r.float(most)?])
+                };
+                let knocked = Knocked {
+                    model: u64::from_le_bytes(r.take()?),
+                    from: spot(r)?,
+                    place: spot(r)?,
+                    turn: crate::wire::unpack_turn(u64::from_le_bytes(r.take()?)),
+                    push: vector(r, MOST_PUSH)?,
+                    spin: vector(r, MOST_SPIN)?,
+                    piece: {
+                        let piece = r.byte().filter(|p| *p < 2)? != 0;
+                        let off = u64::from_le_bytes(r.take()?);
+                        piece.then_some(off)
+                    },
+                };
+                (knocked.model != 0).then_some(Event::Knocked(knocked))
+            }
+            34 => {
+                let worn = Worn {
+                    model: u64::from_le_bytes(r.take()?),
+                    place: spot(r)?,
+                    parts: u64::from_le_bytes(r.take()?),
+                };
+                (worn.model != 0 && worn.parts != 0).then_some(Event::Worn(worn))
+            }
             16 => {
                 let model = u64::from_le_bytes(r.take()?);
                 let place = spot(r)?;
@@ -666,6 +753,7 @@ impl Event {
             }
             12 => Some(Event::Music(u32::from_le_bytes(r.take()?))),
             11 => {
+                let wallet = r.byte().filter(|w| *w < 2)? == 1;
                 let mut all = [0i64; 4];
                 for amount in &mut all {
                     *amount = i64::from_le_bytes(r.take()?);
@@ -674,11 +762,12 @@ impl Event {
                 let good = [a, b].iter().all(|a| (-1..MOST_MONEY).contains(a))
                     && sums.iter().all(|a| a.abs() < MOST_MONEY);
                 let start = u32::from_le_bytes(r.take()?);
-                good.then_some(Event::Cash(crate::cash::Told {
+                let told = crate::cash::Told {
                     now: [a, b].map(|a| (a >= 0).then_some(a)),
                     start,
                     sums,
-                }))
+                };
+                good.then_some(Event::Cash(wallet, told))
             }
             10 => {
                 let door = u64::from_le_bytes(r.take()?);

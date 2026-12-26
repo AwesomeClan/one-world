@@ -1,3 +1,5 @@
+use one_world::broken::{Broken, Do, Knocked, Worn};
+use one_world::car;
 use one_world::cash::{self, Account, Cash, Change, Stack};
 use one_world::doors::{self, FLAGS, FREE, OPEN, Order, Swings, USE};
 use one_world::fight::{self, Blood, Glass};
@@ -5,6 +7,7 @@ use one_world::fight::{
     Blast, Causes, Dents, Event, Front, Hit, Hurt, Inbox, MINE, Mend, NOBODY, NONE, Outbox, Shot,
     Verdict, YOURS, pack_shots, read_shots,
 };
+use one_world::hook::Loose;
 use one_world::lights::{Held, Light, Lights};
 use one_world::map;
 use one_world::marks::{self, MOST_CHANGES, Mark};
@@ -243,6 +246,43 @@ fn nonsense_is_refused() {
     assert!(
         read(Event::Marked(3, [100, 0, 1, 2, 3])) && !read(Event::Marked(3, [0, 0, 0, 0, 101]))
     );
+    let knocked = |push: f32, piece| {
+        Event::Knocked(Knocked {
+            model: 7,
+            from: [1.0, 2.0, 3.0],
+            place: [2.0, 2.0, 3.0],
+            turn: [0.0, 0.0, 0.0, 1.0],
+            push: [push, 0.0, 1.0],
+            spin: [0.0, 3.0, 0.0],
+            piece,
+        })
+    };
+    let arrives = |event: Event| {
+        let (mut bytes, mut inbox) = (Vec::new(), Inbox::default());
+        event.pack(&mut bytes);
+        inbox.add(0, 1, &bytes);
+        inbox.take()
+    };
+    for piece in [None, Some(0), Some(u64::MAX)] {
+        let told = arrives(knocked(20.0, piece));
+        let ([Event::Knocked(a)], Event::Knocked(b)) = (&told[..], knocked(20.0, piece)) else {
+            panic!("{told:?}")
+        };
+        // A turn is rounded on its way.
+        assert!((a.turn[3] - 1.0).abs() < 0.001);
+        assert_eq!(Knocked { turn: b.turn, ..*a }, b);
+    }
+    assert_eq!(arrives(knocked(500.0, None)), []);
+    assert_eq!(arrives(knocked(f32::NAN, None)), []);
+    let worn = |parts| {
+        let place = [1.0, 2.0, 3.0];
+        Event::Worn(Worn {
+            model: 7,
+            place,
+            parts,
+        })
+    };
+    assert!(read(worn(5)) && !read(worn(0)));
     assert!(read(blood(0.5)) && !read(blood(f32::NAN)));
     assert!(!read(talk(0, 0, 1)) && !read(talk(9, 2_001, 1)));
     assert!(!read(Event::Swing(0, 5)) && read(Event::Music(u32::MAX)));
@@ -281,11 +321,12 @@ fn nonsense_is_refused() {
         assert!(read(Event::Flag(528, on)) && !read(Event::Flag(1200, on)));
     }
     let cash = |now, sums| {
-        Event::Cash(cash::Told {
+        let told = cash::Told {
             now,
             start: 9,
             sums,
-        })
+        };
+        Event::Cash(true, told)
     };
     assert!(read(cash([Some(0), None], [-5_000_000_000, 5])));
     assert!(!read(cash([Some(1 << 41), None], [0; 2])) && !read(cash([None; 2], [0, 1 << 41])));
@@ -611,4 +652,184 @@ fn traffic_lights_go_together() {
     assert_eq!(host.news(&all[1..], after(4_000)), []);
     assert_eq!(host.news(&all, after(4_000)).len(), 1, "it was gone");
     assert_eq!(guest.wrong(&[light(1, 3)], after(60_000)), [], "long ago");
+}
+
+/// A sign on its base, in one game.
+fn sign(id: u32, x: f32) -> Loose {
+    Loose {
+        id,
+        at: std::ptr::null(),
+        matrix: standing(x),
+        off: 0,
+        worn: 0,
+        rooted: true,
+        active: false,
+        piece: false,
+    }
+}
+fn standing(x: f32) -> car::Matrix {
+    let mut m = [[0.0; 4]; 4];
+    (0..3).for_each(|i| m[i][i] = 1.0);
+    car::moved(&m, [x, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0])
+}
+fn sees(game: &mut Broken, things: &[Loose]) -> Vec<Event> {
+    game.look(things, 0.1, |_| 7, |_| [9.0, 0.0, 1.0])
+}
+fn does(game: &mut Broken, host: bool, told: Vec<Event>) -> Vec<Do> {
+    told.into_iter().for_each(|event| game.heard(event));
+    game.wanted(host, |_| 7)
+}
+
+#[test]
+fn a_sign_falls_in_both_games() {
+    let (mut here, mut there) = (Broken::default(), Broken::default());
+    let (mut ours, mut theirs) = (sign(1, 10.0), sign(9, 10.02));
+    for _ in 0..3 {
+        assert_eq!(sees(&mut here, &[ours, sign(2, 14.0)]), []);
+        assert_eq!(sees(&mut there, &[theirs, sign(8, 14.0)]), []);
+    }
+    // Off its base it is told at once, even before it moves far.
+    (ours.rooted, ours.active) = (false, true);
+    ours.matrix = car::moved(&ours.matrix, [10.05, 0.0, 5.0], [0.0, 0.05, 0.0, 0.998]);
+    let told = sees(&mut here, &[ours, sign(2, 14.0)]);
+    let [Event::Knocked(k)] = told[..] else {
+        panic!("{told:?}")
+    };
+    assert_eq!((k.push, k.piece), ([9.0, 0.0, 1.0], None));
+    assert!((k.spin[1] - 1.0).abs() < 0.1, "{:?}", k.spin);
+    let acts = does(&mut there, false, told);
+    let [Do::Knock(9, now)] = acts[..] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(now, k);
+    // It flies and falls: once told here, never told back there.
+    let lying = [0.0, 0.707, 0.0, 0.707];
+    let mut back = Vec::new();
+    let mut more = Vec::new();
+    for step in 0..12 {
+        let x = 10.0 + step.min(6) as f32;
+        for one in [&mut ours, &mut theirs] {
+            (one.rooted, one.active) = (false, step < 6);
+            one.matrix = car::moved(&one.matrix, [x, 0.0, 5.0], lying);
+        }
+        // The one they told about lands elsewhere at first.
+        theirs.matrix = car::moved(&theirs.matrix, [x + 1.0, 0.0, 5.0], lying);
+        more.extend(sees(&mut here, &[ours, sign(2, 14.0)]));
+        back.extend(sees(&mut there, &[theirs, sign(8, 14.0)]));
+    }
+    assert_eq!(back, []);
+    let [Event::Moved(moved)] = more[..] else {
+        panic!("{more:?}")
+    };
+    assert_eq!(
+        (moved.from, moved.place),
+        ([10.0, 0.0, 5.0], [16.0, 0.0, 5.0])
+    );
+    let acts = does(&mut there, false, more);
+    assert!(
+        matches!(acts[..], [Do::Move(9, [16.0, 0.0, 5.0], _)]),
+        "{acts:?}"
+    );
+    theirs.matrix = ours.matrix;
+    for _ in 0..5 {
+        assert_eq!(sees(&mut there, &[theirs, sign(8, 14.0)]), []);
+    }
+    // Later they push the same one: found by where it lies now.
+    theirs.active = true;
+    theirs.matrix = car::moved(&theirs.matrix, [16.5, 0.0, 5.0], lying);
+    let told = sees(&mut there, &[theirs, sign(8, 14.0)]);
+    let acts = does(&mut here, true, told);
+    assert!(matches!(acts[..], [Do::Knock(1, _)]), "{acts:?}");
+}
+
+#[test]
+fn a_sign_that_only_tips_over_is_told() {
+    let mut game = Broken::default();
+    let mut one = sign(1, 10.0);
+    (0..3).for_each(|_| assert_eq!(sees(&mut game, &[one]), []));
+    one.rooted = false;
+    one.matrix = car::moved(&one.matrix, [10.0, 0.0, 5.0], [0.0, 0.707, 0.0, 0.707]);
+    let told: Vec<_> = (0..6).flat_map(|_| sees(&mut game, &[one])).collect();
+    assert!(
+        matches!(told[..], [Event::Knocked(_), Event::Moved(_)]),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn both_hit_it_at_once() {
+    let mut told = Vec::new();
+    let mut games = [Broken::default(), Broken::default()];
+    let mut one = sign(1, 10.0);
+    for game in &mut games {
+        one = sign(1, 10.0);
+        (0..3).for_each(|_| assert_eq!(sees(game, &[one]), []));
+        (one.rooted, one.active) = (false, true);
+        one.matrix = car::moved(&one.matrix, [10.5, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0]);
+        told.push(sees(game, &[one]));
+    }
+    let [host, guest] = &mut games;
+    assert_eq!(
+        does(host, true, told.pop().unwrap()),
+        [],
+        "the host's counts"
+    );
+    assert_eq!(does(guest, false, told.pop().unwrap()).len(), 1);
+    let ends = |game: &mut Broken| (0..5).flat_map(|_| sees(game, &[one])).collect::<Vec<_>>();
+    assert!(matches!(ends(host)[..], [Event::Moved(_)]));
+    assert_eq!(ends(guest), []);
+}
+
+#[test]
+fn pieces_and_damage_are_told_once() {
+    let (mut here, mut there) = (Broken::default(), Broken::default());
+    let mut lamp = sign(1, 10.0);
+    for game in [&mut here, &mut there] {
+        (0..3).for_each(|_| assert_eq!(sees(game, &[lamp]), []));
+    }
+    lamp.worn = 0b1;
+    let told = sees(&mut here, &[lamp]);
+    assert!(matches!(told[..], [Event::Worn(Worn { parts: 1, .. })]));
+    assert_eq!(does(&mut there, false, told), [Do::Wear(1, 1)]);
+    assert_eq!(sees(&mut there, &[lamp]), [], "that is theirs");
+    lamp.off = 0b110;
+    let top = Loose {
+        id: 5,
+        off: 0b001,
+        rooted: false,
+        active: true,
+        piece: true,
+        ..lamp
+    };
+    let told = sees(&mut here, &[lamp, top]);
+    let [Event::Broke(_), Event::Knocked(k)] = told[..] else {
+        panic!("{told:?}")
+    };
+    assert_eq!(k.piece, Some(0b001));
+    // Their piece comes a moment after the part was broken off.
+    assert_eq!(does(&mut there, false, told), [Do::Break(1, 0b110)]);
+    assert_eq!(sees(&mut there, &[lamp, top]), [], "that is theirs");
+    let acts = does(&mut there, false, vec![]);
+    assert!(matches!(acts[..], [Do::Knock(5, _)]), "{acts:?}");
+    assert_eq!(sees(&mut here, &[lamp, top]), []);
+}
+
+#[test]
+fn what_someone_holds_is_left_alone() {
+    let (mut here, mut there) = (Broken::default(), Broken::default());
+    let mut one = sign(1, 10.0);
+    let sees = |game: &mut Broken, one: Loose| game.look(&[one], 0.1, |_| 0, |_| [0.0; 3]);
+    for _ in 0..3 {
+        assert_eq!(sees(&mut here, one), []);
+        assert_eq!(sees(&mut there, one), []);
+    }
+    (one.rooted, one.active) = (false, true);
+    one.matrix = car::moved(&one.matrix, [11.0, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(sees(&mut here, one), []);
+    there.heard(Event::Worn(Worn {
+        model: 7,
+        place: [10.0, 0.0, 5.0],
+        parts: 1,
+    }));
+    assert_eq!(there.wanted(false, |_| 0), []);
 }

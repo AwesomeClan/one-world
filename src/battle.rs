@@ -14,7 +14,9 @@ use crate::lights::Lights;
 use crate::link::Link;
 use crate::map;
 use crate::marks;
+use crate::shed::Sheds;
 use crate::skeleton::apart;
+use crate::store::Seen;
 use crate::story::Obey;
 use crate::talk;
 use crate::trains;
@@ -97,6 +99,7 @@ pub struct Battle {
     causes: Causes,
     dents: Dents,
     dented: Dented,
+    sheds: Sheds,
     looked: HashMap<u32, Instant>,
     /// Whose health was set, to what and when.
     health: Option<(u32, u8, Instant)>,
@@ -143,6 +146,8 @@ pub struct Battle {
     said: talk::Heard,
     talked: Option<Instant>,
     cash: Cash,
+    wallets: Cash,
+    store: Seen,
     pub counts: Counts,
 }
 
@@ -278,10 +283,12 @@ impl Battle {
             }
             if !me.is_null() {
                 self.broken
-                    .step(link, place_of(&hook::matrix(me)), &scene.things);
+                    .step(link, scene.host, place_of(&hook::matrix(me)), &scene.things);
                 let held = self.held(scene.host);
                 self.swings.tell(link, place_of(&hook::matrix(me)), &held);
-                self.cash.step(link, scene.host);
+                self.cash.step(link, scene.host, false);
+                self.wallets.step(link, scene.host, true);
+                self.store.step(place_of(&hook::matrix(me)));
             }
             self.copies.step();
             self.their_doors.step();
@@ -696,7 +703,8 @@ impl Battle {
                 Event::Mark(id, mark) if !scene.host => unsafe { self.copies.show(id, mark) },
                 Event::NoMark(id) if !scene.host => unsafe { self.copies.hide(id) },
                 Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
-                Event::Cash(told) => self.cash.heard(told, scene.host),
+                Event::Cash(true, told) => self.wallets.heard(told, scene.host),
+                Event::Cash(false, told) => self.cash.heard(told, scene.host),
                 Event::Music(which) if !scene.host => unsafe { hook::play_music(which) },
                 Event::Train(train) if !scene.host => self.their_trains.heard(train),
                 Event::Light(light) if !scene.host => self.lights.heard(light, Instant::now()),
@@ -705,8 +713,12 @@ impl Battle {
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
+                Event::Enter(car, seat) => crate::gets_in(car, seat),
                 Event::Dent(car, dent) => self.dented.heard(car, &dent),
-                Event::Broke(_) | Event::Moved(_) => self.broken.heard(event),
+                Event::Shed(car, anew, off) => self.sheds.heard(car, anew, &off),
+                Event::Broke(_) | Event::Moved(_) | Event::Knocked(_) | Event::Worn(_) => {
+                    self.broken.heard(event)
+                }
                 Event::Glass(hit) => {
                     if self.is_new(&hit) {
                         unsafe { hook::hit_glass(&hit) };
@@ -838,6 +850,13 @@ impl Battle {
                 if !gun.is_null() && hook::visible(gun) {
                     hook::show_gun(body.handle, false);
                 }
+                // What the friend wears is shown as things.
+                for place in hook::HOLSTERS {
+                    let gun = hook::object(hook::gun(body.handle, place));
+                    if !gun.is_null() && hook::visible(gun) {
+                        hook::show_holster(body.handle, place, false);
+                    }
+                }
             }
         }
         self.skin = Some((body.id, Instant::now(), wanted));
@@ -907,7 +926,10 @@ impl Battle {
                 ours: true,
             }));
         }
-        unsafe { self.dented.step(link, &cars) };
+        unsafe {
+            self.sheds.step(link, &cars);
+            self.dented.step(link, &cars);
+        }
     }
 
     /// Damage to cars that the other side moves: what we did is told, and the

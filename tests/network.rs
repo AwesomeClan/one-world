@@ -1,4 +1,4 @@
-use one_world::car::{self, Car, Lamps};
+use one_world::car::{self, Car, Lamps, MOST_WHEELS, Slip};
 use one_world::crowd::{
     self, CarNews, Held, Moves, News, PersonNews, Raw, RawCar, Seen, SeenCar, Stage, Teller,
 };
@@ -72,6 +72,7 @@ fn walker(seconds: f64) -> Player {
         shot: None,
         dark: false,
         ride: None,
+        slips: Vec::new(),
     }
 }
 
@@ -123,12 +124,14 @@ fn everything_arrives_as_it_was() {
             model: 0x1234_5678_9ABC,
             place: [id as f32, 2.0, 3.0],
             turn: [0.0, 0.0, 0.0, 1.0],
+            tint: 9,
             carry: 0x55AC_3519,
             turns: 3,
             yours: true,
             away: false,
         })
         .collect();
+    p.slips = (0..4).map(slip).collect();
     p.ride = Some(Ride {
         train: 0x4_0060,
         carriage: 3,
@@ -334,6 +337,7 @@ fn things_go_along() {
             model: 1,
             place: [x + 0.4, y, z + 1.0],
             turn: [0.0, 0.0, 0.0, 1.0],
+            tint: 9,
             carry: 0x55AC_3519,
             turns: 3,
             yours: true,
@@ -385,6 +389,47 @@ fn pose_apart(a: &Player, b: &Player) -> f32 {
             _ => f32::INFINITY,
         })
         .fold(0.0, f32::max)
+}
+
+fn slip(wheel: i16) -> Slip {
+    Slip {
+        wheel,
+        spin: -87.5,
+        moves: [0.5, -1.5, 0.0],
+        tread: [3.0, 28.0, 0.25],
+        now: [0.5, 6.0],
+        best: [0.0, 1.0],
+        worst: [0.0, 3.0],
+        ground: [4 << 32 | 7, 1 << 50 | 9],
+    }
+}
+
+#[test]
+fn wheels_that_slip_arrive() {
+    let mut p = walker(1.0);
+    p.slips = (0..20).map(slip).collect();
+    let bytes = wire::pack(&p);
+    let back = wire::unpack(&bytes).unwrap().slips;
+    assert_eq!(back, p.slips[..MOST_WHEELS]);
+    p.slips = vec![Slip {
+        spin: f32::NAN,
+        ..slip(0)
+    }];
+    assert!(wire::unpack(&wire::pack(&p)).is_none());
+    // As the game has it: up to 1 the tyre holds, beyond it lets go.
+    let loose = |now: f32, worst: f32| {
+        let (now, best, worst) = ([0.0, now], [0.0, 2.0], [0.0, worst]);
+        Slip {
+            now,
+            best,
+            worst,
+            ..slip(0)
+        }
+        .loose()
+    };
+    assert_eq!([loose(1.0, 4.0), loose(2.0, 4.0)], [0.5, 1.0]);
+    assert_eq!([loose(4.0, 4.0), loose(4.0, 0.0)], [2.5, 0.0]);
+    assert_eq!(Slip::default().loose(), 0.0);
 }
 
 #[test]
@@ -484,7 +529,7 @@ fn broken_packets_are_refused() {
                     .iter()
                     .all(|s| (*s as isize) < p.body.pose.len() as isize)
             );
-            assert_eq!(p.body.slots.len(), p.body.base_bones);
+            assert!((1..=p.body.slots.len()).contains(&p.body.base_bones));
         }
     }
     println!("{taken} of 200000 broken players were still sane");

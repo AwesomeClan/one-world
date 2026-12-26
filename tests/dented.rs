@@ -2,6 +2,7 @@
 
 use one_world::dented::{Dent, MOST_MOVES, Shape};
 use one_world::fight::{Event, Inbox, Outbox};
+use one_world::shed::{MOST_GROUPS, Off, Shed};
 use std::time::{Duration, Instant};
 
 type Points = Vec<[f32; 3]>;
@@ -136,4 +137,186 @@ fn another_car_and_nonsense_do_no_harm() {
     share(&mut big, &mut copy, true);
     println!("the biggest car: {:?}", start.elapsed());
     assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+/// A car of one game that can lose parts, and the memory it is in.
+struct Wreck {
+    shed: Shed,
+    memory: usize,
+    off: Off,
+    fell: bool,
+    /// The game doesn't take these off.
+    firm: Off,
+}
+
+impl Wreck {
+    fn new(memory: usize, off: &[u8]) -> Wreck {
+        Wreck {
+            shed: Shed::default(),
+            memory,
+            off: off.iter().copied().collect(),
+            fell: false,
+            firm: Off::new(),
+        }
+    }
+
+    fn look(&mut self, mine: bool, ours: bool, now: Instant) -> Option<(bool, Off)> {
+        let off = self.off.clone();
+        let work = self.shed.look(self.memory, off, mine, ours, now);
+        if work.mend {
+            assert!(work.take.is_empty(), "not at once");
+            self.off.clear();
+        }
+        if !work.take.is_empty() {
+            self.off.extend(work.take.difference(&self.firm));
+            self.fell = work.fall;
+            self.shed.done(self.off.clone());
+        }
+        work.tell
+    }
+}
+
+fn off(groups: &[u8]) -> Off {
+    groups.iter().copied().collect()
+}
+
+/// What one game tells goes over the network to the other.
+fn send(told: (bool, Off), to: &mut Wreck, now: Instant) {
+    let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
+    let event = Event::Shed(7, told.0, told.1);
+    out.add(&event);
+    let (first, count, bytes) = out.send(now).unwrap();
+    inbox.add(first, count, &bytes).unwrap();
+    assert_eq!(inbox.take(), std::slice::from_ref(&event));
+    if let Event::Shed(_, anew, off) = event {
+        to.shed.heard(anew, &off, now);
+    }
+}
+
+#[test]
+fn parts_come_off_in_both_games() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let (mut mine, mut copy) = (Wreck::new(1, &[]), Wreck::new(2, &[]));
+    assert_eq!(mine.look(true, true, at(0)), None);
+    assert_eq!(copy.look(false, false, at(0)), None);
+    // A door falls off: over there too, once its window is known to be gone.
+    mine.off.extend([5, 6]);
+    let told = mine.look(true, true, at(250)).unwrap();
+    assert_eq!(told, (false, off(&[5, 6])));
+    send(told, &mut copy, at(300));
+    assert_eq!(copy.look(false, true, at(400)), None);
+    assert_eq!(copy.off, off(&[]));
+    assert_eq!(copy.look(false, true, at(900)), None);
+    assert_eq!((&copy.off, copy.fell), (&off(&[5, 6]), true));
+    // No echo.
+    assert_eq!(copy.look(false, true, at(1200)), None);
+    assert_eq!(mine.look(true, true, at(1200)), None);
+    // We ram it: told, and theirs is not told back.
+    copy.off.insert(9);
+    let told = copy.look(false, true, at(1500)).unwrap();
+    assert_eq!(told, (false, off(&[9])));
+    send(told, &mut mine, at(1500));
+    assert_eq!(mine.look(true, true, at(2100)), None);
+    assert_eq!(mine.off, off(&[5, 6, 9]));
+    assert_eq!(mine.look(true, true, at(2400)), None);
+    // It came off here by itself: whose car it is knows better.
+    copy.off.insert(11);
+    assert_eq!(copy.look(false, false, at(2700)), None);
+}
+
+#[test]
+fn a_mended_car_is_whole_in_both_games() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let (mut mine, mut copy) = (Wreck::new(1, &[3, 4]), Wreck::new(2, &[]));
+    send(mine.look(true, true, at(0)).unwrap(), &mut copy, at(0));
+    copy.look(false, false, at(600));
+    assert_eq!(copy.off, off(&[3, 4]));
+    mine.look(true, true, at(700));
+    mine.off.clear();
+    let told = mine.look(true, true, at(1000)).unwrap();
+    assert_eq!(told, (true, off(&[])));
+    send(told, &mut copy, at(1000));
+    for ms in [1100, 1400, 1700, 2000] {
+        assert_eq!(copy.look(false, true, at(ms)), None);
+        assert_eq!(mine.look(true, true, at(ms)), None);
+    }
+    assert_eq!((&copy.off, &mine.off), (&off(&[]), &off(&[])));
+    // Mended, but one part is gone again by the time it is looked at.
+    mine.off.extend([3, 4]);
+    send(
+        mine.look(true, true, at(3000)).unwrap(),
+        &mut copy,
+        at(3000),
+    );
+    copy.look(false, true, at(3600));
+    mine.look(true, true, at(3600));
+    mine.off = off(&[4]);
+    send(
+        mine.look(true, true, at(4000)).unwrap(),
+        &mut copy,
+        at(4000),
+    );
+    for ms in [4100, 4400, 4700] {
+        assert_eq!(copy.look(false, true, at(ms)), None);
+    }
+    assert_eq!(copy.off, off(&[4]));
+}
+
+#[test]
+fn who_sees_a_car_later_sees_it_without_its_parts() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let (mut mine, mut copy) = (Wreck::new(1, &[2, 8]), Wreck::new(2, &[]));
+    send(mine.look(true, true, at(0)).unwrap(), &mut copy, at(0));
+    // Known before the car is there: they are gone, nothing falls.
+    copy.look(false, false, at(9000));
+    assert_eq!((&copy.off, copy.fell), (&off(&[2, 8]), false));
+    // Made anew here: no news, and the parts go again.
+    copy.memory = 3;
+    copy.off.clear();
+    assert_eq!(copy.look(false, true, at(9300)), None);
+    assert_eq!((&copy.off, copy.fell), (&off(&[2, 8]), false));
+    // The same after the car became ours meanwhile.
+    copy.memory = 4;
+    copy.off.clear();
+    assert_eq!(copy.look(true, true, at(9600)), None);
+    assert_eq!(copy.off, off(&[2, 8]));
+}
+
+#[test]
+fn parts_that_stay_on_are_left_alone() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut copy = Wreck::new(2, &[]);
+    copy.firm = off(&[1]);
+    copy.look(false, false, at(0));
+    copy.shed.heard(false, &off(&[1, 2]), at(0));
+    let takes = (0..20).filter(|i| {
+        let now = copy.off.clone();
+        let work = copy.shed.look(2, now, false, true, at(600 + i * 250));
+        assert_eq!((work.tell, work.mend), (None, false));
+        copy.off.extend(work.take.difference(&copy.firm));
+        copy.shed.done(copy.off.clone());
+        !work.take.is_empty()
+    });
+    assert_eq!(takes.count(), 3);
+    assert_eq!(copy.off, off(&[2]));
+}
+
+#[test]
+fn news_of_parts_that_make_no_sense_are_refused() {
+    let good = |event: Event| {
+        let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
+        out.add(&event);
+        let (first, count, bytes) = out.send(Instant::now()).unwrap();
+        inbox.add(first, count, &bytes);
+        inbox.take() == [event]
+    };
+    assert!(good(Event::Shed(7, false, (0..MOST_GROUPS).collect())));
+    assert!(good(Event::Shed(7, true, Off::new())));
+    assert!(!good(Event::Shed(7, false, Off::new())));
+    assert!(!good(Event::Shed(0, true, Off::new())));
+    assert!(!good(Event::Shed(7, true, off(&[MOST_GROUPS]))));
 }

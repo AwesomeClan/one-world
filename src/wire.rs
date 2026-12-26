@@ -1,7 +1,7 @@
 //! What goes over the network. Everything that comes in is checked here: the
 //! rest of the mod only sees numbers in a sane range.
 
-use crate::car::{self, Car, Lamps, Seat};
+use crate::car::{self, Car, Lamps, MOST_WHEELS, Seat, Slip};
 use crate::fight::Hurt;
 use crate::skeleton::{Bone, Source};
 use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
@@ -96,6 +96,8 @@ pub struct Player {
     pub body: Source,
     /// Where the parts of their car are: wheels, doors, steering wheel.
     pub parts: Option<Source>,
+    /// The wheels of their car that slide or spin over the ground.
+    pub slips: Vec<Slip>,
     pub clothes: Clothes,
     /// What they hold, carry or have dropped.
     pub things: Vec<Thing>,
@@ -147,6 +149,8 @@ pub struct Thing {
     pub model: u64,
     pub place: [f32; 3],
     pub turn: [f32; 4],
+    /// Its paint.
+    pub tint: u8,
     /// How it is carried when somebody may pick it up now, 0 if not.
     pub carry: u32,
     /// How often it went from one to the other: the newest word counts.
@@ -377,6 +381,7 @@ pub fn pack(p: &Player) -> Vec<u8> {
         }
         out.extend(t.carry.to_le_bytes());
         out.extend(t.turns.to_le_bytes());
+        out.push(t.tint);
         out.push(u8::from(t.yours) | u8::from(t.away) << 1);
     }
     out.push(u8::from(p.ride.is_some()));
@@ -386,6 +391,11 @@ pub fn pack(p: &Player) -> Vec<u8> {
         for v in ride.place.iter().chain(&ride.turn) {
             out.extend(v.to_le_bytes());
         }
+    }
+    let slips = &p.slips[..p.slips.len().min(MOST_WHEELS)];
+    out.push(slips.len() as u8);
+    for slip in slips {
+        slip.pack(&mut out);
     }
     if let Some(world) = &p.world {
         out.push(world.weather.is_some().into());
@@ -506,6 +516,10 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         1 => Some(unpack_ride(&mut r)?),
         _ => return None,
     };
+    let slips = r.byte().filter(|n| usize::from(*n) <= MOST_WHEELS)?;
+    let slips = (0..slips)
+        .map(|_| Slip::read(&mut r))
+        .collect::<Option<_>>()?;
     let world = if has & 8 != 0 {
         Some(unpack_world(&mut r)?)
     } else {
@@ -535,6 +549,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         clock,
         body,
         parts,
+        slips,
         clothes,
         things,
         world,
@@ -616,6 +631,7 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
         turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
         carry: u32::from_le_bytes(r.take()?),
         turns: u16::from_le_bytes(r.take()?),
+        tint: r.byte()?,
         yours: false,
         away: false,
     };

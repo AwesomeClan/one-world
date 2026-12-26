@@ -3,7 +3,7 @@
 //! of the game.
 
 use one_world::battle::{Battle, Scene};
-use one_world::broken::{Broke, Moved};
+use one_world::broken::{Broke, Knocked, Moved, Worn};
 use one_world::car::{Car, Lamps, Matrix, moved, place_of};
 use one_world::crowd::{Held, Raw, RawCar, Seen};
 use one_world::dented::Dent;
@@ -249,9 +249,33 @@ extern "system" fn set_clock(call: *const *const u64) {
 }
 /// The car the player is on the way into.
 static ENTERS: Mutex<u64> = Mutex::new(0);
+/// Who is on the way into which car and seat, while the game lets them.
+static WALKING: Mutex<Vec<(u64, u64, i32)>> = Mutex::new(Vec::new());
+static WALKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Everybody told to: who, which car, which seat and how.
+static GET_IN: Mutex<Vec<(u64, u64, i32, u64)>> = Mutex::new(Vec::new());
+extern "system" fn get_in(call: *const *const u64) {
+    let args = unsafe { std::slice::from_raw_parts(*call, 8) };
+    let (who, car, seat) = (args[0], args[2], args[5] as i32);
+    GET_IN.lock().unwrap().push((who, car, seat, args[7]));
+    if WALKS.load(SeqCst) {
+        WALKING.lock().unwrap().push((who, car, seat));
+    }
+}
+/// They are in, and whoever had the seat is not.
+fn all_arrive() {
+    let mut seats = SEATS.lock().unwrap();
+    for (who, car, seat) in WALKING.lock().unwrap().drain(..) {
+        seats.retain(|s| s.0 != who as usize && (s.1, s.2) != (car as usize, seat));
+        seats.push((who as usize, car as usize, seat));
+    }
+}
 extern "system" fn entering(call: *const *mut u64) {
     let args = unsafe { std::slice::from_raw_parts(*call, 3) };
     assert_eq!(args[2], 0);
+    if let Some(w) = WALKING.lock().unwrap().iter().find(|w| w.0 == args[0]) {
+        return unsafe { (*call.add(1)).cast::<[u64; 2]>().write([w.1, 0]) };
+    }
     unsafe {
         (*call.add(1))
             .cast::<[u64; 2]>()
@@ -542,6 +566,111 @@ extern "system" fn dents_follow(
 }
 extern "system" fn harm_news(_: usize) {
     DENTED.lock().unwrap().push("told");
+}
+/// Parts that were taken off: how, of what, and which.
+static SHED: Mutex<Vec<(&str, u64, u64)>> = Mutex::new(Vec::new());
+static MENDED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static GROUPS: AtomicUsize = AtomicUsize::new(0);
+static CAR_DOORS: AtomicUsize = AtomicUsize::new(0);
+static WHEELS: AtomicUsize = AtomicUsize::new(0);
+const SHED_GROUPS: usize = 6;
+fn sheds(how: &'static str, of: u64, which: u64, group: Option<usize>) {
+    assert_eq!(SHAPES.load(SeqCst), 0);
+    SHED.lock().unwrap().push((how, of, which));
+    if let Some(group) = group {
+        let off = GROUPS.load(SeqCst) as *mut i16;
+        unsafe { off.add(group).write(-1) };
+    }
+}
+extern "system" fn door_off(call: *const *const u64) {
+    let [who, _, door, gone] = args::<4>(call);
+    assert_eq!((door, gone), (7, 0));
+    sheds("door", who, door, Some(2));
+}
+extern "system" fn group_of(_: *const u8, bone: i32) -> i16 {
+    (bone - 100) as i16
+}
+extern "system" fn car_doors(id: u32) -> usize {
+    let known = car_harm(id);
+    if known.is_null() {
+        0
+    } else {
+        CAR_DOORS.load(SeqCst)
+    }
+}
+extern "system" fn car_wheels(id: u32) -> usize {
+    let known = car_harm(id);
+    if known.is_null() {
+        0
+    } else {
+        WHEELS.load(SeqCst)
+    }
+}
+extern "system" fn wheel_off(
+    harm: u64,
+    wheel: u32,
+    chance: f32,
+    a: u8,
+    later: u32,
+    then: *const [u64; 4],
+) {
+    assert_eq!((chance, a, later), (1.0, 0, 1));
+    assert_eq!(unsafe { *then }, [0; 4]);
+    sheds("wheel", harm, wheel.into(), Some(3));
+}
+extern "system" fn group_falls(
+    body: u64,
+    group: u32,
+    all: u64,
+    a: u8,
+    push: *const [u64; 2],
+    b: f32,
+    c: u32,
+    speed: *const [u64; 2],
+    d: f32,
+) -> usize {
+    assert_eq!((all, a, b, c, d), (0xFFFF_FFFF_0000_0000, 0, 0.0, 0, 0.0));
+    assert!(push.addr().is_multiple_of(16) && speed.addr().is_multiple_of(16));
+    assert_eq!(unsafe { [*push, *speed] }, [[0; 2]; 2]);
+    // No room for one more piece.
+    sheds("falls", body, group.into(), (group == 1).then_some(1));
+    0
+}
+extern "system" fn group_gone(body: u64, group: u32, told: u8) {
+    assert_eq!(told, 1);
+    sheds("gone", body, group.into(), Some(group as usize));
+}
+/// Such a car can lose parts too: which are gone, and its body. The group 0 is
+/// the car, 2 a door, 3 a wheel.
+fn shedding(vehicle: usize) -> (*mut i16, u64) {
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| d.vehicle == vehicle).unwrap();
+    let (kind, groups, off) = (zeroed(0x100), zeroed(0x70 * SHED_GROUPS), zeroed(0x40));
+    let (doors, door, about) = (zeroed(0x100), zeroed(0x100), zeroed(0x100));
+    let (holder, wheels) = (zeroed(0x100), zeroed(0x20));
+    unsafe {
+        put(kind, 0x20, groups);
+        put(kind, 0x34, SHED_GROUPS as i16);
+        put(groups, 0x16, -1i16);
+        put(one.body, 0x1A8, kind);
+        put(one.moving, 0x180, off);
+        put(doors, 0x24, 1i32);
+        put(doors, 0x30, door);
+        put(door, 8, about);
+        put(door, 0x60, 7i32);
+        put(about, 0x30, 102i32);
+        put(holder, 0x94, 2i32);
+        put(holder, 0x98, wheels);
+        for (i, group) in [-1i16, 3].into_iter().enumerate() {
+            let wheel = zeroed(0x1200);
+            put(wheel, 0x11AE, group);
+            put(wheels, i * 8, wheel);
+        }
+    }
+    GROUPS.store(off as usize, SeqCst);
+    CAR_DOORS.store(doors as usize, SeqCst);
+    WHEELS.store(holder as usize, SeqCst);
+    (off.cast(), one.body as u64)
 }
 fn dentable(vehicle: usize) -> *mut u8 {
     let (body, moving, harm) = (zeroed(0x200), zeroed(0x200), zeroed(0x300));
@@ -1032,7 +1161,8 @@ fn make_purses(game: usize) {
                 put(kind, 8, what);
                 put(one, 0x38, kind);
                 put(one, 0x18, much);
-                put(one, 0x20, [0x1_0000_0002u64, 0x3_0000_0004]);
+                let last = if at < 2 { 4 } else { 5 };
+                put(one, 0x20, [0x1_0000_0002u64, 0x3_0000_0000 | last]);
                 put(group, 16 + at * 0x18 + 0x10, one);
                 group.add(at).write(3);
             }
@@ -1047,9 +1177,14 @@ fn make_purses(game: usize) {
     }
 }
 fn money(of: usize) -> *mut i64 {
+    money_in(of, 4)
+}
+/// By the last of the four numbers of a thing: 4 is in the bank, 5 on them.
+fn money_in(of: usize, last: u32) -> *mut i64 {
+    let at = (last as usize - 4) * 2 + 1;
     let group = PURSES.lock().unwrap()[of].group as *const u8;
     unsafe {
-        let one = group.add(16 + 0x18 + 0x10).cast::<*mut u8>().read();
+        let one = group.add(16 + at * 0x18 + 0x10).cast::<*mut u8>().read();
         one.add(0x18).cast()
     }
 }
@@ -1073,19 +1208,22 @@ extern "system" fn change_cash<const GIVES: bool>(call: *const *const u64) {
     let kind = unsafe { (way as *const u64).add(2).read() };
     assert_eq!(at(8), 0x43B7_248B);
     let amount = i64::from(at(0x28));
+    let last;
     let change = if GIVES {
         assert_eq!((kind, at(0x24)), (0xD21B_3990_DF02_7728, 0x7C40_7083));
-        assert_eq!([0x2C, 0x30, 0x34, 0x38].map(at), [1, 2, 3, 4]);
+        last = at(0x38);
+        assert_eq!([0x2C, 0x30, 0x34].map(at), [1, 2, 3]);
         assert_eq!([0x3C, 0x40].map(at), [0x51, u32::MAX]);
         amount
     } else {
         assert_eq!((kind, at(0x14)), (0x5C1D_1191_FBC3_6CF7, 0x7C40_7083));
-        assert_eq!([0x18, 0x1C, 0x20, 0x24].map(at), [1, 2, 3, 4]);
+        last = at(0x24);
+        assert_eq!([0x18, 0x1C, 0x20].map(at), [1, 2, 3]);
         -amount
     };
     CASH_ASKED.lock().unwrap().push((number as i32, change));
     if CASH_STUCK.load(SeqCst) == 0 {
-        unsafe { *money(number as usize - 11) += change };
+        unsafe { *money_in(number as usize - 11, last) += change };
     }
 }
 
@@ -1384,14 +1522,63 @@ extern "system" fn drop_mark(_all: *mut u8, mark: *mut u8) {
 
 /// Weapons in right hands, whether they are shown, and who burns.
 static GUNS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// What people have on their back, who and which.
+static WORN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static SHOWN_GUNS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static FIRES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 extern "system" fn gun(call: *const *mut u64) {
     let [who, _, hand] = args::<3>(call.cast());
     let guns = GUNS.lock().unwrap();
-    let gun = guns.iter().find(|g| g.0 == who && hand == 0);
+    let worn = WORN.lock().unwrap();
+    let list = if hand == 0 { &guns } else { &worn };
+    let gun = list.iter().find(|g| g.0 == who && matches!(hand, 0 | 9));
     let back = gun.map_or([0, 0], |g| [g.1, 1]);
     unsafe { (*call.add(1)).cast::<[u64; 2]>().write(back) };
+}
+/// One store with one till, near everything.
+extern "system" fn store_near(call: *const *mut u64) {
+    let [_, _, reach, a, b] = args::<5>(call.cast());
+    assert_eq!((float(reach), a, b), (40.0, 0, 0));
+    answer(call, 0xD189_66BE);
+}
+extern "system" fn store_state(call: *const *mut u64) {
+    let [store, about] = args::<2>(call.cast());
+    assert_eq!(store, 0xD189_66BE);
+    unsafe { put(about as *mut u8, 0x1C, 2u32) };
+    answer(call, 1);
+}
+extern "system" fn store_has(call: *const *mut u64) {
+    let [_, kind] = args::<2>(call.cast());
+    answer(call, u32::from(kind == 2));
+}
+extern "system" fn store_read(call: *const *mut u64) {
+    let [_, till, about] = args::<3>(call.cast());
+    let kind = unsafe { (about as *const *const u32).read().add(6).read() };
+    assert_eq!((till, kind), (0, 0x4DA0_B18B));
+    unsafe { put(about as *mut u8, 8, [382u32, 200, 0, 0, 5]) };
+    answer(call, 1);
+}
+/// Which holsters are shown or not: who, where, whether.
+static HOLSTERS: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+extern "system" fn show_holster(call: *const *const u64) {
+    let [who, _, place, on] = args::<4>(call);
+    HOLSTERS.lock().unwrap().push((who, place, on));
+}
+static TINTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+fn tints() -> Vec<(u64, u64)> {
+    TINTS.lock().unwrap().clone()
+}
+extern "system" fn tint(call: *const *mut u64) {
+    let [thing, _] = args::<2>(call.cast());
+    let tint = tints().iter().rfind(|t| t.0 == thing).map_or(0, |t| t.1);
+    answer(call, tint as u32);
+}
+extern "system" fn set_tint(call: *const *const u64) {
+    let [thing, _, which] = args::<3>(call);
+    TINTS.lock().unwrap().push((thing, which));
+}
+extern "system" fn no_weapon(_: u32) -> *const u8 {
+    std::ptr::null()
 }
 extern "system" fn show_gun(call: *const *const u64) {
     let [who, _, on, a, b] = args::<5>(call);
@@ -1910,7 +2097,14 @@ extern "system" fn set_dirt<const AT: usize>(call: *const *const u64) {
     unsafe { put(CAR_SKIN.load(SeqCst) as *mut u8, AT, float(to)) };
 }
 extern "system" fn repair(call: *const *const u64) {
-    change_car(args::<1>(call)[0], |c| *c = Hurt::default());
+    let [who] = args::<1>(call);
+    change_car(who, |c| *c = Hurt::default());
+    let known = DENTABLE.lock().unwrap();
+    if known.iter().any(|d| d.vehicle as u64 == who) {
+        MENDED.lock().unwrap().push(who);
+        let off = GROUPS.load(SeqCst) as *mut i16;
+        unsafe { off.write_bytes(0, SHED_GROUPS) };
+    }
 }
 extern "system" fn window_whole(call: *const *mut u64) {
     let [who, _, window] = args::<3>(call.cast());
@@ -1924,6 +2118,31 @@ static PARTS_BROKEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 extern "system" fn break_part(call: *const *const u64) {
     let [who, _, part] = args::<3>(call);
     PARTS_BROKEN.lock().unwrap().push((who, part));
+}
+
+/// The game's own steps: it moves now, and is off its base when that was asked.
+extern "system" fn set_loose(body: *mut u8, how: *const [u8; 24]) {
+    let how = unsafe { how.read() };
+    let part = u64::from_le_bytes(how[8..16].try_into().unwrap());
+    assert_eq!((part, how[16]), (0xFFFF_FFFF_0000_0000, 0xB));
+    unsafe {
+        put(body, 0x156, 1u8);
+        put(body, 0x1B8, how[17]);
+    }
+}
+static PARTS_WORN: Mutex<Vec<(usize, i64, f32)>> = Mutex::new(Vec::new());
+extern "system" fn wear_part(body: usize, group: i64, health: f32, _: u64, _: u32, _: u8) {
+    PARTS_WORN.lock().unwrap().push((body, group, health));
+}
+extern "system" fn push_of(call: *const *mut u64) {
+    let [x, y] = [3.0f32, 4.0].map(|v| u64::from(v.to_bits()));
+    unsafe { (*call.add(1)).write(x | y << 32) };
+}
+static PUSHES: Mutex<Vec<(u64, usize, f32)>> = Mutex::new(Vec::new());
+extern "system" fn set_push<const SPIN: usize>(call: *const *const u64) {
+    let [who, _, xy, _] = args::<4>(call);
+    let x = f32::from_bits(xy as u32);
+    PUSHES.lock().unwrap().push((who, SPIN, x));
 }
 
 /// The story's scripts: which one runs, and which of them still do.
@@ -1944,6 +2163,142 @@ extern "system" fn put_thing<const TURNED: bool>(call: *const *const u64) {
     let to = [float(xy), float(xy >> 32), float(z), h];
     PUT_THINGS.lock().unwrap().push((who, to));
 }
+/// The wheels of the one car that has any: its number, and the part.
+static SMOKING: Mutex<(u32, usize)> = Mutex::new((0, 0));
+extern "system" fn wheels_of(id: u32) -> usize {
+    let (whose, part) = *SMOKING.lock().unwrap();
+    if whose == id { part } else { car_wheels(id) }
+}
+/// What the game's own functions for smoke and noise saw of a wheel.
+static SMOKED: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+extern "system" fn wheels_smoke(_: usize, _: usize) {
+    let how = unsafe { *((SMOKING.lock().unwrap().1 + 0x58) as *const u8) };
+    SMOKED.lock().unwrap().push(vec![how.into()]);
+}
+extern "system" fn wheel_smokes(known: *const u8) {
+    let at = |at: usize| unsafe { known.add(at).cast::<f32>().read() };
+    let flags = [0x1DC, 0x132, 0xAD].map(|at| unsafe { known.add(at).read() }.into());
+    let numbers = [0x8C, 0x90, 0x1E0, 0x1E4, 0x194, 0x160, 0x168].map(at);
+    SMOKED.lock().unwrap().push([&flags[..], &numbers].concat());
+}
+extern "system" fn wheel_sounds(_: usize, _: usize, _: usize, wheel: *const u8, scale: f32) {
+    let at = |at: usize| unsafe { wheel.add(at).cast::<f32>().read() };
+    let seen = vec![at(0xB64), at(0xB74), at(0xB84), at(0xB90), at(0x14), scale];
+    SMOKED.lock().unwrap().push(seen);
+}
+
+/// A burnout: the wheel of our car is read, and the friend's game shows it.
+fn tyres_smoke(mut patch: impl FnMut(usize, &[u8])) {
+    use one_world::hook::{in_place_of, show_slips, slips};
+    let own = [
+        (0x4F8_4B90, wheels_smoke as *const () as usize),
+        (0x339_F3A0, wheel_smokes as *const () as usize),
+        (0x4E_DDE0, wheel_sounds as *const () as usize),
+    ];
+    let place = own.map(|(at, to)| {
+        let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+        jump.extend(to.to_le_bytes());
+        patch(at, &jump);
+        in_place_of(at).unwrap()
+    });
+    type Sounds = extern "system" fn(*const u8, usize, *const u8, *const u8, f32);
+    let car_smokes: extern "system" fn(usize, *const u8) = unsafe { std::mem::transmute(place[0]) };
+    let smokes: extern "system" fn(*const u8) = unsafe { std::mem::transmute(place[1]) };
+    let sounds: Sounds = unsafe { std::mem::transmute(place[2]) };
+    let seen = || std::mem::take(&mut *SMOKED.lock().unwrap());
+
+    let [car, part, list, wheel] = [0x100, 0x100, 0x10, 0x1400].map(zeroed);
+    unsafe {
+        put(car, 0x9C, 0x4_0099u32);
+        put(part, 0x94, 2i32);
+        put(part, 0x98, list);
+        // The second place is empty.
+        put(list, 0, wheel);
+        put(wheel, 0x120, [7u64, 9]);
+        put(wheel, 0xB60, [0.0f32, 4.0]);
+        put(wheel, 0xB70, [0.0f32, 2.0]);
+        put(wheel, 0xB80, [0.0f32, 4.0]);
+        put(wheel, 0x1160, car);
+        put(wheel, 0x1188, wheel);
+        put(wheel, 0x14, 50.0f32);
+        put(wheel, 0x11A0, 3i16);
+        put(wheel, 0x13B0, [3.0f32, 0.0, 4.0]);
+        put(wheel, 0x13C0, [0.0f32, 20.0, 0.0]);
+    }
+    assert!(unsafe { slips(car) }.is_empty(), "a car without wheels");
+    *SMOKING.lock().unwrap() = (0x4_0099, part as usize);
+    assert!(unsafe { slips(car) }.is_empty(), "it is in the air");
+    unsafe { put(wheel, 0x220, 1u32) };
+    let told = unsafe { slips(car) };
+    assert_eq!((told.len(), told[0].wheel, told[0].spin), (1, 3, 50.0));
+    assert_eq!((told[0].loose(), told[0].ground), (2.5, [7, 9]));
+    unsafe { put(wheel, 0x14, f32::NAN) };
+    assert!(unsafe { slips(car) }.is_empty(), "no number");
+    unsafe {
+        put(wheel, 0x14, 50.0f32);
+        put(wheel, 0xB60, [0.0f32, 0.5]);
+    }
+    assert!(unsafe { slips(car) }.is_empty(), "it holds");
+
+    // The copy of it stands still.
+    unsafe {
+        put(wheel, 0xB60, [0.0f32; 2]);
+        put(wheel, 0x14, 0.0f32);
+    }
+    let known = || {
+        let known = zeroed(0x200);
+        unsafe {
+            put(known, 0x60, [100.0f32, 50.0, 7.0]);
+            put(known, 0x80, 3i32);
+            put(known, 0x84, 0.5f32);
+            put(known, 0xAD, 1u8);
+            put(known, 0xB8, car);
+            put(known, 0xE0, [0.0f32, 0.0, 1.0]);
+        }
+        known
+    };
+    let noise = zeroed(0xB00);
+    let all = || {
+        car_smokes(0, car);
+        smokes(known());
+        sounds(noise, 0, part, wheel, 0.5);
+        seen()
+    };
+    let still = [
+        vec![0.0],
+        vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.0, 2.0, 4.0, 0.0, 0.0, 0.5],
+    ];
+    let smoking = [
+        vec![2.0],
+        vec![1.0, 1.0, 0.0, 50.0, 25.0, 2.5, 5.0, 20.0, 100.0, 6.5],
+        vec![4.0, 2.0, 4.0, 3.0, 50.0, 0.5],
+    ];
+    assert_eq!(all(), still, "nobody said anything");
+    show_slips(car as usize, told.clone());
+    assert_eq!(all(), smoking);
+    assert_eq!(unsafe { part.add(0x58).read() }, 0, "as it was");
+    assert_eq!(unsafe { wheel.add(0xB64).cast::<f32>().read() }, 0.0);
+    assert_eq!(unsafe { wheel.add(0x14).cast::<f32>().read() }, 0.0);
+    // Where it stands on something here, that counts.
+    let touches = known();
+    unsafe {
+        put(touches, 0x1DC, 1u8);
+        put(touches, 0x160, [100.0f32, 50.0, 6.75]);
+    }
+    smokes(touches);
+    assert_eq!(seen()[0][9], 6.75);
+    // Another car, and one nobody tells about any more.
+    show_slips(part as usize, told.clone());
+    assert_eq!(all(), still);
+    show_slips(car as usize, told);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(all()[1..], still[1..]);
+    show_slips(car as usize, Vec::new());
+    assert_eq!(all(), still);
+    *SMOKING.lock().unwrap() = (0, 0);
+}
+
 /// A script of the game calls one of its functions.
 fn script(at: usize, args: &mut [u64]) {
     #[repr(C)]
@@ -2126,6 +2481,14 @@ fn the_friend_goes_along() {
         (0x4BC_AD20, carries as *const () as usize),
         (0x4A8_2850, gun as *const () as usize),
         (0x4A9_0A10, show_gun as *const () as usize),
+        (0x446_91C0, store_near as *const () as usize),
+        (0x446_90F0, store_state as *const () as usize),
+        (0x446_8EC0, store_has as *const () as usize),
+        (0x446_8F90, store_read as *const () as usize),
+        (0x4A9_0C90, show_holster as *const () as usize),
+        (0x4C1_3950, tint as *const () as usize),
+        (0x4C1_76F0, set_tint as *const () as usize),
+        (0x523_F870, no_weapon as *const () as usize),
         (0x3E8_85A0, stars as *const () as usize),
         (0x3E8_8620, score as *const () as usize),
         (0x3C0_E450, in_scene as *const () as usize),
@@ -2139,6 +2502,7 @@ fn the_friend_goes_along() {
         (0x4A8_75C0, area_ends as *const () as usize),
         (0x213_BC50, is_train as *const () as usize),
         (0x4E9_DBE0, lamps_of as *const () as usize),
+        (0x515_D910, wheels_of as *const () as usize),
         (0x505_72A0, engine_of as *const () as usize),
         (0x4A9_3160, set_engine as *const () as usize),
         (0x006_BE10, set_lamp as *const () as usize),
@@ -2203,6 +2567,11 @@ fn the_friend_goes_along() {
         (0x4A8_ABD0, window_whole as *const () as usize),
         (0x4A8_D2D0, no_window as *const () as usize),
         (0x4C1_2D80, break_part as *const () as usize),
+        (0x53F_8770, set_loose as *const () as usize),
+        (0x269_0870, wear_part as *const () as usize),
+        (0x3C0_A880, push_of as *const () as usize),
+        (0x3C1_4F10, set_push::<0> as *const () as usize),
+        (0x3C1_2E90, set_push::<1> as *const () as usize),
         (0x4DE_6230, fastened as *const () as usize),
         (0x4BF_3360, talk_make as *const () as usize),
         (0x4BF_0B50, talk_role as *const () as usize),
@@ -2269,6 +2638,12 @@ fn the_friend_goes_along() {
         (0x14F_DAF0, hurt as *const () as usize),
         (0x4E9_8AF0, car_body as *const () as usize),
         (0x4DB_7A10, car_harm as *const () as usize),
+        (0x4A9_2BC0, door_off as *const () as usize),
+        (0x4E2_5CF0, group_of as *const () as usize),
+        (0x4F1_BF10, car_doors as *const () as usize),
+        (0x5A3_EBB0, wheel_off as *const () as usize),
+        (0xF4_58B0, group_falls as *const () as usize),
+        (0x149_A140, group_gone as *const () as usize),
         (0x1A4_4210, harm_news as *const () as usize),
         (0xF_D6E0, shapes_take as *const () as usize),
         (0x98_CF70, shapes_free as *const () as usize),
@@ -2327,7 +2702,7 @@ fn the_friend_goes_along() {
         (
             0x4BF_A020 + 6,
             &[0x48, 0x83, 0xC4, 0x58, 0x5F, 0x5E],
-            nothing as *const () as usize,
+            get_in as *const () as usize,
         ),
         (
             0x4BD_8670 + 6,
@@ -2503,6 +2878,7 @@ fn the_friend_goes_along() {
         shot: None,
         dark: false,
         ride: None,
+        slips: Vec::new(),
     };
     let frame = |from: Player| {
         friend.send(from);
@@ -2777,6 +3153,100 @@ fn the_friend_goes_along() {
     // Ours to move while it was ours, then theirs.
     let moves = FROZEN.lock().unwrap().split_off(1);
     assert_eq!(moves, [(copy as u64, 0), (copy as u64, 1)]);
+    // Close to it we walk to the door ourselves, and they hear of it.
+    let us = me.entity as u64;
+    let them = body.entity as u64;
+    let car = copy as u64;
+    let driven = || (0..5).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    let gone = |n| (0..n).for_each(|_| frame(out.clone()));
+    let asked = || std::mem::take(&mut *GET_IN.lock().unwrap());
+    let order = |what: &str| {
+        std::fs::write(&ride, what).unwrap();
+        (0..45).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    };
+    stand(me.entity, [118.0, 53.0, 7.0], 0.0);
+    driven();
+    friend.events();
+    asked();
+    WALKS.store(true, SeqCst);
+    order("ride");
+    assert_eq!(asked(), [(us, car, 0, 1)]);
+    assert_eq!(friend.events(), [Event::Enter(their_id, 0)]);
+    assert_eq!(sits(me.entity), None, "still on the way");
+    all_arrive();
+    driven();
+    assert_eq!(sits(me.entity), Some((copy as usize, 0)));
+    // We change our mind.
+    SEATS.lock().unwrap().retain(|s| s.0 != us as usize);
+    driven();
+    order("ride");
+    WALKING.lock().unwrap().clear();
+    (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(
+        friend.events(),
+        [Event::Enter(their_id, 0), Event::Enter(their_id, -2)]
+    );
+    assert_eq!(sits(me.entity), None);
+    // The game does not want to: put on the seat as before.
+    WALKS.store(false, SeqCst);
+    order("ride");
+    (0..130).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(me.entity), Some((copy as usize, 0)));
+    SEATS.lock().unwrap().retain(|s| s.0 != us as usize);
+    driven();
+    friend.events();
+    asked();
+    // Dragged out at the wheel. Their body is the game's until that is over.
+    WALKS.store(true, SeqCst);
+    assert!(shows(0.2));
+    order("take");
+    assert_eq!(asked(), [(us, car, -1, 9)]);
+    assert_eq!(friend.events(), [Event::Enter(their_id, -1)]);
+    assert!(!shows(0.2), "not their pose");
+    all_arrive();
+    driven();
+    assert_eq!(sits(me.entity), Some((copy as usize, -1)), "ours");
+    assert_eq!(sits(body.entity), None, "not put back");
+    gone(10);
+    assert_eq!(friend.events(), []);
+    assert!(shows(0.2), "their pose again");
+    // The same from them: their body drags us out here.
+    friend.tell(&Event::Enter(their_id, -1));
+    gone(10);
+    placed();
+    gone(20);
+    assert_eq!(asked(), [(them, car, -1, 9)]);
+    assert!(placed().is_empty(), "the game moves them");
+    assert!(!shows(0.2));
+    all_arrive();
+    gone(10);
+    assert_eq!(sits(me.entity), None);
+    assert_eq!(sits(body.entity), Some((copy as usize, -1)), "left there");
+    driven();
+    assert!(shows(0.2));
+    // They ride with us, and let it be.
+    SEATS.lock().unwrap().clear();
+    SEATS.lock().unwrap().push((us as usize, copy as usize, -1));
+    gone(10);
+    asked();
+    friend.tell(&Event::Enter(their_id, 0));
+    gone(10);
+    assert_eq!(asked(), [(them, car, 0, 1)]);
+    assert!(!shows(0.2));
+    WALKING.lock().unwrap().clear();
+    friend.tell(&Event::Enter(their_id, -2));
+    placed();
+    gone(10);
+    assert!(!placed().is_empty(), "where they are");
+    assert!(shows(0.2));
+    // Back to where it was.
+    WALKS.store(false, SeqCst);
+    SEATS.lock().unwrap().clear();
+    (0..150).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(body.entity), Some((copy as usize, -1)));
+    stand(me.entity, [100.0, 50.0, 7.0], 0.0);
+    FROZEN.lock().unwrap().truncate(1);
+    asked();
     // And from the menu.
     std::fs::write(&ride, "ride").unwrap();
     (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
@@ -2963,6 +3433,7 @@ fn the_friend_goes_along() {
                 model: BOTTLE,
                 place: [x, 53.0, 8.0],
                 turn: [0.0, 0.0, 0.0, 1.0],
+                tint: 7,
                 carry: 0,
                 turns: 0,
                 yours: false,
@@ -2982,6 +3453,7 @@ fn the_friend_goes_along() {
         (0..30).for_each(|_| frame(drinks(103.0)));
         assert!(close(where_is(bottle), [103.0, 53.0, 8.0]));
         assert_eq!(*NO_BUMPS.lock().unwrap(), [(bottle as u64, 0)]);
+        assert_eq!(tints(), [(bottle as u64, 7)], "painted once");
         calm();
         assert_eq!(GONE_THINGS.lock().unwrap().last(), Some(&(bottle as u64)));
         assert!(ORDERED_THINGS.lock().unwrap().is_empty());
@@ -2994,6 +3466,7 @@ fn the_friend_goes_along() {
                 model: BOTTLE,
                 place: [x, 53.0, 8.0],
                 turn: [0.0, 0.0, 0.0, 1.0],
+                tint: 0,
                 carry,
                 turns,
                 yours: false,
@@ -3375,7 +3848,7 @@ fn the_friend_goes_along() {
             let around = Row8::new(game, 4);
             let fence = |at: usize, x: f32| {
                 let one = around.fill(at, 0x8_0020 + at as u32, 0);
-                let (whole, kind, parts) = (zeroed(0x200), zeroed(0x40), zeroed(0x200));
+                let (whole, kind, parts) = (zeroed(0x200), zeroed(0x200), zeroed(0x200));
                 let (cache, left) = (zeroed(0x200), zeroed(0x20));
                 unsafe {
                     put(one.entity, 0x30, 4u8);
@@ -3410,7 +3883,14 @@ fn the_friend_goes_along() {
                     off,
                 })
             };
-            assert_eq!(friend.events(), [broke(101.0, 0b010)], "where it stood");
+            // The fence itself was pushed too, not only what came off.
+            wait(200);
+            let told = friend.events();
+            let [first, Event::Moved(moved)] = &told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!(*first, broke(101.0, 0b010), "where it stood");
+            assert_eq!(moved.place, [102.5, 50.0, 7.0]);
             asks(broke(110.2, 0b101));
             wait(250);
             let second = fences[1].0 as u64;
@@ -3419,6 +3899,79 @@ fn the_friend_goes_along() {
             unsafe { (0..3).for_each(|i| put(fences[1].1, i * 2, if i == 1 { 0 } else { -1i16 })) };
             wait(250);
             assert_eq!(friend.events(), [], "that is theirs");
+            // They drove into a sign: off its base here, damaged, and it flies.
+            let sign = fence(2, 120.0);
+            unsafe {
+                let whole = (sign.0 as *const usize).byte_add(0x38).read() as *mut u8;
+                let kind = whole.cast::<*mut u8>().byte_add(0x1A8).read();
+                let kinds = zeroed(0x200);
+                put(sign.0, 0, ways);
+                put(kind, 0x20, kinds);
+                (0..3).for_each(|i| put(kinds, i * 0x70 + 0x32, 0x4400u16));
+                put(kind, 0xBC, 5.0f32);
+                put(whole, 0x10, 77u32);
+                put(whole, 0x156, 2u8);
+            }
+            wait(400);
+            assert_eq!(friend.events(), []);
+            let knocked = |from: f32, to: f32| Knocked {
+                model: 0xCAFE,
+                from: [from, 50.0, 7.0],
+                place: [to, 50.0, 7.0],
+                turn: [0.0, 0.0, 0.0, 1.0],
+                push: [8.0, 0.0, 1.0],
+                spin: [2.0, 0.0, 0.0],
+                piece: None,
+            };
+            asks(Event::Worn(Worn {
+                model: 0xCAFE,
+                place: [120.0, 50.0, 7.0],
+                parts: 0b100,
+            }));
+            asks(Event::Knocked(knocked(120.1, 120.5)));
+            wait(300);
+            let whole = unsafe { (sign.0 as *const usize).byte_add(0x38).read() };
+            assert_eq!(*PARTS_WORN.lock().unwrap(), [(whole, 2, -2.0)]);
+            let loose = unsafe { ((whole + 0x1B8) as *const u8).read() };
+            assert_eq!(loose, 1, "off its base");
+            assert!(close(where_is(sign.0), [120.5, 50.0, 7.0]));
+            let who = sign.0 as u64;
+            let pushes = std::mem::take(&mut *PUSHES.lock().unwrap());
+            assert_eq!(pushes, [(who, 0, 8.0), (who, 1, 2.0)]);
+            stand(sign.0, [123.0, 50.0, 7.0], 0.0);
+            wait(600);
+            assert_eq!(friend.events(), [], "that is theirs");
+            // And one that we drove into.
+            let sign = fence(3, 130.0);
+            let whole = unsafe { (sign.0 as *const usize).byte_add(0x38).read() as *mut u8 };
+            unsafe {
+                let kind = whole.cast::<*mut u8>().byte_add(0x1A8).read();
+                put(kind, 0xBC, 5.0f32);
+                put(whole, 0x156, 2u8);
+            }
+            wait(400);
+            unsafe {
+                put(whole, 0x156, 1u8);
+                put(whole, 0x1B8, 1u8);
+            }
+            stand(sign.0, [131.0, 50.0, 7.0], 0.0);
+            wait(150);
+            let told = friend.events();
+            let [Event::Knocked(told)] = told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!(
+                (told.from, told.push),
+                ([130.0, 50.0, 7.0], [3.0, 4.0, 0.0])
+            );
+            // It lands far from us: we drove on.
+            stand(sign.0, [190.0, 50.0, 7.0], 0.0);
+            wait(500);
+            let told = friend.events();
+            let [Event::Moved(told)] = told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!((told.from[0], told.place[0]), (130.0, 190.0));
             unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
             // The same for one that is pushed, once it lies still.
             let around = Row8::new(game, 4);
@@ -3725,13 +4278,13 @@ fn the_friend_goes_along() {
         second();
         assert_eq!(asked(), [], "nothing was told yet");
         let start = friend.events().into_iter().find_map(|e| match e {
-            Event::Cash(told) => Some(told.start),
+            Event::Cash(false, told) => Some(told.start),
             _ => None,
         });
         let start = start.expect("the guest tells of its bank");
         let bank = |a, b, sums| {
             let now = [Some(a), Some(b)];
-            Event::Cash(one_world::cash::Told { now, start, sums })
+            Event::Cash(false, one_world::cash::Told { now, start, sums })
         };
         asks(bank(1000, 15, [0; 2]));
         second();
@@ -3744,7 +4297,7 @@ fn the_friend_goes_along() {
         second();
         assert_eq!(asked(), []);
         let sums = friend.events().into_iter().rev().find_map(|e| match e {
-            Event::Cash(told) => Some(told.sums),
+            Event::Cash(false, told) => Some(told.sums),
             _ => None,
         });
         assert_eq!(sums, Some([500, 0]));
@@ -3753,6 +4306,20 @@ fn the_friend_goes_along() {
         (0..7).for_each(|_| second());
         assert_eq!(asked(), [(11, 1); 3], "then it is left alone");
         CASH_STUCK.store(0, SeqCst);
+        // What they carry is another matter, and goes the same way.
+        let start = friend.events().into_iter().find_map(|e| match e {
+            Event::Cash(true, told) => Some(told.start),
+            _ => None,
+        });
+        let told = one_world::cash::Told {
+            now: [Some(77_800), None],
+            start: start.expect("the guest tells of the wallets"),
+            sums: [0; 2],
+        };
+        asks(Event::Cash(true, told));
+        second();
+        assert_eq!(asked(), [(11, 23)]);
+        assert_eq!(unsafe { *money_in(0, 5) }, 77_800);
         // A scene of the host's: its camera, and we stand and move as it has us.
         let scene = |x: f32, you: bool| Player {
             shot: Some(Film {
@@ -3999,6 +4566,7 @@ fn the_friend_goes_along() {
     // The friend's own body: their gun is a thing, the one of the story hides.
     let of_the_story = new_thing(1.0);
     GUNS.lock().unwrap().push((who, of_the_story as u64));
+    WORN.lock().unwrap().push((who, of_the_story as u64));
     let sees = |fire: bool| Player {
         burning: fire,
         ..host(near_me, JASON, 0.2)
@@ -4006,9 +4574,11 @@ fn the_friend_goes_along() {
     (0..60).for_each(|_| frame(sees(true)));
     assert!(burns(body.entity));
     assert!(SHOWN_GUNS.lock().unwrap().contains(&(who, 0)));
+    assert!(HOLSTERS.lock().unwrap().contains(&(who, 9, 0)));
     (0..60).for_each(|_| frame(sees(false)));
     assert!(!burns(body.entity));
     GUNS.lock().unwrap().clear();
+    WORN.lock().unwrap().clear();
     // Ours goes to them, and something of the host's world sets us on fire.
     friend.tell(&Event::Burn);
     (0..20).for_each(|_| frame(sees(false)));
@@ -4227,6 +4797,35 @@ fn the_friend_goes_along() {
         &(dents_follow as *const () as usize).to_le_bytes(),
     );
     let harm = dentable(their_lorry as usize);
+    // It lost two parts, a door and a wheel over there: ours does as well. For
+    // the last part there is no room to fall.
+    let groups = shedding(their_lorry as usize);
+    friend.tell(&Event::Shed(their_car, false, [1, 2, 3, 4].into()));
+    still(100);
+    let done = std::mem::take(&mut *SHED.lock().unwrap());
+    let vehicle = their_lorry as u64;
+    let once = [
+        ("door", vehicle, 7),
+        ("wheel", harm as u64, 1),
+        ("falls", groups.1, 1),
+        ("falls", groups.1, 4),
+        ("gone", groups.1, 4),
+    ];
+    assert_eq!(done, once);
+    still(60);
+    assert_eq!(std::mem::take(&mut *SHED.lock().unwrap()), [], "once");
+    assert_eq!(friend.events(), [], "and it is not told back");
+    // We break something off it: told.
+    shoots(me.entity, 50.0);
+    unsafe { groups.0.add(5).write(-1) };
+    still(60);
+    assert_eq!(friend.events(), [Event::Shed(their_car, false, [5].into())]);
+    // Over there it is mended.
+    friend.tell(&Event::Shed(their_car, true, [].into()));
+    still(100);
+    assert_eq!(*MENDED.lock().unwrap(), [vehicle]);
+    assert_eq!(std::mem::take(&mut *SHED.lock().unwrap()), []);
+    assert_eq!(friend.events(), []);
     friend.tell(&Event::Dent(
         their_car,
         Dent {
@@ -4661,6 +5260,7 @@ fn the_friend_goes_along() {
             [(0x5000, wounds)]
         );
         hook::set_front(None);
+        tyres_smoke(&mut patch);
         // Glass we hit is told, but not what is broken or falls apart already.
         type HitGlass = extern "system" fn(u32, u8, &[f32; 4], &[f32; 4], u64);
         let hits: HitGlass = unsafe { std::mem::transmute(in_place_of(0x4BA_C770).unwrap()) };

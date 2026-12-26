@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 /// A thing that was ordered and did not come.
 const LATE: Duration = Duration::from_secs(10);
+/// How often the paint of a copy is looked at.
+const PAINTS: Duration = Duration::from_millis(500);
 /// What was let go is followed this long and this far.
 const LEFT: Duration = Duration::from_secs(300);
 const FAR: f32 = 60.0;
@@ -68,6 +70,8 @@ struct Mine {
 struct Copy {
     id: u32,
     handle: Handle,
+    /// When its paint was looked at.
+    painted: Option<Instant>,
     turns: u16,
     /// We picked it up: the friend's game shows it where ours has it.
     ours: bool,
@@ -129,6 +133,8 @@ pub struct Props {
     number: u32,
     copies: Vec<Copy>,
     ordered: Vec<(u32, Instant)>,
+    /// The gun in our hand, since when, and whether the log has its parts.
+    gun: Option<(Handle, Instant, bool)>,
     /// Models this game would not make.
     refused: Vec<u64>,
 }
@@ -181,13 +187,20 @@ impl Props {
         }
         let spots = SPOTS.map(|spot| unsafe { hook::held(me.handle, spot) });
         let guns = [0, 1].map(|hand| unsafe { hook::gun(me.handle, hand) });
+        let worn = hook::HOLSTERS.map(|at| unsafe { hook::gun(me.handle, at) });
         let here = place_of(&unsafe { hook::matrix(me.person) });
         // Large things are carried without being in a hand; people are not things.
         let carried = Some(unsafe { hook::carried(me.handle) })
             .filter(|c| c[0] != 0 && unsafe { !hook::object(*c).is_null() });
-        let hands: Vec<_> = spots.into_iter().chain(guns).chain(carried).collect();
+        let hands: Vec<_> = spots
+            .into_iter()
+            .chain(guns)
+            .chain(worn)
+            .chain(carried)
+            .collect();
         // What is screwed onto a gun is a thing of its own.
         let parts = unsafe { hook::fastened(&hands, here) };
+        unsafe { self.note(guns[0], here) };
         for held in &hands {
             // Something of the friend's that our player picked up.
             if let Some(copy) = self.copies.iter_mut().find(|c| c.handle == *held) {
@@ -247,6 +260,7 @@ impl Props {
                         model,
                         place,
                         turn: turn_of(&matrix),
+                        tint: unsafe { hook::tint(thing.handle) },
                         carry: thing.left.map_or(0, |_| unsafe { hook::carry_way(object) }),
                         turns: thing.turns,
                         yours: false,
@@ -267,6 +281,7 @@ impl Props {
                 model: unsafe { hook::model(copy.handle) }.max(1),
                 place: place_of(&matrix),
                 turn: turn_of(&matrix),
+                tint: unsafe { hook::tint(copy.handle) },
                 carry: copy.left.map_or(0, |_| unsafe { hook::carry_way(object) }),
                 turns: copy.turns,
                 yours: true,
@@ -285,6 +300,34 @@ impl Props {
             self.mine.retain(|m| old.yours || m.id != old.id);
         }
         out
+    }
+
+    /// Writes down once what our gun is made of: which of its parts are
+    /// things of their own, and so shown to the friend, only the game can tell.
+    unsafe fn note(&mut self, gun: Handle, here: [f32; 3]) {
+        const LOADED: Duration = Duration::from_secs(2);
+        if gun[0] == 0 {
+            self.gun = None;
+            return;
+        }
+        let (_, since, told) = match &mut self.gun {
+            Some(known) if known.0 == gun => known,
+            other => other.insert((gun, Instant::now(), false)),
+        };
+        if *told || since.elapsed() < LOADED {
+            return;
+        }
+        *told = true;
+        unsafe {
+            let fastened = hook::fastened(&[gun], here).into_iter();
+            let fastened: Vec<_> = fastened.map(|p| hook::model(p)).collect();
+            crate::say(&format!(
+                "gun: {:x}, paint {}, parts {:x?}, fastened to it {fastened:x?}",
+                hook::model(gun),
+                hook::tint(gun),
+                hook::weapon_parts(gun),
+            ));
+        }
     }
 
     /// Shows the friend's things, all of them given.
@@ -327,6 +370,7 @@ impl Props {
                 self.copies.push(Copy {
                     id,
                     handle,
+                    painted: None,
                     turns: 0,
                     ours: false,
                     left: None,
@@ -356,6 +400,15 @@ impl Props {
                         }
                     }
                     copy.turns = thing.turns;
+                    // Again now and then: what it looks like may load late.
+                    if copy.painted.is_none_or(|t| t.elapsed() >= PAINTS) {
+                        copy.painted = Some(Instant::now());
+                        unsafe {
+                            if hook::tint(copy.handle) != thing.tint {
+                                hook::set_tint(copy.handle, thing.tint);
+                            }
+                        }
+                    }
                     unsafe { copy.lying.follow(copy.handle, object, thing) };
                     true
                 }

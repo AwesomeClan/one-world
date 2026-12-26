@@ -1,8 +1,8 @@
-//! Things of the world that break or are pushed around: fences, lamps, bins.
-//! Whoever sees one break tells which parts are off, and where one came to
-//! rest; the same one breaks or moves in the other game too.
+//! Things of the world that break or are knocked over: signs, fences, lamps,
+//! bins. Whoever sees one start to move tells how it flies, which parts are off
+//! or damaged, and where it came to rest; the same happens in the other game.
 
-use crate::car::{place_of, turn_of};
+use crate::car::{Matrix, place_of, turn_of};
 use crate::fight::Event;
 use crate::hook::{self, Loose};
 use crate::link::Link;
@@ -10,14 +10,23 @@ use crate::skeleton::apart;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const LOOK: Duration = Duration::from_millis(200);
+const LOOK: Duration = Duration::from_millis(100);
 /// Metres around our player.
 const NEAR: f32 = 50.0;
+/// What flies is watched this far: who hit it drives on.
+const FAR: f32 = 250.0;
 /// The same thing in both games is no further off than this.
 const SAME: f32 = 1.0;
+/// A piece that came off is looked for this close to where it was seen.
+const PIECE: f32 = 8.0;
+/// Pieces come soon after the thing broke.
+const FRESH: Duration = Duration::from_secs(2);
 /// One that is not there yet is waited for this long.
 const WAIT: Duration = Duration::from_secs(60);
 const MOST: usize = 256;
+/// Metres and turns a second.
+pub const MOST_PUSH: f32 = 100.0;
+pub const MOST_SPIN: f32 = 20.0;
 
 /// Which thing, by its model and where it stood, and which parts are off it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,22 +46,122 @@ pub struct Moved {
     pub turn: [f32; 4],
 }
 
+/// One that was knocked over or away, as it flies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knocked {
+    pub model: u64,
+    /// Where it stood, or for a piece where it was first seen.
+    pub from: [f32; 3],
+    pub place: [f32; 3],
+    /// x, y, z, w, of length one.
+    pub turn: [f32; 4],
+    /// Metres and radians a second.
+    pub push: [f32; 3],
+    pub spin: [f32; 3],
+    /// Only for a piece that came off something: the parts it does not have.
+    pub piece: Option<u64>,
+}
+
+/// Parts that still hang on it but look damaged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Worn {
+    pub model: u64,
+    pub place: [f32; 3],
+    pub parts: u64,
+}
+
 /// Between two looks: at rest is less than this.
-const RESTS: f32 = 0.02;
+const RESTS: f32 = 0.01;
+/// What flew lies still for this many looks; at its highest it only seems to.
+const STILL: u8 = 3;
+/// Something that stands loose moves this much before it counts as knocked.
+const NUDGED: f32 = 0.1;
 /// Less than this is not worth a word.
 const PUSHED: f32 = 0.3;
 /// Lifts and the like go up and down by themselves.
 const LIFTED: f32 = 1.5;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flies {
+    Ours,
+    /// The other side told: how it moves and ends here is not told back.
+    Theirs,
+}
+
 struct Known {
     /// Where it was first seen: what is hit does not stay there.
     first: [f32; 3],
-    /// Where both games have it, once it was seen at rest.
-    told: Option<[f32; 3]>,
-    now: [f32; 3],
+    /// How both games have it, once it was seen at rest.
+    told: Option<Matrix>,
+    now: Matrix,
     off: u64,
+    worn: u64,
+    rooted: bool,
+    piece: bool,
+    flies: Option<Flies>,
+    still: u8,
     /// What the other side said: not told back when it shows.
     theirs: u64,
+    their_worn: u64,
+}
+
+impl Known {
+    fn new(thing: &Loose) -> Known {
+        Known {
+            first: place_of(&thing.matrix),
+            told: None,
+            now: [[f32::MAX; 4]; 4],
+            off: thing.off,
+            worn: thing.worn,
+            rooted: thing.rooted,
+            piece: thing.piece,
+            flies: None,
+            still: 0,
+            theirs: 0,
+            their_worn: 0,
+        }
+    }
+
+    /// How far it is from here, by where it stood or stands.
+    fn from(&self, place: [f32; 3]) -> f32 {
+        let told = self.told.map_or(f32::MAX, |m| apart(place_of(&m), place));
+        apart(self.first, place).min(told)
+    }
+}
+
+/// Whether one is moved this many metres or tenths of a full lean.
+fn differs(a: &Matrix, b: &Matrix, by: f32) -> bool {
+    let lean = (0..3).flat_map(|i| (0..3).map(move |k| (a[i][k] - b[i][k]).abs()));
+    // Not `<`: a place nobody knows yet is no number.
+    !(apart(place_of(a), place_of(b)) <= by && lean.fold(0.0, f32::max) <= by)
+}
+
+/// Radians a second around the world's axes.
+fn spin(before: &Matrix, now: &Matrix, seconds: f32) -> [f32; 3] {
+    let around = |j: usize, k: usize| {
+        let rows = before.iter().zip(now).take(3);
+        rows.map(|(a, b)| a[j] * b[k] - a[k] * b[j]).sum::<f32>()
+    };
+    let all = [around(1, 2), around(2, 0), around(0, 1)];
+    limited(all.map(|v| v / 2.0 / seconds.max(0.01)), MOST_SPIN)
+}
+
+fn limited(v: [f32; 3], most: f32) -> [f32; 3] {
+    v.map(|v| {
+        if v.is_finite() {
+            v.clamp(-most, most)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Something lost a part here, or was told to.
+struct Lost {
+    model: u64,
+    place: [f32; 3],
+    when: Instant,
+    ours: bool,
 }
 
 #[derive(Default)]
@@ -60,12 +169,15 @@ pub struct Broken {
     known: HashMap<u32, Known>,
     told: Vec<(Event, Instant)>,
     looked: Option<Instant>,
+    lost: Vec<Lost>,
 }
 
 /// What is to be done to one thing here.
 #[derive(Debug, PartialEq)]
 pub enum Do {
     Break(u32, u64),
+    Wear(u32, u64),
+    Knock(u32, Knocked),
     Move(u32, [f32; 3], [f32; 4]),
 }
 
@@ -73,84 +185,195 @@ impl Broken {
     pub fn heard(&mut self, event: Event) {
         if self.told.len() < MOST {
             self.told.push((event, Instant::now()));
-            self.looked = None;
         }
     }
 
-    /// The things around us, and what asks one for its model, 0 when it is not
-    /// one to push; back comes what the other side has to hear.
-    pub fn look(&mut self, near: &[Loose], model: impl Fn(&Loose) -> u64) -> Vec<Event> {
+    fn flies(&self, id: u32) -> bool {
+        self.known.get(&id).is_some_and(|k| k.flies.is_some())
+    }
+
+    /// The things around us, `seconds` after the last time. What asks one for
+    /// its model says 0 when it is not one to push. Back comes what the other
+    /// side has to hear.
+    pub fn look(
+        &mut self,
+        near: &[Loose],
+        seconds: f32,
+        model: impl Fn(&Loose) -> u64,
+        push: impl Fn(&Loose) -> [f32; 3],
+    ) -> Vec<Event> {
         self.known
             .retain(|id, _| near.iter().any(|thing| thing.id == *id));
+        self.lost.retain(|lost| lost.when.elapsed() < FRESH);
         let mut events = Vec::new();
-        for thing in near {
+        for thing in near.iter().filter(|thing| !thing.piece) {
+            let known = self
+                .known
+                .entry(thing.id)
+                .or_insert_with(|| Known::new(thing));
             let place = place_of(&thing.matrix);
-            let known = self.known.entry(thing.id).or_insert(Known {
-                first: place,
-                told: None,
-                now: [f32::MAX; 3],
-                off: thing.off,
-                theirs: 0,
-            });
-            if thing.off & !(known.off | known.theirs) != 0 {
-                events.push(Event::Broke(Broke {
+            if thing.off & !known.off != 0 {
+                let ours = thing.off & !(known.off | known.theirs) != 0;
+                self.lost.push(Lost {
                     model: model(thing),
-                    place: known.first,
-                    off: thing.off,
-                }));
+                    place,
+                    when: Instant::now(),
+                    ours,
+                });
+                if ours {
+                    events.push(Event::Broke(Broke {
+                        model: model(thing),
+                        place: known.first,
+                        off: thing.off,
+                    }));
+                }
             }
             known.off = thing.off;
-            let rests = apart(place, known.now) < RESTS;
-            known.now = place;
-            // Pieces that fly off are not told, they are too many.
-            if !rests || thing.off != 0 {
+            if thing.worn & !(known.worn | known.their_worn) != 0 {
+                events.push(Event::Worn(Worn {
+                    model: model(thing),
+                    place: known.first,
+                    parts: thing.worn,
+                }));
+            }
+            known.worn = thing.worn;
+            let before = std::mem::replace(&mut known.now, thing.matrix);
+            let rests = !differs(&before, &thing.matrix, RESTS);
+            let uprooted = std::mem::replace(&mut known.rooted, thing.rooted) && !thing.rooted;
+            let nudged = || {
+                let told = known.told.as_ref();
+                told.is_some_and(|told| differs(told, &thing.matrix, NUDGED))
+            };
+            if known.flies.is_none() && (uprooted || !rests && thing.active && nudged()) {
+                known.flies = Some(Flies::Ours);
+                events.push(Event::Knocked(Knocked {
+                    model: model(thing),
+                    from: known.told.map_or(known.first, |m| place_of(&m)),
+                    place,
+                    turn: turn_of(&thing.matrix),
+                    push: limited(push(thing), MOST_PUSH),
+                    spin: match known.told {
+                        Some(_) => spin(&before, &thing.matrix, seconds),
+                        None => [0.0; 3],
+                    },
+                    piece: None,
+                }));
+            }
+            known.still = if rests {
+                known.still.saturating_add(1)
+            } else {
+                0
+            };
+            if !rests || known.flies.is_some() && known.still < STILL {
                 continue;
             }
-            let told = known.told.get_or_insert(place);
-            if apart(place, *told) > PUSHED {
-                if (place[2] - told[2]).abs() < LIFTED {
+            let flew = known.flies.take();
+            let told = *known.told.get_or_insert(thing.matrix);
+            if flew == Some(Flies::Theirs) {
+                known.told = Some(thing.matrix);
+            } else if differs(&told, &thing.matrix, PUSHED) {
+                if flew.is_some() || (place[2] - place_of(&told)[2]).abs() < LIFTED {
                     events.push(Event::Moved(Moved {
                         model: model(thing),
-                        from: known.first,
+                        from: place_of(&told),
                         place,
                         turn: turn_of(&thing.matrix),
                     }));
                 }
-                *told = place;
+                known.told = Some(thing.matrix);
+            }
+        }
+        // How pieces fly is told, but not where they end: they are too many.
+        for thing in near.iter().filter(|thing| thing.piece) {
+            let place = place_of(&thing.matrix);
+            if self.known.contains_key(&thing.id) {
+                continue;
+            }
+            self.known.insert(thing.id, Known::new(thing));
+            if self.lost.is_empty() {
+                continue;
+            }
+            let which = model(thing);
+            let from = self.lost.iter().filter(|lost| lost.model == which);
+            let from = from.min_by(|a, b| apart(a.place, place).total_cmp(&apart(b.place, place)));
+            if from.is_some_and(|lost| lost.ours && apart(lost.place, place) < PIECE) {
+                events.push(Event::Knocked(Knocked {
+                    model: which,
+                    from: place,
+                    place,
+                    turn: turn_of(&thing.matrix),
+                    push: limited(push(thing), MOST_PUSH),
+                    spin: [0.0; 3],
+                    piece: Some(thing.off),
+                }));
             }
         }
         events.retain(|event| match event {
-            Event::Broke(Broke { model, .. }) | Event::Moved(Moved { model, .. }) => *model != 0,
+            Event::Broke(Broke { model, .. })
+            | Event::Moved(Moved { model, .. })
+            | Event::Knocked(Knocked { model, .. })
+            | Event::Worn(Worn { model, .. }) => *model != 0,
             _ => false,
         });
         events
     }
 
-    pub fn wanted(&mut self, model: impl Fn(u32) -> u64) -> Vec<Do> {
+    /// What both games knocked over at once flies as the host has it.
+    pub fn wanted(&mut self, host: bool, model: impl Fn(u32) -> u64) -> Vec<Do> {
         let mut out = Vec::new();
         let known = &mut self.known;
         self.told.retain(|(event, since)| {
-            let (which, first) = match event {
-                Event::Broke(broke) => (broke.model, broke.place),
-                Event::Moved(moved) => (moved.model, moved.from),
+            let (which, first, piece) = match event {
+                Event::Broke(broke) => (broke.model, broke.place, None),
+                Event::Moved(moved) => (moved.model, moved.from, None),
+                Event::Worn(worn) => (worn.model, worn.place, None),
+                Event::Knocked(knocked) => (knocked.model, knocked.from, knocked.piece),
                 _ => return false,
             };
-            // Pieces that lie there have the same model: the wholest one is it.
+            let reach = if piece.is_some() { PIECE } else { SAME };
+            // Pieces that lie there have the same model.
             let same = known
                 .iter_mut()
-                .filter(|(id, k)| apart(k.first, first) < SAME && model(**id) == which)
-                .min_by_key(|(_, k)| k.off.count_ones());
+                .filter(|(id, k)| {
+                    let one = match piece {
+                        Some(off) => k.piece && k.off == off && k.flies.is_none(),
+                        None => !k.piece,
+                    };
+                    one && k.from(first) < reach && model(**id) == which
+                })
+                .min_by(|a, b| a.1.from(first).total_cmp(&b.1.from(first)));
             let Some((id, thing)) = same else {
-                return since.elapsed() < WAIT;
+                let wait = if piece.is_some() { FRESH } else { WAIT };
+                return since.elapsed() < wait;
             };
+            let ours = host && thing.flies == Some(Flies::Ours);
             match event {
-                Event::Moved(moved) => {
-                    thing.told = Some(moved.place);
+                Event::Moved(moved) if !ours => {
+                    thing.flies = Some(Flies::Theirs);
                     out.push(Do::Move(*id, moved.place, moved.turn));
+                }
+                Event::Knocked(knocked) if !ours => {
+                    thing.flies = Some(Flies::Theirs);
+                    let mut knocked = *knocked;
+                    if since.elapsed() > FRESH {
+                        // It has long come to rest over there.
+                        (knocked.push, knocked.spin) = ([0.0; 3], [0.0; 3]);
+                    }
+                    out.push(Do::Knock(*id, knocked));
                 }
                 Event::Broke(broke) if broke.off & !(thing.off | thing.theirs) != 0 => {
                     out.push(Do::Break(*id, broke.off & !(thing.off | thing.theirs)));
                     thing.theirs |= broke.off;
+                    // Losing a part may make it wobble.
+                    thing.flies.get_or_insert(Flies::Theirs);
+                }
+                Event::Worn(worn) => {
+                    let new = worn.parts & !(thing.worn | thing.their_worn | thing.off);
+                    if new != 0 {
+                        out.push(Do::Wear(*id, new));
+                        thing.their_worn |= new;
+                        thing.flies.get_or_insert(Flies::Theirs);
+                    }
                 }
                 _ => {}
             }
@@ -163,35 +386,42 @@ impl Broken {
     ///
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn step(&mut self, link: &Link, me: [f32; 3], shown: &[*const u8]) {
+    pub unsafe fn step(&mut self, link: &Link, host: bool, me: [f32; 3], shown: &[*const u8]) {
         if self.looked.is_some_and(|t| t.elapsed() < LOOK) {
             return;
         }
-        self.looked = Some(Instant::now());
-        let mut near = unsafe { hook::loose_things(me, NEAR) };
-        near.retain(|thing| !shown.contains(&thing.at));
+        let last = self.looked.replace(Instant::now());
+        let seconds = last.map_or(LOOK, |t| t.elapsed()).as_secs_f32();
+        let mut near = unsafe { hook::loose_things(me, FAR) };
+        near.retain(|thing| {
+            let close = apart(place_of(&thing.matrix), me) < NEAR;
+            (close || self.flies(thing.id)) && !shown.contains(&thing.at)
+        });
         let model = |thing: &Loose| unsafe {
             match hook::is_held_or_door(thing.at) {
                 true => 0,
                 false => hook::model(hook::handle(thing.at)),
             }
         };
-        let events = self.look(&near, model);
+        let push = |thing: &Loose| unsafe { hook::push_of(hook::handle(thing.at)) };
+        let events = self.look(&near, seconds, model, push);
         events.iter().for_each(|event| link.tell(event));
         let which = |id: u32| near.iter().find(|thing| thing.id == id);
-        for act in self.wanted(|id| which(id).map_or(0, model)) {
+        for act in self.wanted(host, |id| which(id).map_or(0, model)) {
+            let (Do::Break(id, _) | Do::Wear(id, _) | Do::Knock(id, _) | Do::Move(id, ..)) = act;
+            let Some(thing) = which(id) else {
+                continue;
+            };
             unsafe {
                 match act {
-                    Do::Break(id, parts) => {
-                        if let Some(thing) = which(id) {
-                            hook::break_parts(hook::handle(thing.at), parts);
-                        }
+                    Do::Break(_, parts) => hook::break_parts(hook::handle(thing.at), parts),
+                    Do::Wear(_, parts) => hook::wear_parts(thing.at, parts),
+                    Do::Knock(_, k) => hook::knock(thing.at, k.place, k.turn, k.push, k.spin),
+                    // Off its base first, and what still flies here stops.
+                    Do::Move(_, place, turn) if thing.rooted || thing.active => {
+                        hook::knock(thing.at, place, turn, [0.0; 3], [0.0; 3]);
                     }
-                    Do::Move(id, place, turn) => {
-                        if let Some(thing) = which(id) {
-                            hook::move_object(thing.at, place, turn);
-                        }
-                    }
+                    Do::Move(_, place, turn) => hook::move_object(thing.at, place, turn),
                 }
             }
         }

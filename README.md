@@ -36,12 +36,26 @@ once while doing so and shared cars are barely tried. Make a manual save first.
 - Each of you has your own wanted stars. Only what you do together, or right next to each
   other, gives them to both.
 - Bank money (BucketMe) is shared: what the guest earns or spends there counts for the
-  host too. Cash in the pocket is each player's own.
+  host too. Cash in the pocket is each character's own.
 
 **Most of it was only checked without the game running.** Tried in the real game, with two
 copies on one PC: connecting, seeing each other move, clothes, time of day, and the host's
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
+
+New in 0.11.0:
+
+- Getting into your friend's car and pulling them out play the game's own animation.
+- Bumpers, doors, bonnets and wheels that come off a car are off in both games.
+- Tyre smoke and skid marks of your friend's car.
+- Signs, lamps, fences, bins and other things that can be knocked over or broken fall in
+  both games.
+- Paint on guns, and guns carried on the hip or back.
+- Each character's cash is kept in the host's save, so the guest's is not lost when they
+  join again. It stays each player's own.
+
+None of that has been seen in the real game yet. It does not connect to 0.10.1 or older, so
+both of you have to update.
 
 New in 0.10.1:
 
@@ -66,8 +80,6 @@ New in 0.9.0:
   getting into your friend's car with the game's own key.
 
 The car keys, the loading fix, dents and hair have not been tried in the real game yet.
-
-It does not connect to 0.9.0 or older, so both of you have to update.
 
 Known: news, adverts and DJ talk on the radio can differ.
 
@@ -111,7 +123,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.10.1`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.11.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

@@ -29,8 +29,10 @@ pub mod props;
 pub mod saves;
 pub mod seal;
 pub mod setup;
+pub mod shed;
 pub mod skeleton;
 pub mod stand_in;
+pub mod store;
 pub mod story;
 pub mod street;
 pub mod talk;
@@ -95,6 +97,8 @@ struct Target {
     pose: Source,
     /// On their feet, with nothing of their own to do.
     still: bool,
+    /// This game moves them for now, with a pose of its own.
+    led: bool,
     /// Made for the friend.
     own: bool,
 }
@@ -386,7 +390,7 @@ unsafe fn look(drawable: *const u8) {
             .drawn_turned
             .add(degrees_apart(turned, unsafe { heading_of(entity) }));
     }
-    let pose = target.map(|t| &t.pose);
+    let pose = target.filter(|t| !t.led).map(|t| &t.pose);
     match unsafe { pose_as(&skel, at as usize, &mut st.posed, pose) } {
         Some(true) => st.counts.posed += 1,
         Some(false) => st.counts.other_body += 1,
@@ -617,6 +621,9 @@ impl Step {
                 Step::OwnLife(who) => {
                     hook::own_life(who);
                     hook::show_gun(who, true);
+                    for place in hook::HOLSTERS {
+                        hook::show_holster(who, place, true);
+                    }
                 }
                 Step::Revive(who) => {
                     let person = hook::person(who);
@@ -774,6 +781,9 @@ unsafe fn share_cars(
     if let (Some(car), Some(link)) = (shared.take, LINK.get()) {
         link.tell(&fight::Event::Take(car));
     }
+    if let (Some((car, seat)), Some(link)) = (shared.getting, LINK.get()) {
+        link.tell(&fight::Event::Enter(car, seat));
+    }
     for line in &shared.news {
         say(&format!("cars: {line}"));
     }
@@ -803,6 +813,7 @@ fn gun_of(who: &crowd::Shown) -> Option<Thing> {
         model: held.model,
         place,
         turn,
+        tint: 0,
         carry: 0,
         turns: 0,
         yours: false,
@@ -1285,6 +1296,8 @@ unsafe fn next_steps() -> Vec<Step> {
     }
     st.theirs = cars.theirs;
     st.their_parts = friend.as_ref().and_then(|f| f.parts.clone());
+    let slips = friend.as_ref().map(|f| f.slips.clone());
+    hook::show_slips(st.theirs, slips.unwrap_or_default());
     let theirs = friend
         .as_ref()
         .map(|f| f.things.clone())
@@ -1315,6 +1328,7 @@ unsafe fn next_steps() -> Vec<Step> {
             clock: st.clock,
             body,
             parts: st.parts.clone().filter(|_| st.car.is_some()),
+            slips: unsafe { hook::slips(st.ours as *const u8) },
             clothes: st.clothes.clone(),
             things,
             world,
@@ -1448,6 +1462,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 put: (!cars.seated).then_some((friend.place, friend.heading)),
                 pose: friend.body,
                 still,
+                led: cars.led,
                 own: st.apart,
             });
         }
@@ -1935,6 +1950,18 @@ pub fn robbed(car: u32) {
         .get_or_insert_default()
         .robbed = Some(car);
     unsafe { hook::toast("One World", "Your friend took your car", 6.0) };
+}
+
+/// The friend is on the way into a car of ours.
+pub fn gets_in(car: u32, seat: i8) {
+    GARAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_default()
+        .heard = Some((car, seat));
+    if seat == car::WHEEL {
+        unsafe { hook::toast("One World", "Your friend takes your car", 6.0) };
+    }
 }
 
 /// The friend wrote something.

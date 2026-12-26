@@ -74,6 +74,81 @@ impl Lamps {
     }
 }
 
+/// More wheels than any car has.
+pub const MOST_WHEELS: usize = 16;
+/// Nothing on wheels is faster, in metres a second.
+const FASTEST: f32 = 1000.0;
+
+/// How a wheel slides or spins over the ground: what the game makes smoke,
+/// marks and noise from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Slip {
+    /// The game's number of the wheel.
+    pub wheel: i16,
+    /// How fast it turns, in radians a second.
+    pub spin: f32,
+    /// How fast the car goes over the ground, and how fast the tyre does.
+    pub moves: [f32; 3],
+    pub tread: [f32; 3],
+    /// Across and along: the slip now, where the tyre holds best, and where it
+    /// holds least.
+    pub now: [f32; 2],
+    pub best: [f32; 2],
+    pub worst: [f32; 2],
+    /// What it stands on, in the game's own two numbers.
+    pub ground: [u64; 2],
+}
+
+impl Slip {
+    /// How far gone the tyre is, 1 where it holds best: `0x4F51140`.
+    pub fn loose(&self) -> f32 {
+        let [now, best, worst] = [self.now, self.best, self.worst].map(|[x, y]| x.hypot(y));
+        if best >= now {
+            if best > 0.0 { now / best } else { 0.0 }
+        } else if worst > best {
+            (now - best) * 1.5 / (worst - best) + 1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// What the other side would refuse never goes out, or it would lose the
+    /// whole player over it.
+    pub fn is_sane(&self) -> bool {
+        let mut out = Vec::new();
+        self.pack(&mut out);
+        Slip::read(&mut Reader(&out)).is_some()
+    }
+
+    pub fn pack(&self, out: &mut Vec<u8>) {
+        out.extend(self.wheel.to_le_bytes());
+        out.extend(self.spin.to_le_bytes());
+        for v in self.moves.iter().chain(&self.tread) {
+            out.extend(v.to_le_bytes());
+        }
+        for v in [self.now, self.best, self.worst].iter().flatten() {
+            out.extend(v.to_le_bytes());
+        }
+        for v in &self.ground {
+            out.extend(v.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> Option<Slip> {
+        const MOST: f32 = 1e6;
+        Some(Slip {
+            wheel: i16::from_le_bytes(r.take()?),
+            spin: r.float(MOST)?,
+            moves: [r.float(FASTEST)?, r.float(FASTEST)?, r.float(FASTEST)?],
+            tread: [r.float(FASTEST)?, r.float(FASTEST)?, r.float(FASTEST)?],
+            now: [r.float(MOST)?, r.float(MOST)?],
+            best: [r.float(MOST)?, r.float(MOST)?],
+            worst: [r.float(MOST)?, r.float(MOST)?],
+            ground: [u64::from_le_bytes(r.take()?), u64::from_le_bytes(r.take()?)],
+        })
+    }
+}
+
 /// What a car looks like, as the game writes it down for a new one: its group
 /// of looks, colours and so on.
 pub type Look = [u32; 19];

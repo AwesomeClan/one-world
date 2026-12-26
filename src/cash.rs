@@ -1,5 +1,7 @@
-//! What Jason and Lucia have in the bank (BucketMe). Both games keep the same
-//! two accounts. The cash somebody carries is their own and stays out of this.
+//! What Jason and Lucia have in the bank (BucketMe), and what each carries. Both
+//! games keep the same accounts and the same two wallets; the wallets stay each
+//! their own. Without that the guest's cash would be gone the next time, as they
+//! play on a copy of the host's save.
 //!
 //! The host's amounts count: they go into the host's save. What the guest pays
 //! in or spends goes to the host as one sum since the start, so that a message
@@ -222,15 +224,16 @@ impl Cash {
 
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn step(&mut self, link: &Link, host: bool) {
+    pub unsafe fn step(&mut self, link: &Link, host: bool, wallet: bool) {
         if self.looked.is_some_and(|t| t.elapsed() < LOOK) {
             return;
         }
         self.looked = Some(Instant::now());
-        let accounts = WHO.map(|who| unsafe { hook::bank(who) });
+        let place = if wallet { hook::WALLET } else { hook::BANK };
+        let accounts = WHO.map(|who| unsafe { hook::money(who, place) });
         let (changes, tell) = self.look(&accounts, host);
         if let Some(tell) = tell {
-            link.tell(&Event::Cash(tell));
+            link.tell(&Event::Cash(wallet, tell));
         }
         for (who, change) in WHO.into_iter().zip(changes) {
             if let Some(change) = change {
