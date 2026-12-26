@@ -122,6 +122,8 @@ pub unsafe fn order(order: Order) {
                 say(&format!("weather: {name}"));
             }
             Order::Toast => tell(Visit::Joined, true),
+            Order::World(part) => common::turn(part),
+            Order::Second => second::turn(),
             _ => {}
         }
     }
@@ -327,6 +329,8 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
         let on = match order {
             Order::Fly => Some(now.flying),
             Order::Toggle => Some(now.on),
+            Order::World(part) => Some(common::is_on(*part)),
+            Order::Second => Some(second::is_on()),
             _ => None,
         };
         let state = on.map_or("", |on| if on { ": ON" } else { ": OFF" });

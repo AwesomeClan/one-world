@@ -87,6 +87,11 @@ impl Told {
         self.last = new.last().map_or(self.last, |c| c.0);
         new.into_iter().map(|c| Event::Map(c.1)).collect()
     }
+
+    /// Those so far are not for the other game.
+    pub fn skip(&mut self, all: &[(u32, Change)]) {
+        self.last = all.last().map_or(self.last, |c| c.0.max(self.last));
+    }
 }
 
 /// What the guest was told and could not do yet.

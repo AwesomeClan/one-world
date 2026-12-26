@@ -1,0 +1,1139 @@
+//! What the two games have in common besides people and cars: what each may
+//! start by itself, clerks that both have, tills, what lies about after a
+//! fight, and the doors and marks of events. Nobody is first because of being
+//! the host: who began earlier is, by the time both share.
+
+use crate::car::place_of;
+use crate::doors;
+use crate::fight::Event;
+use crate::garage::Someone;
+use crate::hook::hook_world::{self as world, Start};
+use crate::hook::{self, Handle};
+use crate::link::Link;
+use crate::map;
+use crate::marks;
+use crate::skeleton::apart;
+use crate::wire::Reader;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The parts of this that the test menu turns on and off.
+pub const STARTS: usize = 0;
+pub const CLERKS: usize = 1;
+pub const LOOT: usize = 2;
+pub const PLACES: usize = 3;
+const PARTS: [&str; 4] = ["starts", "clerks", "loot", "places"];
+static PARTS_ON: [AtomicBool; 4] = [const { AtomicBool::new(true) }; 4];
+
+pub fn is_on(part: usize) -> bool {
+    PARTS_ON[part].load(Ordering::Relaxed)
+}
+
+pub fn turn(part: usize) {
+    let on = !PARTS_ON[part].fetch_xor(true, Ordering::Relaxed);
+    let how = if on { "on" } else { "off" };
+    crate::say(&format!("world: {} is {how}", PARTS[part]));
+}
+
+/// The sorts of things a game starts, by the names the game gives them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort {
+    /// The story and what hangs on it: only the game whose save counts.
+    Story,
+    /// For whoever is there alone: each game its own, also both at once.
+    Own,
+    /// Something in the street that both would see: one game at a time.
+    Event,
+    /// Not known what it is. Left to the host's game.
+    Unknown,
+}
+
+const STORY: [u32; 16] = [
+    0x303B_6E25, // storymission
+    0x9258_E032, // charactermission
+    0x98EB_7FE1, // contactmission
+    0xDABC_6E56, // contacttip
+    0xCBDE_051F, // flowtask
+    0x360D_78E7, // switchopportunity
+    0x59A7_6CD8, // switchscene
+    0x7EEF_8E06, // spawnscene
+    0xF3EC_DEEE, // partnerconversation
+    0xF766_231E, // heistpersistent
+    0x07D6_8CDE, // conversationvignette
+    0x8D50_23AD, // specialevent
+    0x543D_81C2, // hangout
+    0xAEF8_AB2C, // aftermath
+    0x81B1_B9D0, // storyhub
+    0x702A_90E5, // contact
+];
+/// That these are safe in both games is a guess, from what their scripts ask:
+/// all of them only about their own player.
+const OWN: [u32; 15] = [
+    0xDBE4_BF79, // shop
+    0x3E16_3046, // activity
+    0x5B7B_1429, // arcadegame
+    0xDFB8_4E72, // ambientactivity
+    0xB502_763B, // ambientloot
+    0xF5D8_22D2, // carpark
+    0x83FB_ED1D, // stuntjump
+    0x0603_1D29, // discoverable
+    0x9B8F_9A35, // secret
+    0x8817_50F6, // puzzle
+    0xA6D4_3A68, // collectible
+    0xBF5A_5394, // region
+    0x8A6A_62BF, // realestate
+    0xBC29_AD2D, // ambientinteraction
+    0xE448_9813, // competitive
+];
+const INTERACTIVE: u32 = 0x0428_79F4;
+const EVENTS: [u32; 3] = [
+    INTERACTIVE,
+    0x583B_726F, // noninteractiveevent
+    0x0357_4A55, // contactinteraction
+];
+/// Of the interactive ones: somebody at the till of a shop, who waits for a
+/// gun. Each game has its own, for its own player.
+const CASHIER: u32 = 0xE4DF_46D5;
+
+pub fn sort_of(kind: u32) -> Sort {
+    match kind {
+        k if STORY.contains(&k) => Sort::Story,
+        k if OWN.contains(&k) => Sort::Own,
+        k if EVENTS.contains(&k) => Sort::Event,
+        _ => Sort::Unknown,
+    }
+}
+
+/// One game has begun this, or is about to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Claim {
+    pub key: u64,
+    pub kind: u32,
+    /// The time both share, 0 when it was not known yet.
+    pub stamp: u64,
+    pub place: [f32; 3],
+}
+
+impl Claim {
+    /// Whether ours is the one that counts. Both games come to the same answer.
+    pub fn before(&self, theirs: &Claim, host: bool) -> bool {
+        if self.stamp == theirs.stamp || self.stamp == 0 || theirs.stamp == 0 {
+            return self.key.is_multiple_of(2) == host;
+        }
+        self.stamp < theirs.stamp
+    }
+}
+
+/// Somebody with a name of their own whom a game has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Known {
+    pub id: u32,
+    pub name: u32,
+    pub how: u8,
+}
+
+/// The player there has to do with them right now.
+const BUSY: u8 = 1;
+const DEAD: u8 = 2;
+
+/// What the two games tell each other about all this.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    /// Whether a mission of the host's story runs.
+    Story(bool),
+    Claim(Claim),
+    Over(u64),
+    People(Vec<Known>),
+    /// A shop near the player, and whether it is being robbed.
+    Store {
+        which: u32,
+        state: u8,
+        place: [f32; 3],
+    },
+    Emptied(u32, u8),
+    /// Nothing is left to take from this body.
+    Looted(u32),
+    /// Doors, marks and the map, for an event of the guest's game.
+    Shared(Box<Event>),
+}
+
+const MOST_KNOWN: usize = 16;
+const MOST_TILLS: u8 = 8;
+
+impl Told {
+    pub fn pack(&self, out: &mut Vec<u8>) {
+        let spot = |out: &mut Vec<u8>, place: &[f32; 3]| {
+            place.iter().for_each(|v| out.extend(v.to_le_bytes()));
+        };
+        match self {
+            Told::Story(runs) => out.extend([60, u8::from(*runs)]),
+            Told::Claim(claim) => {
+                out.push(61);
+                out.extend(claim.key.to_le_bytes());
+                out.extend(claim.kind.to_le_bytes());
+                out.extend(claim.stamp.to_le_bytes());
+                spot(out, &claim.place);
+            }
+            Told::Over(key) => {
+                out.push(62);
+                out.extend(key.to_le_bytes());
+            }
+            Told::People(all) => {
+                out.push(63);
+                out.push(all.len().min(MOST_KNOWN) as u8);
+                for one in all.iter().take(MOST_KNOWN) {
+                    out.extend(one.id.to_le_bytes());
+                    out.extend(one.name.to_le_bytes());
+                    out.push(one.how);
+                }
+            }
+            Told::Store {
+                which,
+                state,
+                place,
+            } => {
+                out.push(64);
+                out.extend(which.to_le_bytes());
+                out.push(*state);
+                spot(out, place);
+            }
+            Told::Emptied(which, till) => {
+                out.push(65);
+                out.extend(which.to_le_bytes());
+                out.push(*till);
+            }
+            Told::Looted(id) => {
+                out.push(66);
+                out.extend(id.to_le_bytes());
+            }
+            Told::Shared(event) => {
+                out.push(67);
+                event.pack(out);
+            }
+        }
+    }
+
+    pub(crate) fn read(what: u8, r: &mut Reader) -> Option<Told> {
+        fn spot(r: &mut Reader) -> Option<[f32; 3]> {
+            Some([r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?])
+        }
+        fn long(r: &mut Reader) -> Option<u64> {
+            r.take().map(u64::from_le_bytes)
+        }
+        Some(match what {
+            60 => Told::Story(r.byte()? != 0),
+            61 => Told::Claim(Claim {
+                key: long(r)?,
+                kind: r.words::<1>()?[0],
+                stamp: long(r)?,
+                place: spot(r)?,
+            }),
+            62 => Told::Over(long(r)?),
+            63 => {
+                let count = usize::from(r.byte()?);
+                if count > MOST_KNOWN {
+                    return None;
+                }
+                let one = |r: &mut Reader| {
+                    let [id, name] = r.words()?;
+                    let how = r.byte()?;
+                    Some(Known { id, name, how })
+                };
+                Told::People((0..count).map(|_| one(r)).collect::<Option<_>>()?)
+            }
+            64 => Told::Store {
+                which: r.words::<1>()?[0],
+                state: r.byte()?,
+                place: spot(r)?,
+            },
+            65 => Told::Emptied(r.words::<1>()?[0], r.byte().filter(|t| *t < MOST_TILLS)?),
+            66 => Told::Looted(r.words::<1>()?[0]),
+            67 => {
+                // Nothing else goes this way, and never one in another.
+                let event = match r.0.first()? {
+                    60..=69 => return None,
+                    _ => Event::read(r)?,
+                };
+                match event {
+                    Event::Door(..) | Event::Mark(..) | Event::NoMark(_) | Event::Map(_) => {
+                        Told::Shared(Box::new(event))
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// How often we look at what runs here, and tell again what does.
+const LOOK: Duration = Duration::from_millis(500);
+const AGAIN: Duration = Duration::from_secs(5);
+/// Without a word for so long the other game does not run it any more.
+const OLD: Duration = Duration::from_secs(16);
+/// What the game asks for again and again waits so long for the other game's
+/// answer, when the friend is as near as this to it.
+const WAIT: Duration = Duration::from_millis(300);
+const NEAR: f32 = 300.0;
+/// What was asked for once and did not start is forgotten.
+const ASKED: Duration = Duration::from_secs(10);
+/// No other event begins so near to one that the other game runs, in metres.
+const ROOM: f32 = 60.0;
+/// The same for a shop that the friend robs.
+const SHOP: f32 = 40.0;
+
+struct Ours {
+    claim: Claim,
+    since: Instant,
+    /// Nobody was before us: it may start.
+    sure: bool,
+    /// It was seen to run.
+    seen: bool,
+    told: Instant,
+}
+
+/// Who may start what. The game asks from inside its own work, so this has a
+/// lock of its own and nothing here calls the game.
+#[derive(Default)]
+pub struct Gate {
+    host: bool,
+    me: [f32; 3],
+    friend: [f32; 3],
+    /// The shared time, and when it was so late.
+    time: Option<(u64, Instant)>,
+    ours: HashMap<u64, Ours>,
+    theirs: HashMap<u64, (Claim, Instant)>,
+    /// Shops that the friend robs.
+    robbed: Vec<([f32; 3], Instant)>,
+    /// What the guest heard last about the host's story.
+    story: Option<(bool, Instant)>,
+    tell: Vec<Told>,
+    /// The log has these.
+    noted: HashSet<u64>,
+}
+
+impl Gate {
+    fn note(&mut self, key: u64, line: impl FnOnce() -> String) {
+        const MOST: usize = 300;
+        if self.noted.len() < MOST && self.noted.insert(key) {
+            crate::say(&line());
+        }
+    }
+
+    /// Whether this game may start it now.
+    pub fn ask(&mut self, start: Option<&Start>, now: Instant) -> bool {
+        let Some(start) = start else {
+            self.note(0, || "world: asked for something unknown".to_string());
+            return self.host;
+        };
+        let what = |how: &str| {
+            format!(
+                "world: {how}: {:08x}, sort {:08x} {:08x}, starts {}",
+                start.name, start.kind, start.sort, start.how
+            )
+        };
+        match sort_of(start.kind) {
+            Sort::Story => return self.host,
+            Sort::Own => {
+                self.note(start.key, || what("each game its own"));
+                return true;
+            }
+            Sort::Unknown => {
+                self.note(start.kind.into(), || what("left to the host"));
+                return self.host;
+            }
+            Sort::Event => {}
+        }
+        let place = if start.place == [0.0; 3] {
+            self.me
+        } else {
+            start.place
+        };
+        if start.sort == CASHIER {
+            let robbed = self.robbed.iter().any(|r| apart(r.0, place) < SHOP);
+            if robbed {
+                self.note(start.key, || what("the friend robs that shop"));
+            }
+            return !robbed;
+        }
+        // What happens near the host both see only if the host's game has it: it
+        // has no copies of the guest's people.
+        if !self.host && apart(place, self.friend) < NEAR {
+            self.note(start.key ^ 1 << 60, || what("near the host, left to them"));
+            return false;
+        }
+        let theirs = |c: &(Claim, Instant)| {
+            c.0.key == start.key
+                || [c.0.kind, start.kind] == [INTERACTIVE; 2] && apart(c.0.place, place) < ROOM
+        };
+        if self.theirs.values().any(theirs) {
+            self.note(start.key ^ 1 << 63, || what("the other game has it"));
+            return false;
+        }
+        match self.ours.get_mut(&start.key) {
+            Some(ours) if ours.sure => return true,
+            Some(ours) if now - ours.since < WAIT => return false,
+            Some(ours) if now - ours.since < ASKED => {
+                ours.sure = true;
+                self.note(start.key, || what("starts here"));
+                return true;
+            }
+            _ => {}
+        }
+        let claim = Claim {
+            key: start.key,
+            kind: start.kind,
+            stamp: self.time(now),
+            place,
+        };
+        // The others are chosen once, by chance: that both games choose the
+        // same in the same moment is rare, and a refusal would waste it.
+        let waits = start.how == 1 && apart(place, self.friend) < NEAR;
+        self.tell.push(Told::Claim(claim));
+        self.ours.insert(
+            start.key,
+            Ours {
+                claim,
+                since: now,
+                sure: !waits,
+                seen: false,
+                told: now,
+            },
+        );
+        if !waits {
+            self.note(start.key, || what("starts here"));
+        }
+        !waits
+    }
+
+    fn time(&self, now: Instant) -> u64 {
+        self.time.map_or(0, |(time, at)| {
+            time + now.saturating_duration_since(at).as_millis() as u64
+        })
+    }
+
+    /// The other game has begun something.
+    pub fn claimed(&mut self, claim: Claim, now: Instant) {
+        if let Some(ours) = self.ours.get(&claim.key) {
+            if ours.claim.before(&claim, self.host) {
+                return;
+            }
+            if ours.sure {
+                let key = claim.key;
+                self.note(key ^ 1 << 62, || {
+                    format!("world: both games began {key:x} at once")
+                });
+            } else {
+                self.ours.remove(&claim.key);
+            }
+        }
+        if self.theirs.insert(claim.key, (claim, now)).is_none() {
+            self.note(claim.key ^ 1 << 61, || {
+                format!(
+                    "world: the friend's game has {:x}, sort {:08x}",
+                    claim.key, claim.kind
+                )
+            });
+        }
+    }
+
+    /// Goes through what runs in this game.
+    pub fn look(&mut self, runs: &[Start], now: Instant) {
+        self.theirs.retain(|_, t| now - t.1 < OLD);
+        self.robbed.retain(|r| now - r.1 < OLD);
+        for start in runs {
+            if start.sort == CASHIER || self.ours.contains_key(&start.key) {
+                continue;
+            }
+            // Begun before the friend came.
+            let claim = Claim {
+                key: start.key,
+                kind: start.kind,
+                stamp: self.time(now),
+                place: if start.place == [0.0; 3] {
+                    self.me
+                } else {
+                    start.place
+                },
+            };
+            self.tell.push(Told::Claim(claim));
+            self.ours.insert(
+                start.key,
+                Ours {
+                    claim,
+                    since: now,
+                    sure: true,
+                    seen: true,
+                    told: now,
+                },
+            );
+        }
+        let (ours, tell) = (&mut self.ours, &mut self.tell);
+        ours.retain(|key, one| {
+            let there = runs.iter().any(|r| r.key == *key);
+            one.seen |= there;
+            if !there && (one.seen || now - one.since >= ASKED) {
+                tell.push(Told::Over(*key));
+                return false;
+            }
+            if now - one.told >= AGAIN {
+                one.told = now;
+                tell.push(Told::Claim(one.claim));
+            }
+            true
+        });
+    }
+
+    fn robs(&mut self, place: [f32; 3], state: u8, now: Instant) {
+        self.robbed.retain(|r| apart(r.0, place) >= SHOP);
+        if ROBBERY.contains(&state) {
+            self.robbed.push((place, now));
+        }
+    }
+}
+
+static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+/// The gate is asked at all.
+static SORTS: AtomicBool = AtomicBool::new(false);
+
+struct Open(MutexGuard<'static, Option<Gate>>);
+
+fn gate() -> Open {
+    let mut guard = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get_or_insert_default();
+    Open(guard)
+}
+
+impl std::ops::Deref for Open {
+    type Target = Gate;
+    fn deref(&self) -> &Gate {
+        self.0.as_ref().expect("filled in `gate`")
+    }
+}
+
+impl std::ops::DerefMut for Open {
+    fn deref_mut(&mut self) -> &mut Gate {
+        self.0.as_mut().expect("filled in `gate`")
+    }
+}
+
+pub fn sorts() -> bool {
+    SORTS.load(Ordering::Relaxed)
+}
+
+/// For the game, from wherever it asks.
+pub fn may_start(start: Option<&Start>) -> bool {
+    gate().ask(start, Instant::now())
+}
+
+/// Whether the guest's game starts nothing at all, as long as the host's story
+/// runs, or nobody said that it does not.
+pub fn holds() -> bool {
+    !is_on(STARTS) || story_there()
+}
+
+fn story_there() -> bool {
+    let story = gate().story;
+    !story.is_some_and(|(runs, at)| !runs && at.elapsed() < OLD)
+}
+
+/// The states of a shop that is being robbed.
+const ROBBERY: std::ops::RangeInclusive<u8> = 2..=6;
+
+/// People with a name of their own whom both games have: at one counter stand
+/// our clerk and a copy of the friend's. The copy is left out, unless the
+/// friend has to do with theirs: then it is ours that is not shown.
+#[derive(Default)]
+struct Clerks {
+    told: Option<(Vec<Known>, Instant)>,
+    theirs: Option<(Vec<Known>, Instant)>,
+    /// When our player last had to do with one.
+    busy: HashMap<u32, Instant>,
+    hidden: HashMap<u32, Handle>,
+    /// Dead over there, and so here.
+    mourned: HashSet<u32>,
+    left_out: Vec<u32>,
+}
+
+/// Named people as near as this to one of the players are told about, metres.
+const ABOUT: f32 = 60.0;
+/// Somebody our player had to do with stays ours for so long.
+const DEALT: Duration = Duration::from_secs(20);
+const PEOPLE: Duration = Duration::from_secs(2);
+
+/// Everybody of this frame that this part looks at.
+struct One {
+    /// The number both games have them by.
+    id: u32,
+    person: *const u8,
+    place: [f32; 3],
+    ours: bool,
+    dead: bool,
+    /// Both games know them by this number.
+    shared: bool,
+}
+
+/// What `step` needs to know of a frame.
+pub struct Scene {
+    pub host: bool,
+    /// A mission of the host's story runs here.
+    pub mission: bool,
+    pub me: Option<Someone>,
+    pub body: Option<Someone>,
+    pub friend: Option<[f32; 3]>,
+}
+
+impl Clerks {
+    /// # Safety
+    /// See `hook::set_clock`; `all` is of this frame.
+    unsafe fn step(&mut self, link: &Link, host: bool, all: &[One], me: [f32; 3], now: Instant) {
+        /// Closer than this we ask what they are up to.
+        const CLOSE: f32 = 25.0;
+        let aimed = unsafe { hook::aimed_person() };
+        let mut ours = Vec::new();
+        for one in all.iter().filter(|o| o.ours) {
+            let Some(name) = (unsafe { world::name_of(one.person) }) else {
+                continue;
+            };
+            if [hook::JASON, hook::LUCIA].contains(&name) {
+                continue;
+            }
+            let close = apart(one.place, me) < CLOSE;
+            if close && !one.dead {
+                let gives_up = |h| unsafe { hook::surrendered(h) };
+                let handle = unsafe { hook::spare_handle(one.person) };
+                if one.person == aimed || handle.is_some_and(gives_up) {
+                    self.busy.insert(name, now);
+                }
+            }
+            ours.push((name, one));
+        }
+        self.busy.retain(|_, at| now - *at < DEALT);
+        let known = ours.iter().map(|(name, one)| Known {
+            id: one.id,
+            name: *name,
+            how: if self.busy.contains_key(name) {
+                BUSY
+            } else {
+                0
+            } | if one.dead { DEAD } else { 0 },
+        });
+        let known: Vec<Known> = known.take(MOST_KNOWN).collect();
+        let same = self
+            .told
+            .as_ref()
+            .is_some_and(|t| t.0 == known && now - t.1 < PEOPLE);
+        let silent = known.is_empty() && self.told.as_ref().is_none_or(|t| t.0.is_empty());
+        if !same && !silent {
+            link.tell(&Event::Common(Told::People(known.clone())));
+            self.told = Some((known, now));
+        }
+        let theirs = self
+            .theirs
+            .as_ref()
+            .filter(|t| now - t.1 < PEOPLE * 3)
+            .map_or(Vec::new(), |t| t.0.clone());
+        let mut left_out = Vec::new();
+        for their in &theirs {
+            if their.how & DEAD == 0 {
+                self.mourned.remove(&their.name);
+            }
+            let Some((name, one)) = ours.iter().find(|o| o.0 == their.name) else {
+                continue;
+            };
+            let Some(handle) = (unsafe { hook::spare_handle(one.person) }) else {
+                left_out.push(their.id);
+                continue;
+            };
+            // The host's game has no copies of the guest's people.
+            let theirs = !host && their.how & BUSY != 0 && !self.busy.contains_key(name);
+            unsafe {
+                if theirs && !one.dead {
+                    if self.hidden.get(name) != Some(&handle) {
+                        crate::say(&format!("world: the friend deals with clerk {name:08x}"));
+                        self.hidden.insert(*name, handle);
+                        world::show(handle, false);
+                    }
+                } else {
+                    left_out.push(their.id);
+                    self.back(*name);
+                }
+                if their.how & DEAD != 0 && self.mourned.insert(*name) && !one.dead {
+                    crate::say(&format!(
+                        "world: clerk {name:08x} died in the friend's game"
+                    ));
+                    hook::set_health(one.person, handle, 0);
+                }
+            }
+        }
+        let gone: Vec<u32> = self.hidden.keys().copied().collect();
+        for name in gone.iter().filter(|n| theirs.iter().all(|t| t.name != **n)) {
+            unsafe { self.back(*name) };
+        }
+        if left_out != self.left_out {
+            crate::say(&format!(
+                "world: {} clerks are in both games",
+                left_out.len()
+            ));
+            self.left_out.clone_from(&left_out);
+        }
+        crate::with_street(|s| s.leave_out(&left_out));
+    }
+
+    /// Shows ours again.
+    unsafe fn back(&mut self, name: u32) {
+        if let Some(handle) = self.hidden.remove(&name)
+            && !unsafe { hook::person(handle) }.is_null()
+        {
+            unsafe { world::show(handle, true) };
+        }
+    }
+
+    unsafe fn stop(&mut self) {
+        let hidden: Vec<u32> = self.hidden.keys().copied().collect();
+        hidden.into_iter().for_each(|n| unsafe { self.back(n) });
+        if !std::mem::take(&mut self.left_out).is_empty() {
+            crate::with_street(|s| s.leave_out(&[]));
+        }
+        *self = Clerks::default();
+    }
+}
+
+/// Tills: what one player took is gone in both games.
+#[derive(Default)]
+struct Tills {
+    /// The shop we are at, and what was left in each till.
+    was: Option<(u32, u8, Vec<u32>)>,
+    told: Option<Instant>,
+    looked: Option<Instant>,
+    /// Emptied by the friend, and not yet here.
+    waits: Vec<(u32, u8, Instant)>,
+}
+
+impl Tills {
+    /// The friend may have taken it long before we come by.
+    const KEPT: Duration = Duration::from_secs(600);
+
+    /// What to tell and which tills to empty.
+    fn look(
+        &mut self,
+        which: u32,
+        state: u8,
+        left: Vec<u32>,
+        place: [f32; 3],
+        now: Instant,
+    ) -> (Vec<Told>, Vec<u8>) {
+        let mut tell = Vec::new();
+        let waits = self.waits.iter().filter(|w| w.0 == which).map(|w| w.1);
+        let waits: Vec<u8> = waits.collect();
+        self.waits.retain(|w| w.0 != which);
+        let robbed = ROBBERY.contains(&state);
+        let was = self.was.take().filter(|w| w.0 == which);
+        if let Some((_, _, before)) = &was {
+            for (i, (before, left)) in before.iter().zip(&left).enumerate() {
+                if *before > 0 && *left == 0 && !waits.contains(&(i as u8)) {
+                    tell.push(Told::Emptied(which, i as u8));
+                }
+            }
+        }
+        let news = was.map_or(robbed, |w| w.1 != state);
+        if news || robbed && self.told.is_none_or(|t| now - t >= AGAIN) {
+            self.told = Some(now);
+            tell.push(Told::Store {
+                which,
+                state,
+                place,
+            });
+        }
+        let empty = |till: &u8| left.get(usize::from(*till)).is_some_and(|l| *l > 0);
+        let empty = waits.into_iter().filter(empty).collect();
+        self.was = Some((which, state, left));
+        (tell, empty)
+    }
+
+    /// # Safety
+    /// See `hook::set_clock`.
+    unsafe fn step(&mut self, link: &Link, me: [f32; 3], now: Instant) {
+        if self.looked.is_some_and(|t| now - t < LOOK) {
+            return;
+        }
+        self.looked = Some(now);
+        self.waits.retain(|w| now - w.2 < Tills::KEPT);
+        let Some(store) = (unsafe { hook::store_near(me, SHOP) }) else {
+            self.was = None;
+            return;
+        };
+        let left: Vec<u32> = store.tills.iter().map(|t| t[1]).collect();
+        let state = u8::try_from(store.state).unwrap_or(0);
+        let (tell, empty) = self.look(store.which, state, left, me, now);
+        for told in tell {
+            crate::say(&format!("world: shop {:08x}: {told:?}", store.which));
+            link.tell(&Event::Common(told));
+        }
+        for till in empty {
+            crate::say(&format!(
+                "world: the friend emptied till {till} of shop {:08x}",
+                store.which
+            ));
+            let done = unsafe { world::empty_till(store.which, till.into()) };
+            // So that it is not told back.
+            if let Some(left) = self
+                .was
+                .as_mut()
+                .and_then(|w| w.2.get_mut(usize::from(till)))
+                && done
+            {
+                *left = 0;
+            }
+        }
+    }
+}
+
+/// What people leave behind.
+#[derive(Default)]
+struct Loot {
+    /// The weapon each of our game's people had in hand, and since when they
+    /// are dead.
+    guns: HashMap<u32, (Handle, Option<Instant>)>,
+    /// Bodies with nothing left that both games know about.
+    marked: HashSet<usize>,
+    waits: Vec<(u32, Instant)>,
+}
+
+impl Loot {
+    /// A dead hand opens within this.
+    const FALLS: Duration = Duration::from_secs(5);
+    const CLOSE: f32 = 40.0;
+
+    /// # Safety
+    /// See `hook::set_clock`; `all` is of this frame.
+    unsafe fn step(&mut self, link: &Link, host: bool, all: &[One], me: [f32; 3], now: Instant) {
+        let close = |one: &&One| apart(one.place, me) < Loot::CLOSE;
+        for one in all.iter().filter(close).filter(|o| o.ours) {
+            let held = unsafe { world::in_hand(one.person) };
+            if !one.dead {
+                match held {
+                    Some(gun) => self.guns.insert(one.id, (gun, None)),
+                    None => self.guns.remove(&one.id),
+                };
+                continue;
+            }
+            let Some((gun, dead)) = self.guns.get_mut(&one.id) else {
+                continue;
+            };
+            let over = now - *dead.get_or_insert(now) >= Loot::FALLS;
+            let gun = *gun;
+            if held == Some(gun) && !over {
+                continue;
+            }
+            self.guns.remove(&one.id);
+            if held != Some(gun) && !unsafe { hook::object(gun) }.is_null() {
+                crate::say(&format!("things: {} dropped a weapon", one.id));
+                crate::with_props(|p| p.fell(gun));
+            }
+        }
+        self.guns.retain(|id, _| all.iter().any(|o| o.id == *id));
+        let there: HashSet<usize> = all
+            .iter()
+            .filter(|o| o.dead)
+            .map(|o| o.person as usize)
+            .collect();
+        self.marked.retain(|p| there.contains(p));
+        self.waits.retain(|w| now - w.1 < Loot::FALLS * 2);
+        let waits = std::mem::take(&mut self.waits);
+        for (id, since) in waits {
+            let body = crate::with_street(|s| s.known(host, id));
+            let Some(one) = all.iter().find(|o| Some(o.person) == body && o.dead) else {
+                self.waits.push((id, since));
+                continue;
+            };
+            self.marked.insert(one.person as usize);
+            if !unsafe { world::looted(one.person) }
+                && let Some(handle) = unsafe { hook::spare_handle(one.person) }
+            {
+                crate::say(&format!("world: the friend searched {id}"));
+                unsafe { world::set_looted(handle) };
+            }
+        }
+        for one in all.iter().filter(close).filter(|o| o.dead && o.shared) {
+            if unsafe { world::looted(one.person) } && self.marked.insert(one.person as usize) {
+                crate::say(&format!("world: {} is searched", one.id));
+                link.tell(&Event::Common(Told::Looted(one.id)));
+            }
+        }
+    }
+}
+
+/// Doors, marks and pieces of the map that an event of the guest's game sets,
+/// for the host. The other way round `battle.rs` does it.
+#[derive(Default)]
+struct Places {
+    doors: doors::Told,
+    marks: marks::Told,
+    map: map::Told,
+    their_doors: doors::Doors,
+    their_marks: marks::Copies,
+    their_map: map::Waits,
+}
+
+impl Places {
+    /// # Safety
+    /// See `hook::set_clock`.
+    unsafe fn step(&mut self, link: &Link, host: bool, me: [f32; 3], now: Instant) {
+        if host {
+            unsafe {
+                self.their_doors.step();
+                self.their_marks.step();
+                self.their_map.step();
+            }
+            // The host's own story may change it back at any time.
+            hook::free_map();
+            return;
+        }
+        // Forgets the scripts that are over.
+        unsafe { hook::mission_runs() };
+        let mut tell = doors::changes(&mut self.doors);
+        tell.extend(unsafe { marks::changes(&mut self.marks, me) });
+        let changes = hook::map_changes();
+        if world::events_run() {
+            tell.extend(self.map.step(&changes, now));
+        } else {
+            // What the guest's game does to its map by itself is its own.
+            self.map.skip(&changes);
+        }
+        for event in tell {
+            link.tell(&Event::Common(Told::Shared(Box::new(event))));
+        }
+    }
+
+    unsafe fn heard(&mut self, event: Event) {
+        match event {
+            Event::Door(number, order) => self.their_doors.told(number, order),
+            Event::Mark(id, mark) => unsafe { self.their_marks.show(id, mark) },
+            Event::NoMark(id) => unsafe { self.their_marks.hide(id) },
+            Event::Map(change) => self.their_map.told(change),
+            _ => {}
+        }
+    }
+
+    unsafe fn stop(&mut self) {
+        unsafe {
+            self.their_doors.clear();
+            self.their_marks.clear();
+        }
+        *self = Places::default();
+    }
+}
+
+#[derive(Default)]
+pub struct Common {
+    on: bool,
+    host: bool,
+    /// The host's: what the guest was told about the story.
+    story: Option<(bool, Instant)>,
+    looked: Option<Instant>,
+    quick: Option<Instant>,
+    clerks: Clerks,
+    tills: Tills,
+    loot: Loot,
+    places: Places,
+}
+
+impl Common {
+    /// What the other game said.
+    ///
+    /// # Safety
+    /// In place of the game's scripts step.
+    pub unsafe fn heard(&mut self, told: Told) {
+        let now = Instant::now();
+        match told {
+            Told::Story(runs) => {
+                let was = gate().story.replace((runs, now));
+                if was.is_none_or(|w| w.0 != runs) {
+                    let how = if runs { "runs" } else { "does not run" };
+                    crate::say(&format!("world: a mission of the host {how}"));
+                }
+            }
+            Told::Claim(claim) => gate().claimed(claim, now),
+            Told::Over(key) => {
+                gate().theirs.remove(&key);
+            }
+            Told::People(all) => self.clerks.theirs = Some((all, now)),
+            Told::Store { state, place, .. } => gate().robs(place, state, now),
+            Told::Emptied(which, till) => {
+                self.tills.waits.retain(|w| (w.0, w.1) != (which, till));
+                self.tills.waits.push((which, till, now));
+            }
+            Told::Looted(id) => self.loot.waits.push((id, now)),
+            // The host's own story must not hear of it while it runs.
+            Told::Shared(event) if self.on && self.host && is_on(PLACES) => unsafe {
+                self.places.heard(*event)
+            },
+            Told::Shared(_) => {}
+        }
+    }
+
+    /// Nobody to have anything in common with.
+    ///
+    /// # Safety
+    /// In place of the game's scripts step.
+    pub unsafe fn stop(&mut self) {
+        SORTS.store(false, Ordering::Relaxed);
+        if self.story.is_none() && !self.on && self.looked.is_none() {
+            return;
+        }
+        unsafe { self.rest() };
+        *gate() = Gate::default();
+        *self = Common::default();
+    }
+
+    /// As it was without this, for as long as the host's story runs.
+    unsafe fn rest(&mut self) {
+        self.on = false;
+        unsafe {
+            self.clerks.stop();
+            self.places.stop();
+        }
+        self.loot = Loot::default();
+        self.tills = Tills::default();
+    }
+
+    /// # Safety
+    /// In place of the game's scripts step, with nothing locked but this; the
+    /// pointers are of this frame.
+    pub unsafe fn step(&mut self, link: &Link, scene: &Scene) {
+        let Some(friend) = scene.friend else {
+            unsafe { self.stop() };
+            return;
+        };
+        let now = Instant::now();
+        let due = |t: Instant| now - t >= Duration::from_secs(3);
+        if scene.host
+            && self
+                .story
+                .is_none_or(|(runs, at)| runs != scene.mission || due(at))
+        {
+            self.story = Some((scene.mission, now));
+            link.tell(&Event::Common(Told::Story(scene.mission)));
+        }
+        self.host = scene.host;
+        let story = if scene.host {
+            scene.mission
+        } else {
+            story_there()
+        };
+        SORTS.store(is_on(STARTS) && !story, Ordering::Relaxed);
+        let me = scene
+            .me
+            .map_or(std::ptr::null(), |m| unsafe { hook::person(m.handle) });
+        if story || me.is_null() {
+            if self.on {
+                unsafe { self.rest() };
+            }
+            return;
+        }
+        self.on = true;
+        let ours = place_of(&unsafe { hook::matrix(me) });
+        unsafe { self.starts(link, scene.host, ours, friend, now) };
+        if is_on(PLACES) {
+            unsafe { self.places.step(link, scene.host, ours, now) };
+        } else {
+            unsafe { self.places.stop() };
+        }
+        if is_on(LOOT) {
+            unsafe { self.tills.step(link, ours, now) };
+        }
+        const QUICK: Duration = Duration::from_millis(250);
+        if self.quick.is_some_and(|t| now - t < QUICK) {
+            return;
+        }
+        self.quick = Some(now);
+        let body = scene
+            .body
+            .map_or(std::ptr::null(), |b| unsafe { hook::person(b.handle) });
+        let all = unsafe { people(scene.host, [me, body], ours, friend) };
+        unsafe {
+            if is_on(CLERKS) {
+                self.clerks.step(link, scene.host, &all, ours, now);
+            } else {
+                self.clerks.stop();
+            }
+            if is_on(LOOT) {
+                self.loot.step(link, scene.host, &all, ours, now);
+            }
+        }
+    }
+
+    /// What runs in this game, for the other one.
+    unsafe fn starts(
+        &mut self,
+        link: &Link,
+        host: bool,
+        me: [f32; 3],
+        friend: [f32; 3],
+        now: Instant,
+    ) {
+        let look = self.looked.is_none_or(|t| now - t >= LOOK);
+        let runs = if look {
+            self.looked = Some(now);
+            unsafe { world::running(|s| sort_of(s.kind) == Sort::Event) }
+        } else {
+            Vec::new()
+        };
+        let time = link.time();
+        let mut gate = gate();
+        (gate.host, gate.me, gate.friend) = (host, me, friend);
+        gate.time = (time != 0).then_some((time, now));
+        if look {
+            gate.look(&runs, now);
+        }
+        let tell = std::mem::take(&mut gate.tell);
+        drop(gate);
+        for told in tell {
+            link.tell(&Event::Common(told));
+        }
+    }
+
+    /// For the log.
+    pub fn sums(&self) -> Option<String> {
+        let (ours, theirs) = {
+            let gate = gate();
+            (gate.ours.len(), gate.theirs.len())
+        };
+        let clerks = self.clerks.left_out.len() + self.clerks.hidden.len();
+        (ours + theirs + clerks > 0).then(|| {
+            format!("  events here {ours}, in the friend's game {theirs}; people in both {clerks}")
+        })
+    }
+}
+
+/// Everybody near one of the players, without the two themselves.
+unsafe fn people(host: bool, not: [*const u8; 2], me: [f32; 3], friend: [f32; 3]) -> Vec<One> {
+    const PERSONS: usize = 3;
+    let mut near = Vec::new();
+    for (_, person) in unsafe { hook::everyone(PERSONS) } {
+        if not.contains(&person) {
+            continue;
+        }
+        let place = place_of(&unsafe { hook::matrix(person) });
+        if apart(place, me) < ABOUT || apart(place, friend) < ABOUT {
+            near.push((person, place, unsafe { hook::dead(person) }));
+        }
+    }
+    crate::with_street(|street| {
+        let one = |(person, place, dead)| {
+            let (id, ours, shared) = unsafe { street.whose(host, person) }?;
+            Some(One {
+                id,
+                person,
+                place,
+                ours,
+                dead,
+                shared,
+            })
+        };
+        near.into_iter().filter_map(one).collect()
+    })
+}

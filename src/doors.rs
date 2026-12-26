@@ -162,8 +162,11 @@ impl Doors {
 
 /// The orders of the host's missions, for the friend.
 pub fn tell(told: &mut Told, link: &Link) {
-    let events = told.step(&hook::door_orders());
-    events.iter().for_each(|event| link.tell(event));
+    changes(told).iter().for_each(|event| link.tell(event));
+}
+
+pub fn changes(told: &mut Told) -> Vec<Event> {
+    told.step(&hook::door_orders())
 }
 
 /// Whoever pushes a door stands this near to it.

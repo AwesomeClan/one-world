@@ -331,6 +331,25 @@ impl Props {
         out
     }
 
+    /// Somebody of our game let go of this: the friend sees it lie there.
+    pub fn fell(&mut self, handle: Handle) {
+        let known = self.mine.iter().any(|m| m.handle == handle)
+            || self.copies.iter().any(|c| c.handle == handle);
+        if known {
+            return;
+        }
+        self.number = self.number.wrapping_add(1).max(1);
+        self.mine.push(Mine {
+            id: self.number,
+            handle,
+            left: None,
+            turns: 0,
+            away: None,
+            lying: Lying::default(),
+            noted: false,
+        });
+    }
+
     /// Our player has one of the friend's weapons.
     fn take(&mut self, id: u32) {
         crate::say(&format!("things: we took the friend's weapon {id}"));

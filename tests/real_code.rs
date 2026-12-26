@@ -5807,6 +5807,7 @@ fn the_friend_goes_along() {
     let mut battle = Battle::default();
     let mut fights = |health: u8| {
         let scene = Scene {
+            mission: false,
             things: Vec::new(),
             host: true,
             live: false,
@@ -5874,6 +5875,7 @@ fn the_friend_goes_along() {
     there.events();
     let mut fresh = Battle::default();
     let scene = Scene {
+        mission: false,
         things: Vec::new(),
         host: true,
         live: false,
@@ -5917,6 +5919,7 @@ fn the_friend_goes_along() {
     there.events();
     let mut driving = Battle::default();
     let scene = Scene {
+        mission: false,
         things: Vec::new(),
         host: true,
         live: false,
@@ -5953,6 +5956,7 @@ fn the_friend_goes_along() {
     };
     let honks = |place: [f32; 3]| {
         let scene = Scene {
+            mission: false,
             things: Vec::new(),
             host: true,
             live: false,
@@ -6020,6 +6024,7 @@ fn the_friend_goes_along() {
     });
     let on_rails = |battle: &mut Battle, host: bool, times: u32| {
         let scene = Scene {
+            mission: false,
             things: Vec::new(),
             host,
             live: true,

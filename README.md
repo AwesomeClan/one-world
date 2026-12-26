@@ -44,6 +44,24 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.14.0:
+
+- The guest can start shops, activities, arcade games, stunt jumps and hold-ups in their
+  own game. Random events belong to whoever starts them; close to the host they still
+  start in the host's game.
+- Shop clerks don't stand there twice. A till or a body one of you emptied is empty for
+  both, and weapons of dead people lie there for both.
+- Your friend's body counts as a real second player for the game: people notice both of
+  you, and your friend can have police stars of their own in the host's game. This pauses
+  during missions, scenes and character changes.
+- Five new switches in the **F4** menu, one for each of these. If the game crashes, try
+  turning off "Friend counts as a real player" first.
+
+Both of you need 0.14.0, it doesn't connect to older versions. None of it has been tried in
+the real game yet, and the second player can crash it. Copy your save files somewhere safe
+first: what a save made meanwhile looks like is not known. The same goes for an arrest of
+your friend's body.
+
 New in 0.13.0:
 
 - People on the street are shared out between both games. Whoever is close to the guest, or
@@ -56,8 +74,7 @@ New in 0.13.0:
 - Gangs and others treat the friend like the host's own player.
 
 Police, animals, people with a gun in their hand, shop clerks and everybody in a mission
-stay with the host's game, so the guest can't rob shops alone. Both of you need 0.13.0, it
-doesn't connect to older versions. Not tried in the real game yet: make a manual save first.
+stay with the host's game, and in 0.13.0 the guest could not rob shops alone. Not tried in the real game yet: make a manual save first.
 
 New in 0.12.0:
 
@@ -179,7 +196,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.13.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.14.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

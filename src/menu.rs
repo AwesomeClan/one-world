@@ -2,6 +2,7 @@
 //! in here touches the game or the screen.
 
 use crate::Order;
+use crate::common;
 use std::time::{Duration, Instant};
 
 /// What the lines are about, as it is now.
@@ -12,7 +13,7 @@ pub struct Now {
     pub flying: bool,
 }
 
-pub const LINES: [(&str, Order); 15] = [
+pub const LINES: [(&str, Order); 20] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
     ("Get into friend's car", Order::Ride),
@@ -27,6 +28,14 @@ pub const LINES: [(&str, Order); 15] = [
     ("Three hours later", Order::Later),
     ("Next weather", Order::Weather),
     ("Test the join message", Order::Toast),
+    (
+        "Shops and events for the guest",
+        Order::World(common::STARTS),
+    ),
+    ("Same clerks in both games", Order::World(common::CLERKS)),
+    ("Shared tills and loot", Order::World(common::LOOT)),
+    ("Doors and marks of the guest", Order::World(common::PLACES)),
+    ("Friend counts as a real player", Order::Second),
     ("Mod on / off", Order::Toggle),
 ];
 

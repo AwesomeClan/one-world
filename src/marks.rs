@@ -148,8 +148,15 @@ impl Copies {
 /// # Safety
 /// See `hook::set_clock`.
 pub unsafe fn tell(told: &mut Told, link: &Link, ours: [f32; 3]) {
-    if told.due() {
-        let now = unsafe { hook::marks(ours) };
-        told.step(now).iter().for_each(|event| link.tell(event));
+    let changes = unsafe { changes(told, ours) };
+    changes.iter().for_each(|event| link.tell(event));
+}
+
+/// # Safety
+/// See `hook::set_clock`.
+pub unsafe fn changes(told: &mut Told, ours: [f32; 3]) -> Vec<Event> {
+    if !told.due() {
+        return Vec::new();
     }
+    told.step(unsafe { hook::marks(ours) })
 }

@@ -22,6 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+// world
+#[path = "hook_player.rs"]
+pub mod hook_player;
+#[path = "hook_world.rs"]
+pub mod hook_world;
+
 pub const TIMESTAMP: u32 = 1_794_606_036;
 const IMAGE_SIZE: u32 = 0xB06_D000;
 
@@ -704,7 +710,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 337] = [
+const EXPECTED: [(usize, &[u8]); 361] = [
     (
         OF_MISSION,
         &[
@@ -2985,6 +2991,175 @@ const EXPECTED: [(usize, &[u8]); 337] = [
             0x38, 0x48,
         ],
     ),
+    // world
+    (
+        hook_world::KEY_OF,
+        &[
+            0x48, 0x83, 0xec, 0x38, 0xc5, 0xf8, 0x28, 0x01, 0x48, 0x89, 0xd0, 0x48, 0x8d, 0x54,
+            0x24, 0x20,
+        ],
+    ),
+    (
+        hook_world::CHARACTER_BY,
+        &[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0xe7, 0x3e, 0x77, 0x04, 0x48, 0x85, 0xc0, 0x75, 0x07,
+            0x31, 0xc0,
+        ],
+    ),
+    (
+        hook_world::SEEN,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        hook_world::SET_LOOTED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        hook_world::STORE_WRITE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x38, 0x48,
+        ],
+    ),
+    (
+        hook_player::CONTROL,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xec, 0x68,
+        ],
+    ),
+    (
+        hook_player::ATTACH,
+        &[
+            0x44, 0x8b, 0x81, 0x9c, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd1, 0x48, 0x89, 0xca, 0x48,
+            0x8b, 0x0d,
+        ],
+    ),
+    (
+        hook_player::DETACH,
+        &[
+            0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+            0xcc, 0xcc,
+        ],
+    ),
+    (
+        hook_player::MAKE_PART,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xec, 0x78,
+        ],
+    ),
+    (
+        hook_player::END_PART,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xd7, 0x48, 0x89, 0xce, 0xe8, 0x7f,
+            0x03, 0x00,
+        ],
+    ),
+    (
+        hook_player::POOL_USE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd7,
+            0x48, 0x2b,
+        ],
+    ),
+    (
+        hook_player::SIGNED_IN,
+        &[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0x00, 0x00, 0x00, 0x31, 0xc9, 0x48, 0x8d, 0x15,
+            0x46, 0x05,
+        ],
+    ),
+    (
+        hook_player::NAME_PART,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xa6, 0x00, 0x00,
+            0x00, 0xc5,
+        ],
+    ),
+    (
+        hook_player::PLAYER_PART,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        hook_player::AT_THIS_PC,
+        &[
+            0x81, 0xe1, 0xff, 0xff, 0x01, 0x00, 0x81, 0xf9, 0xff, 0xff, 0x01, 0x00, 0x74, 0x13,
+            0x48, 0x8b,
+        ],
+    ),
+    (
+        hook_player::EITHER_PLAYER,
+        &[
+            0x81, 0xe1, 0xff, 0xff, 0x01, 0x00, 0x81, 0xf9, 0xff, 0xff, 0x01, 0x00, 0x74, 0x10,
+            0x48, 0x8b,
+        ],
+    ),
+    (
+        hook_player::POLICE_PART,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0x8b, 0x99, 0x9c, 0x00, 0x00, 0x00, 0x48,
+            0x8b, 0x3d,
+        ],
+    ),
+    (
+        hook_player::CHANGE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x78,
+        ],
+    ),
+    (
+        hook_player::END,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x0f, 0xb6, 0x41, 0x30, 0x83, 0xf8, 0x04, 0x75, 0x0c,
+            0x31, 0xd2,
+        ],
+    ),
+    (
+        hook_player::LEAVE,
+        &[
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x89, 0xcf, 0x44, 0x89, 0xc5,
+            0x89, 0xd3,
+        ],
+    ),
+    (
+        hook_player::WATCH,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0xb2, 0x9c, 0x00, 0x00,
+            0x00, 0x48,
+        ],
+    ),
+    (
+        hook_player::CAN_WATCH,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x31,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        hook_player::MAY_WATCH,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x78, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x60, 0x4c, 0x39,
+            0xc2, 0x74,
+        ],
+    ),
+    (
+        hook_player::DO_WATCH,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48,
+            0x89, 0xcf,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -3145,6 +3320,12 @@ unsafe extern "system" fn mission(wish: *const c_void, out: *mut u64) -> u32 {
         unsafe { out.write(0) };
         return REFUSED;
     }
+    // world: what this game may start by itself, told apart by what it is.
+    if !unsafe { hook_world::may_start(wish) } {
+        REFUSALS.fetch_add(1, Ordering::Relaxed);
+        unsafe { out.write(0) };
+        return REFUSED;
+    }
     type Own = unsafe extern "system" fn(*const c_void, *mut u64) -> u32;
     let own = OWN_MISSION.load(Ordering::Acquire);
     unsafe { std::mem::transmute::<usize, Own>(own)(wish, out) }
@@ -3195,6 +3376,7 @@ pub fn install(base: usize, drawn: Drawn, scripts: Scripts) -> Result<(), String
         for (i, (at, ..)) in fights().into_iter().enumerate() {
             redirect(base + at, page as usize + 256 + i * 128)?;
         }
+        hook_player::ask_for_either(base)?;
         redirect(base + MISSION, page as usize + 128)?;
         redirect(base + HAND_OVER, page as usize)?;
         redirect(base + SCRIPTS, page as usize + 64)
@@ -3712,10 +3894,12 @@ pub unsafe fn skeleton(drawable: *const u8) -> *const u8 {
     }
 }
 
+/// Our own player. The friend's body can be a player too, but not this one.
+///
 /// # Safety
 /// `id` belongs to a living person.
 pub unsafe fn is_player(id: u32) -> bool {
-    unsafe { game::<unsafe extern "system" fn(u32) -> u8>(IS_PLAYER)(id) != 0 }
+    unsafe { game::<unsafe extern "system" fn(u32) -> u8>(hook_player::AT_THIS_PC)(id) != 0 }
 }
 
 /// # Safety
@@ -5735,7 +5919,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 54;
+const HOOKS: usize = 58;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -5988,6 +6172,30 @@ fn fights() -> [Fight; HOOKS] {
             5,
             fit_shape as *const () as usize,
             &OWN_FIT_SHAPE,
+        ),
+        (
+            hook_player::CHANGE,
+            6,
+            hook_player::change as *const () as usize,
+            &hook_player::OWN_CHANGE,
+        ),
+        (
+            hook_player::END,
+            5,
+            hook_player::end as *const () as usize,
+            &hook_player::OWN_END,
+        ),
+        (
+            hook_player::LEAVE,
+            8,
+            hook_player::leave as *const () as usize,
+            &hook_player::OWN_LEAVE,
+        ),
+        (
+            hook_player::WATCH,
+            5,
+            hook_player::watch as *const () as usize,
+            &hook_player::OWN_WATCH,
         ),
     ]
 }

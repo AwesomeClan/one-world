@@ -191,6 +191,8 @@ pub struct Scene {
 
 #[derive(Default)]
 pub struct Street {
+    /// Whom this game has itself.
+    left_out: Vec<u32>,
     pub(crate) reserved: Option<u32>,
     pub(crate) remote_seat: Option<Seat>,
     pub(crate) towed: Option<u32>,
@@ -330,6 +332,32 @@ fn again(since: &mut Option<Instant>) -> bool {
 }
 
 impl Street {
+    /// Copies of these are not made: this game has the same people itself.
+    pub fn leave_out(&mut self, ids: &[u32]) {
+        self.left_out = ids.to_vec();
+    }
+
+    /// Who this is: the number of the game that has them, whether that is ours,
+    /// and whether both games know them by it.
+    ///
+    /// # Safety
+    /// `person` is a person of this frame.
+    pub unsafe fn whose(&self, host: bool, person: *const u8) -> Option<(u32, bool, bool)> {
+        if let Some(copy) = self.people.iter().find(|p| p.person == person) {
+            return Some((copy.id, copy.ours.is_some(), true));
+        }
+        unsafe { hook::number(person) }.map(|id| (id, true, host))
+    }
+
+    /// The other way round, for those that both games know.
+    pub fn known(&self, host: bool, id: u32) -> Option<*const u8> {
+        if host {
+            return Some(unsafe { hook::by_number(id) }).filter(|p| !p.is_null());
+        }
+        let copy = self.people.iter().find(|p| p.id == id);
+        copy.map(|p| p.person)
+    }
+
     /// Nothing of ours is in the world.
     pub fn is_empty(&self) -> bool {
         self.cars.is_empty()
@@ -587,6 +615,11 @@ impl Street {
             let people: Vec<&Shown> = people
                 .iter()
                 .filter(|p| scene.live && away(p.place) <= KEEP)
+                // One of theirs who lives here now stays.
+                .filter(|p| {
+                    let here = |c: &PersonCopy| c.id == p.id && c.ours.is_some();
+                    !self.left_out.contains(&p.id) || self.people.iter().any(here)
+                })
                 .collect();
             self.arrivals(&cars, &people);
             self.remove(&cars, &people, scene);

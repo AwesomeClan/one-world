@@ -1,0 +1,236 @@
+//! What the world itself is asked for: what the game wants to start and which
+//! of it runs, named characters, bodies that were searched, tills.
+
+use super::*;
+use crate::common;
+
+/// Makes 64 bits of the 16 bytes that name something to start.
+pub(super) const KEY_OF: usize = 0x525_8940;
+/// All there is to start by those bits, and what of it runs now: how many
+/// groups, then where they are. Each group has 16 marks and 16 pairs.
+const STARTS: usize = 0xA92_2C08;
+const RUNNING: usize = 0xA92_2D08;
+/// Not 0 once both can be used.
+const STARTS_READY: usize = 0xA92_2D68;
+const GROUP: usize = 0x110;
+const PAIR: usize = 16;
+/// Set in the mark of a free place.
+const FREE_PLACE: u8 = 0x80;
+const MOST_GROUPS: usize = 1 << 16;
+
+/// Of something to start: its name, what sort of thing it is, how it starts,
+/// where, and which sort of its sort.
+const START_NAME: usize = 0x10;
+const START_KIND: usize = 0x1C;
+const START_HOW: usize = 0x20;
+const START_PLACE: usize = 0x30;
+const START_SORT: usize = 0x60;
+
+/// The named character with this body, by the number of the body.
+pub(super) const CHARACTER_BY: usize = 0x6A_FD10;
+/// What a named character is, which begins with the name.
+const CHARACTER_IS: usize = 0x50;
+/// Also what scripts hide a clerk with.
+pub(super) const SEEN: usize = 0x3C1_4F80;
+pub(super) const SET_LOOTED: usize = 0x3C1_3A60;
+/// Of any entity: the lowest bit says that there is nothing left to take.
+const LOOTED: usize = 0xEE;
+pub(super) const STORE_WRITE: usize = 0x446_A160;
+const TILL: u32 = 0x4DA0_B18B;
+
+/// Something the game can start by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Start {
+    /// The same in both games.
+    pub key: u64,
+    pub name: u32,
+    pub kind: u32,
+    pub sort: u32,
+    /// 1: as soon as the player is near, and asked for again and again.
+    pub how: u8,
+    pub place: [f32; 3],
+}
+
+/// Like the game's own look, but it also ends when there is no such thing.
+unsafe fn look_up(list: usize, key: u64) -> *const u8 {
+    unsafe {
+        let Some((groups, first)) = groups(list) else {
+            return std::ptr::null();
+        };
+        let mark = key as u8 & 0x7F;
+        let mut at = (key as u32 >> 7) as usize & (groups - 1);
+        for _ in 0..groups {
+            let group = first.add(at * GROUP);
+            let marks = group.cast::<[u8; 16]>().read_unaligned();
+            for (i, _) in marks.iter().enumerate().filter(|m| *m.1 == mark) {
+                let pair = group.add(16 + i * PAIR);
+                if pair.cast::<u64>().read() == key {
+                    return pair.add(8).cast::<*const u8>().read();
+                }
+            }
+            if marks.iter().any(|m| m & FREE_PLACE != 0) {
+                break;
+            }
+            at = (at + 1) & (groups - 1);
+        }
+        std::ptr::null()
+    }
+}
+
+unsafe fn groups(list: usize) -> Option<(usize, *const u8)> {
+    unsafe {
+        let base = BASE.load(Ordering::Acquire);
+        if ((base + STARTS_READY) as *const u32).read_volatile() == 0 {
+            return None;
+        }
+        let groups = ((base + list) as *const u32).read_volatile() as usize;
+        let first = ((base + list + 8) as *const *const u8).read_volatile();
+        let sane = groups.is_power_of_two() && groups <= MOST_GROUPS && !first.is_null();
+        sane.then_some((groups, first))
+    }
+}
+
+unsafe fn start_of(key: u64) -> Option<Start> {
+    unsafe {
+        let what = look_up(STARTS, key);
+        if what.is_null() {
+            return None;
+        }
+        let number = |at: usize| what.add(at).cast::<u32>().read();
+        let place = what.add(START_PLACE).cast::<[f32; 3]>().read();
+        let good = place.iter().all(|v| v.abs() < 30_000.0);
+        Some(Start {
+            key,
+            name: number(START_NAME),
+            kind: number(START_KIND),
+            sort: number(START_SORT),
+            how: what.add(START_HOW).read(),
+            place: if good { place } else { [0.0; 3] },
+        })
+    }
+}
+
+/// Whether the game may start this now.
+///
+/// # Safety
+/// `wish` is what the game gave the function in place of `MISSION`.
+pub(super) unsafe fn may_start(wish: *const c_void) -> bool {
+    type KeyOf = unsafe extern "system" fn(*const Id, *mut u64) -> *mut u64;
+    #[repr(C, align(16))]
+    struct Id([u8; 16]);
+    if !common::sorts() || wish.is_null() {
+        return true;
+    }
+    let start = unsafe {
+        let id = Id(wish.cast::<[u8; 16]>().read_unaligned());
+        let mut key = 0;
+        game::<KeyOf>(KEY_OF)(&id, &mut key);
+        start_of(key)
+    };
+    common::may_start(start.as_ref())
+}
+
+/// What was started and is not over, of the sorts that are asked for.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn running(wanted: impl Fn(&Start) -> bool) -> Vec<Start> {
+    unsafe {
+        let Some((groups, first)) = groups(RUNNING) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for group in (0..groups).map(|at| first.add(at * GROUP)) {
+            let marks = group.cast::<[u8; 16]>().read_unaligned();
+            for (i, _) in marks.iter().enumerate().filter(|m| m.1 & FREE_PLACE == 0) {
+                let key = group.add(16 + i * PAIR).cast::<u64>().read();
+                out.extend(start_of(key).filter(|s| wanted(s)));
+            }
+        }
+        out
+    }
+}
+
+/// The name of the named character with this body, `None` for anybody else.
+///
+/// # Safety
+/// `person` is a person of this frame. See `set_clock`.
+pub unsafe fn name_of(person: *const u8) -> Option<u32> {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let number = person.add(0x9C).cast::<u32>().read();
+        let who = game::<unsafe extern "system" fn(u32) -> *const u8>(CHARACTER_BY)(number);
+        if who.is_null() {
+            return None;
+        }
+        let what = who.add(CHARACTER_IS).cast::<*const u32>().read();
+        (!what.is_null())
+            .then(|| what.read())
+            .filter(|name| *name != 0)
+    }
+}
+
+/// Shows somebody or not, as scripts do it. They stay where they are.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn show([a, b]: Handle, on: bool) {
+    unsafe { call(SEEN, &mut [a, b, on.into(), 0]) };
+}
+
+/// Whether nothing is left to take from this body.
+///
+/// # Safety
+/// `entity` is a living entity of this frame.
+pub unsafe fn looted(entity: *const u8) -> bool {
+    unsafe { entity.add(LOOTED).read() & 1 != 0 }
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn set_looted([a, b]: Handle) {
+    unsafe { call(SET_LOOTED, &mut [a, b, 1, 0]) };
+}
+
+/// Takes everything out of a till, the way the game's own scripts make one
+/// that is empty. False when it is not there.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn empty_till(which: u32, till: u32) -> bool {
+    #[repr(C, align(16))]
+    struct About([u64; 16]);
+    let kind = [0, 0, 0, u64::from(TILL)];
+    let mut about = About([0; 16]);
+    about.0[0] = kind.as_ptr() as u64;
+    let to = about.0.as_mut_ptr() as u64;
+    unsafe {
+        if call(STORE_READ, &mut [which.into(), till.into(), to]) as u32 == 0 {
+            return false;
+        }
+        // All, left and how many stacks; the flags behind stay as they are.
+        let words = about.0.as_mut_ptr().cast::<u32>();
+        for at in [2, 3, 6] {
+            words.add(at).write(0);
+        }
+        let done = call(STORE_WRITE, &mut [which.into(), till.into(), to]) as u32 != 0;
+        std::hint::black_box((&kind, &about));
+        done
+    }
+}
+
+/// Whether a script here said that it is an event.
+pub fn events_run() -> bool {
+    !missions().is_empty()
+}
+
+/// The weapon in somebody's hand, if it is a thing of its own.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn in_hand(person: *const u8) -> Option<Handle> {
+    unsafe {
+        let gun = gun(spare_handle(person)?, 0);
+        (gun[0] != 0 && !object(gun).is_null()).then_some(gun)
+    }
+}

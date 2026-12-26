@@ -36,7 +36,8 @@ pub enum Packet<'a> {
     },
     /// The sender's time, sent back as it is.
     Ping(u64),
-    Pong(u64),
+    /// The time that was sent, and what it is over there.
+    Pong(u64, u64),
     /// A piece of a player, or of the people and cars around.
     Part {
         street: bool,
@@ -230,9 +231,10 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             out.push(1);
             out.extend(time.to_le_bytes());
         }
-        Packet::Pong(time) => {
+        Packet::Pong(time, now) => {
             out.push(2);
             out.extend(time.to_le_bytes());
+            out.extend(now.to_le_bytes());
         }
         Packet::Part {
             street,
@@ -292,7 +294,10 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
             host: r.byte()? != 0,
         }),
         1 => r.take().map(|b| Packet::Ping(u64::from_le_bytes(b))),
-        2 => r.take().map(|b| Packet::Pong(u64::from_le_bytes(b))),
+        2 => Some(Packet::Pong(
+            u64::from_le_bytes(r.take()?),
+            u64::from_le_bytes(r.take()?),
+        )),
         kind @ (3 | 7) => part(r, kind == 7),
         4 => Some(Packet::Saves {
             id: r.take()?,

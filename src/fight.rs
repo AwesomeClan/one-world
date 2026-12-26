@@ -130,6 +130,8 @@ impl Hurt {
 /// What must arrive, once and in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// What `common.rs` has to tell.
+    Common(crate::common::Told),
     /// Native focus starts (zero) or the targeted NPC speaks.
     Contact(u32, u32),
     Hit(Hit),
@@ -249,6 +251,7 @@ fn spot(r: &mut Reader) -> Option<[f32; 3]> {
 impl Event {
     pub fn pack(&self, out: &mut Vec<u8>) {
         match self {
+            Event::Common(told) => told.pack(out),
             Event::Contact(id, words) => {
                 out.push(35);
                 out.extend(id.to_le_bytes());
@@ -511,6 +514,7 @@ impl Event {
 
     pub(crate) fn read(r: &mut Reader) -> Option<Event> {
         match r.byte()? {
+            what @ 60..=69 => crate::common::Told::read(what, r).map(Event::Common),
             35 => {
                 let [id, words] = r.words()?;
                 crate::crowd::is_person(id).then_some(Event::Contact(id, words))

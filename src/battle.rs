@@ -4,6 +4,7 @@
 use crate::broken::Broken;
 use crate::car::{Lamps, place_of};
 use crate::cash::Cash;
+use crate::common::{self, Common};
 use crate::crowd::{is_car, is_person};
 use crate::dented::{self, Dented};
 use crate::doors;
@@ -64,6 +65,8 @@ const ECHO: Duration = Duration::from_secs(2);
 
 /// This frame.
 pub struct Scene {
+    /// A mission of the host's story runs here.
+    pub mission: bool,
     pub host: bool,
     /// The street is the host's now.
     pub live: bool,
@@ -159,6 +162,7 @@ pub struct Battle {
     cash: Cash,
     wallets: Cash,
     store: Seen,
+    pub common: Common,
     pub counts: Counts,
 }
 
@@ -210,6 +214,7 @@ impl Battle {
             link.shots();
         }
         unsafe {
+            self.common.stop();
             self.copies.clear();
             self.their_doors.clear();
             self.their_trains.clear();
@@ -246,6 +251,14 @@ impl Battle {
         unsafe {
             self.tell(link, scene, friend, [me, car, their]);
             self.obey(link, scene, [me, their], body);
+            let common = common::Scene {
+                host: scene.host,
+                mission: scene.mission,
+                me: scene.me,
+                body,
+                friend: Some(friend),
+            };
+            self.common.step(link, &common);
             if let Some((body, own)) = scene.body
                 && scene.host
                 && !own
@@ -907,6 +920,7 @@ impl Battle {
                 Event::Song(station, song) if !scene.host => unsafe { self.sing(station, song) },
                 Event::Talk(talk) if !scene.host => self.said.talk(talk, Instant::now()),
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
+                Event::Common(told) => unsafe { self.common.heard(told) },
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
                 Event::Picked(id) => crate::picked(id),

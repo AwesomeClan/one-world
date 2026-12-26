@@ -117,6 +117,8 @@ struct Shared {
     game: u32,
     host: bool,
     start: Instant,
+    /// How much the friend's clock is ahead of ours.
+    ahead: Mutex<Option<i64>>,
     /// When the friend was last heard, by `now`; 0 = never.
     heard: AtomicU64,
     playback: Mutex<Playback>,
@@ -147,6 +149,18 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Link {
+    /// The host's clock in thousandths of a second, the same in both games; 0
+    /// as long as the guest does not know it.
+    pub fn time(&self) -> u64 {
+        let now = self.shared.now();
+        let time = if self.shared.host {
+            Some(now)
+        } else {
+            locked(&self.shared.ahead).map(|ahead| now.saturating_add_signed(ahead))
+        };
+        time.map_or(0, |t| (t / 1000).max(1))
+    }
+
     /// Without a friend's address, waits for them to come.
     pub fn start(
         socket: UdpSocket,
@@ -169,6 +183,7 @@ impl Link {
             game,
             host,
             start: Instant::now(),
+            ahead: Mutex::new(None),
             heard: AtomicU64::new(0),
             playback: Mutex::default(),
             stage: Mutex::default(),
@@ -479,6 +494,7 @@ fn receive(shared: &Shared) {
                     streets = Assembler::default();
                     *locked(&shared.playback) = Playback::default();
                     *locked(&shared.stage) = Stage::default();
+                    *locked(&shared.ahead) = None;
                     locked(&shared.outbox).clear();
                     *locked(&shared.inbox) = Inbox::default();
                     shared.anew.store(true, Ordering::Relaxed);
@@ -509,10 +525,14 @@ fn receive(shared: &Shared) {
                 c.other_game.store(game, Ordering::Relaxed);
                 c.other_host.store(host, Ordering::Relaxed);
             }
-            Some(Packet::Ping(time)) => shared.say(&Packet::Pong(time)),
-            Some(Packet::Pong(time)) => {
-                c.round_trip
-                    .store(shared.now().saturating_sub(time), Ordering::Relaxed);
+            Some(Packet::Ping(time)) => shared.say(&Packet::Pong(time, shared.now())),
+            Some(Packet::Pong(time, there)) => {
+                let now = shared.now();
+                let trip = now.saturating_sub(time);
+                c.round_trip.store(trip, Ordering::Relaxed);
+                // Theirs is from the middle of the trip.
+                let then = now.saturating_sub(trip / 2);
+                *locked(&shared.ahead) = Some(there.wrapping_sub(then) as i64);
             }
             Some(Packet::Saves { id, size }) => shared.offered(id, size),
             Some(Packet::Want { id, first, more }) => shared.give(id, first, more),

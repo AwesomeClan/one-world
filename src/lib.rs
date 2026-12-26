@@ -10,6 +10,7 @@ pub mod broken;
 pub mod car;
 pub mod cash;
 pub mod chat;
+pub mod common;
 pub mod crowd;
 pub mod dented;
 pub mod doors;
@@ -28,6 +29,7 @@ pub mod playback;
 pub mod props;
 pub mod saves;
 pub mod seal;
+pub mod second;
 pub mod setup;
 pub mod shed;
 pub mod skeleton;
@@ -623,6 +625,11 @@ unsafe extern "system" fn after_scripts() {
 enum Step {
     /// Somebody's stars.
     Stars(hook::Handle, u8),
+    /// The friend's body, if it may be a player for the game, and whether the
+    /// police are ours.
+    Second(Option<Someone>, bool),
+    /// The police want nothing from them any more.
+    Forgive(hook::Handle),
     Move {
         person: *const u8,
         to: [f32; 3],
@@ -735,6 +742,8 @@ impl Step {
                 }
                 Step::Clock(clock) => hook::set_clock(clock),
                 Step::Stars(who, to) => hook::put_stars(who, to),
+                Step::Second(body, host) => second::step(body, host),
+                Step::Forgive(who) => second::forgive(who),
                 Step::World(act) => match act {
                     Act::Weather(to) => hook::set_weather(to),
                     Act::FreeWeather => hook::free_weather(),
@@ -1165,6 +1174,7 @@ unsafe fn next_steps() -> Vec<Step> {
         hook::forget_flags();
         hook::take_story();
         state().get_or_insert_default().led = story::Led::default();
+        steps.push(Step::Second(None, false));
         steps.push(Step::Peace);
         steps.push(Step::Film(None));
         steps.extend(darken(&mut state().get_or_insert_default().dark, false));
@@ -1181,6 +1191,7 @@ unsafe fn next_steps() -> Vec<Step> {
             steps.extend(cars.work.into_iter().map(Step::Car));
         }
         let before = state().get_or_insert_default().target.take();
+        steps.extend(before.iter().map(|t| Step::Forgive(t.handle)));
         steps.extend(before.into_iter().flat_map(|t| unsafe { release(&t) }));
         if with_street(|s| s.lends()) {
             steps.push(Step::Share(Vec::new(), street::Players::default()));
@@ -1229,7 +1240,8 @@ unsafe fn next_steps() -> Vec<Step> {
     if let Some(friend) = &mut friend {
         unsafe { trains::along(friend, host) };
     }
-    let mission = host && unsafe { hook::mission_runs() };
+    let story = unsafe { hook::mission_runs() };
+    let mission = host && story;
     let us = me.map(|m| unsafe {
         story::Us {
             place: place_of(m.person),
@@ -1303,7 +1315,7 @@ unsafe fn next_steps() -> Vec<Step> {
         }
     }
     let mut guns = Vec::new();
-    hook::hold_missions(!host && friend.is_some());
+    hook::hold_missions(!host && friend.is_some() && common::holds());
     if !host {
         let theirs = friend.as_ref().and_then(|f| f.world.as_ref());
         steps.extend(unsafe { follow(theirs, me) });
@@ -1454,9 +1466,11 @@ unsafe fn next_steps() -> Vec<Step> {
         });
     }
     st.counts.steps += 1;
+    let up = friend.as_ref().is_some_and(|f| f.health != 0);
     let mut fight = battle::Scene {
         things: with_props(|p| unsafe { p.all() }),
         host,
+        mission,
         live: st.street_live,
         me,
         body: None,
@@ -1497,6 +1511,7 @@ unsafe fn next_steps() -> Vec<Step> {
     let here = st.player.filter(|p| p.1.elapsed() < FRESH).map(|p| p.0);
     // They keep their clothes in a scene.
     let acting = actor.zip(friend.as_ref().map(|f| f.clothes.clone()));
+    let gone = friend.is_none();
     let shown = match (friend, here) {
         (None, _) => Err("nothing comes from the friend"),
         (_, None) => Err("you are not in the world"),
@@ -1529,6 +1544,9 @@ unsafe fn next_steps() -> Vec<Step> {
         if let Some(real) = real.filter(|r| r.id == t.id && !t.still) {
             steps.push(Step::Car(Work::GetOut(real.person)));
         }
+        // Who is hunted here goes on being hunted out of sight, but not when
+        // the friend is gone.
+        steps.extend(gone.then_some(Step::Forgive(t.handle)));
         steps.extend(unsafe { release(t) });
     }
     // Also those of a friend who is not shown: a dropped thing stays.
@@ -1584,6 +1602,14 @@ unsafe fn next_steps() -> Vec<Step> {
             });
         }
     }
+    // The story and its scenes know one player, and so does the camera while we
+    // change characters.
+    let second = fight
+        .body
+        .map(|(body, _)| body)
+        .filter(|_| up && filmed.is_none() && !busy && !story);
+    // Before the body gets its own life back or is somebody else.
+    steps.insert(0, Step::Second(second, host));
     steps.push(Step::Battle(fight));
     steps
 }
@@ -1616,6 +1642,10 @@ pub enum Order {
     Later,
     Weather,
     Toast,
+    /// A part of `common.rs`, on or off.
+    World(usize),
+    /// Whether the friend is a player for the game.
+    Second,
 }
 
 pub fn read_order(line: &str) -> Option<Order> {
@@ -1855,6 +1885,9 @@ fn report(link: &Link, since: Duration) {
         say(&format!(
             "  cars in pieces kept from the physics {unfit} times"
         ));
+    }
+    if let Some(line) = with_battle(|b| b.common.sums()) {
+        say(&line);
     }
     let refused = hook::refusals();
     if refused > 0 {
