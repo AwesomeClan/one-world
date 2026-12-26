@@ -704,6 +704,7 @@ impl Battle {
                 Event::Talk(talk) if !scene.host => self.said.talk(talk, Instant::now()),
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
                 Event::Say(text) => crate::talk_heard(&text),
+                Event::Take(car) => crate::robbed(car),
                 Event::Dent(car, dent) => self.dented.heard(car, &dent),
                 Event::Broke(_) | Event::Moved(_) => self.broken.heard(event),
                 Event::Glass(hit) => {

@@ -303,6 +303,8 @@ const BLAST_BEGIN: usize = 6;
 const HURT: usize = 0x14F_DAF0;
 const CAR_BODY: usize = 0x4E9_8AF0;
 const CONTROLS_OF: usize = 0xA3_35D0;
+/// `fn(what it knows)`, every frame: asks for what is needed around a place.
+const LOADS_AROUND: usize = 0x227_9E50;
 const CONTROL_OFF: usize = 0x198_C8A0;
 const CAR_HARM: usize = 0x4DB_7A10;
 const CAR_DENTED: usize = 0x1A4_4210;
@@ -619,7 +621,14 @@ const MARKER: usize = 0x44B_E440;
 const TOAST_WAYS: usize = 0x63A_7C80;
 const TOAST_WAYS_2: usize = 0x61C_9A18;
 
-const EXPECTED: [(usize, &[u8]); 296] = [
+const EXPECTED: [(usize, &[u8]); 297] = [
+    (
+        LOADS_AROUND,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xec, 0x58,
+        ],
+    ),
     (
         CONTROLS_OF,
         &[
@@ -3319,6 +3328,36 @@ pub unsafe fn sit([a, b]: Handle, [c, d]: Handle, seat: i8) {
     unsafe { call(SIT, &mut [a, b, c, d, i64::from(seat) as u64]) };
 }
 
+/// Whether E, or Y on a gamepad, is held.
+pub fn enter_held() -> bool {
+    const E: i32 = 0x45;
+    const Y: u16 = 0x8000;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Pad {
+        packet: u32,
+        buttons: u16,
+        triggers: [u8; 2],
+        sticks: [i16; 4],
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    #[link(name = "xinput1_4", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn XInputGetState(which: u32, to: *mut Pad) -> u32;
+    }
+    // SAFETY: plain queries.
+    unsafe {
+        GetAsyncKeyState(E) < 0
+            || (0..4).any(|i| {
+                let mut pad = Pad::default();
+                XInputGetState(i, &mut pad) == 0 && pad.buttons & Y != 0
+            })
+    }
+}
+
 /// The car somebody is on the way into, null without one.
 ///
 /// # Safety
@@ -4162,6 +4201,58 @@ unsafe extern "system" fn person_failed(number: *const u32, why: u32) {
     }
 }
 
+static OWN_LOADS: AtomicUsize = AtomicUsize::new(0);
+/// Milliseconds since the first look: when the game was last seen waiting, and
+/// since when, 0 for not.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAITS_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// The game stands still until everything around a place is loaded, like after
+/// a death.
+pub fn waits_for_loading() -> bool {
+    let last = WAITS.load(Ordering::Acquire);
+    last != 0 && clock().saturating_sub(last) < 500
+}
+
+/// While it waits, the game counts what does not get on, and ends itself when
+/// that is not less after three frames. Without a picture to draw a frame is a
+/// thousandth of a second here, so a slow moment was a crash. It gets a minute.
+unsafe extern "system" fn loads_around(all: *mut u8) {
+    const PATIENCE: u64 = 60_000;
+    unsafe {
+        let own = OWN_LOADS.load(Ordering::Acquire);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut u8)>(own)(all);
+        // Whether it waits, and the frames without anything new to ask for.
+        if all.add(0x4A4).read() != 1 {
+            WAITS.store(0, Ordering::Release);
+            WAITS_SINCE.store(0, Ordering::Release);
+            return;
+        }
+        let now = clock();
+        WAITS.store(now, Ordering::Release);
+        let since = match WAITS_SINCE.load(Ordering::Acquire) {
+            0 => {
+                WAITS_SINCE.store(now, Ordering::Release);
+                now
+            }
+            since => since,
+        };
+        let frames = all.add(0xDF0).cast::<u32>();
+        if now - since < PATIENCE && frames.read() > 2 {
+            frames.write(1);
+        }
+    }
+}
+
 /// Nothing the player presses or moves counts in this frame: what scripts do
 /// with one control at a time, for all there are.
 ///
@@ -4921,7 +5012,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 49;
+const HOOKS: usize = 50;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -4996,6 +5087,12 @@ fn fights() -> [Fight; HOOKS] {
         ),
         (BLEED, 6, bled as *const () as usize, &OWN_BLEED),
         (WASH, 7, washed as *const () as usize, &OWN_WASH),
+        (
+            LOADS_AROUND,
+            6,
+            loads_around as *const () as usize,
+            &OWN_LOADS,
+        ),
         (MUSIC, 6, music as *const () as usize, &OWN_MUSIC),
         (HIT, HIT_BEGIN, hit as *const () as usize, &OWN_HIT),
         (SHOT, SHOT_BEGIN, shot as *const () as usize, &OWN_SHOT),

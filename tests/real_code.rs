@@ -2235,6 +2235,8 @@ fn the_friend_goes_along() {
         (0x4FB_5BF0, copy_words as *const () as usize),
         (0x1CA_1CD0, post_feed as *const () as usize),
         (0xA3_35D0, the_pad as *const () as usize),
+        // Windows' clock: the image has no way to it.
+        (0x4DA_A2B0, nothing as *const () as usize),
         // Notes down which control changed, in a list of the game's own.
         (0x509_1E40, nothing as *const () as usize),
         (0x1F_1400, drop_mark as *const () as usize),
@@ -2738,6 +2740,28 @@ fn the_friend_goes_along() {
     SEATS.lock().unwrap().retain(|s| s.0 != me.entity as usize);
     (0..10).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
     assert_eq!(sits(me.entity), None);
+    // Taken from them: told once, and the wheel is ours when they are out.
+    let their_id = at(118.0, 1.0).id;
+    friend.events();
+    std::fs::write(&ride, "take").unwrap();
+    (0..45).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(friend.events(), [Event::Take(their_id)]);
+    assert_eq!(sits(me.entity), None, "they still sit there");
+    let mut out = drives(at(118.0, 1.0), wheel);
+    out.seat = None;
+    (0..10).for_each(|_| frame(out.clone()));
+    assert_eq!(sits(me.entity), Some((copy as usize, -1)), "ours");
+    assert_ne!(sits(body.entity), Some((copy as usize, -1)));
+    // And they take it back.
+    friend.tell(&Event::Take(their_id));
+    (0..10).for_each(|_| frame(out.clone()));
+    assert_eq!(sits(me.entity), None, "out of it");
+    (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(body.entity), Some((copy as usize, -1)), "theirs again");
+    assert_eq!(sits(me.entity), None);
+    // Ours to move while it was ours, then theirs.
+    let moves = FROZEN.lock().unwrap().split_off(1);
+    assert_eq!(moves, [(copy as u64, 0), (copy as u64, 1)]);
     // And from the menu.
     std::fs::write(&ride, "ride").unwrap();
     (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
@@ -3091,6 +3115,27 @@ fn the_friend_goes_along() {
                 "You joined your friend's session".to_string()
             )]
         );
+
+        // The game stands still to load: its count to giving up starts over,
+        // and nothing more is asked for. The game's own function, with nothing
+        // to ask for and its six ways to do with less used up.
+        let loads: extern "system" fn(usize) = unsafe { std::mem::transmute(game + 0x227_9E50) };
+        let all = zeroed(0x1000);
+        let count = || unsafe { all.add(0xDF0).cast::<u32>().read() };
+        unsafe {
+            put(all, 0x4A4, 1u8);
+            put(all, 0xDFC, 6u32);
+        }
+        let counts: Vec<u32> = (0..6)
+            .map(|_| {
+                loads(all as usize);
+                count()
+            })
+            .collect();
+        assert_eq!(counts, [1, 2, 1, 2, 1, 2], "the game gives up at 3");
+        unsafe { put(all, 0x4A4, 0u8) };
+        loads(all as usize);
+        assert_eq!(count(), 2, "not our business any more");
 
         // The chat: no control of the game counts while it is open.
         let pad = zeroed(0x2C0 + 0x2800);

@@ -181,6 +181,8 @@ pub enum Event {
     Broke(Broke),
     /// Something of the world was pushed and lies still again.
     Moved(Moved),
+    /// Out of this car: whoever sends it takes the wheel.
+    Take(u32),
     /// Something typed in the chat.
     Say(String),
     /// How a car is dented, or a part of it.
@@ -387,6 +389,10 @@ impl Event {
                 all.for_each(|a| out.extend(a.to_le_bytes()));
                 out.extend(told.start.to_le_bytes());
             }
+            Event::Take(car) => {
+                out.push(29);
+                out.extend(car.to_le_bytes());
+            }
             Event::Say(text) => {
                 out.push(28);
                 out.extend((text.len() as u16).to_le_bytes());
@@ -548,6 +554,7 @@ impl Event {
                 };
                 (train.kind != 0).then_some(Event::Train(train))
             }
+            29 => Some(Event::Take(u32::from_le_bytes(r.take()?))),
             28 => {
                 let long = usize::from(u16::from_le_bytes(r.take()?));
                 if long > crate::chat::MOST_BYTES {

@@ -43,6 +43,12 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.10.0:
+
+- Your friend's car: a short press of **E** (**Y** on an Xbox controller) at any door gets
+  you in as a passenger, holding it takes the car from them.
+- After a death the game could end itself in the loading screen. It gets more time now.
+
 New in 0.9.0:
 
 - A chat: **T** opens it, **Enter** sends, **Esc** closes. The game gets no input while it is
@@ -54,9 +60,9 @@ New in 0.9.0:
 - A notice when your friend joins or leaves, a test menu on **F4** with noclip in it, and
   getting into your friend's car with the game's own key.
 
-The chat, dents and hair have not been tried in the real game yet.
+The car keys, the loading fix, dents and hair have not been tried in the real game yet.
 
-It does not connect to 0.8.0 or older, so both of you have to update.
+It does not connect to 0.9.0 or older, so both of you have to update.
 
 Known: news, adverts and DJ talk on the radio can differ.
 
@@ -100,7 +106,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.9.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.10.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

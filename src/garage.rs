@@ -17,6 +17,36 @@ const AGAIN: Duration = Duration::from_millis(1500);
 const LOOK: Duration = Duration::from_millis(100);
 const LATE: Duration = Duration::from_secs(10);
 
+/// The key is held this long to take the car away from the friend.
+const LONG: Duration = Duration::from_millis(500);
+/// They get out at once, or something is wrong.
+const TAKES: Duration = Duration::from_secs(3);
+
+/// The key at the door of the friend's car: short to ride along, long to take
+/// it, whichever door it is.
+#[derive(Default)]
+pub struct Press(Option<Instant>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wish {
+    Ride,
+    Take,
+}
+
+impl Press {
+    pub fn step(&mut self, at_door: bool, held: bool, now: Instant) -> Option<Wish> {
+        if self.0.is_none() && !at_door {
+            return None;
+        }
+        let since = *self.0.get_or_insert(now);
+        if held && now - since < LONG {
+            return None;
+        }
+        self.0 = None;
+        Some(if held { Wish::Take } else { Wish::Ride })
+    }
+}
+
 struct Known {
     id: u32,
     handle: Handle,
@@ -78,6 +108,13 @@ pub struct Garage {
     moved_me: Option<Instant>,
     /// Ride along with the friend, asked for by the player.
     pub ride: bool,
+    press: Press,
+    /// Take the friend's car, asked for by the player.
+    pub take: bool,
+    /// The one we take, until the friend is out of it.
+    taking: Option<(u32, Instant)>,
+    /// The friend takes this one from us.
+    pub robbed: Option<u32>,
 }
 
 // SAFETY: the pointers are looked up again in every frame, and used only there.
@@ -93,6 +130,8 @@ pub struct Shared {
     /// The friend's body is in a car or on the way into or out of one: it must
     /// not be put on its feet.
     pub seated: bool,
+    /// The friend is to be told that we take this car.
+    pub take: Option<u32>,
     pub work: Vec<Work>,
     pub news: Vec<String>,
 }
@@ -294,11 +333,62 @@ impl Garage {
 
         // Whoever wants into the car the friend sits in by themselves: the game
         // would send them to the door of the friend's seat, for ever.
-        if let (Some(me), Some((vehicle, ..)), None) = (me, wanted, out.seat)
-            && unsafe { hook::entering(me.handle) } == vehicle
-            && again(&mut self.moved_me)
+        // With the wheel free the game knows what to do by itself.
+        if let (Some(me), Some((vehicle, _, WHEEL)), None, None) =
+            (me, wanted, out.seat, self.taking)
         {
-            self.ride = true;
+            let at_door = unsafe { hook::entering(me.handle) } == vehicle;
+            let started = self.press.0.is_some();
+            if started || at_door && again(&mut self.moved_me) {
+                let wish = self.press.step(at_door, hook::enter_held(), Instant::now());
+                self.ride |= wish == Some(Wish::Ride);
+                self.take |= wish == Some(Wish::Take);
+            }
+        } else {
+            self.press = Press::default();
+        }
+        if std::mem::take(&mut self.take) {
+            match (their_seat, wanted) {
+                (Some((id, WHEEL)), Some(_)) if out.seat.is_none() => {
+                    self.taking = Some((id, Instant::now()));
+                    out.take = Some(id);
+                    out.news.push("taking the friend's car".into());
+                }
+                _ => out
+                    .news
+                    .push("there is no car to take from the friend".into()),
+            }
+        }
+        if let (Some((id, since)), Some(me)) = (self.taking, me) {
+            let car = match self.by_id(id) {
+                Some(k) => Some((k.vehicle, k.handle)),
+                None => unsafe { street.find(host, id) }.map(|(h, v)| (v, h)),
+            };
+            if their_seat == Some((id, WHEEL)) && since.elapsed() < TAKES {
+                // Not out of it yet.
+            } else if let Some((vehicle, car)) = car.filter(|_| their_seat != Some((id, WHEEL))) {
+                self.taking = None;
+                // Their body here may still be at the wheel.
+                if let Some(body) = body
+                    && sits == Some((vehicle, WHEEL))
+                {
+                    out.work.push(Work::GetOut(body.person));
+                }
+                out.work.push(Work::Sit(me.handle, car, WHEEL));
+                out.news.push("the friend's car is ours".into());
+            } else {
+                self.taking = None;
+                out.news.push("the friend's car could not be taken".into());
+            }
+        }
+        if let Some(id) = self.robbed.take()
+            && let Some(me) = me
+            && at_wheel == Some(id)
+        {
+            out.work.push(Work::GetOut(me.person));
+            out.news.push("the friend takes our car".into());
+            // They are shown at the wheel as soon as they are.
+            self.moved_seat = None;
         }
         if std::mem::take(&mut self.ride) {
             let news = match (me, their_seat, wanted) {
@@ -413,7 +503,10 @@ impl Garage {
             });
             return;
         }
-        if self.refused == Some(car.model) || self.ordered.is_some_and(|o| o.1.elapsed() < LATE) {
+        if hook::waits_for_loading()
+            || self.refused == Some(car.model)
+            || self.ordered.is_some_and(|o| o.1.elapsed() < LATE)
+        {
             return;
         }
         let [_, forward, ..] = crate::car::moved(&[[0.0; 4]; 4], car.place, car.turn);

@@ -12,10 +12,11 @@ pub struct Now {
     pub flying: bool,
 }
 
-pub const LINES: [(&str, Order); 14] = [
+pub const LINES: [(&str, Order); 15] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
     ("Get into friend's car", Order::Ride),
+    ("Take friend's car", Order::Take),
     ("Bring friend here", Order::Bring),
     ("Go to my map marker", Order::Marker),
     ("Get a car", Order::GetCar),
@@ -35,7 +36,7 @@ pub fn usable(order: Order, now: Now) -> bool {
         Order::Toggle => true,
         Order::Bring => now.host && now.on,
         Order::Later | Order::Weather => now.host || !now.on,
-        Order::Friend | Order::Ride => now.on,
+        Order::Friend | Order::Ride | Order::Take => now.on,
         _ => true,
     }
 }

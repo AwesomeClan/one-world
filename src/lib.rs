@@ -532,7 +532,8 @@ unsafe extern "system" fn after_scripts() {
     // draw someone at once.
     match std::panic::catch_unwind(|| hook::busy(|| unsafe { next_steps() })) {
         Ok(steps) => {
-            for step in steps {
+            let full = hook::waits_for_loading();
+            for step in steps.into_iter().filter(|s| !full || !s.loads()) {
                 hook::busy(|| unsafe { step.run() });
             }
         }
@@ -581,6 +582,19 @@ enum Step {
 }
 
 impl Step {
+    /// Asks the game for something it has to load. Not while the game stands
+    /// still to load a place: it would wait for ours as well.
+    fn loads(&self) -> bool {
+        use stand_in::Make;
+        matches!(
+            self,
+            Step::Body(Make::Load(_) | Make::Order(..))
+                | Step::Street(..)
+                | Step::Things(_)
+                | Step::Dress(..)
+        )
+    }
+
     /// # Safety
     /// In the frame it was made in, in place of the game's scripts step.
     unsafe fn run(self) {
@@ -757,6 +771,9 @@ unsafe fn share_cars(
             .get_or_insert_default()
             .step(host, me, body, friend, IN_SIGHT, street)
     };
+    if let (Some(car), Some(link)) = (shared.take, LINK.get()) {
+        link.tell(&fight::Event::Take(car));
+    }
     for line in &shared.news {
         say(&format!("cars: {line}"));
     }
@@ -1450,6 +1467,8 @@ pub enum Order {
     Friend,
     /// Into the friend's car.
     Ride,
+    /// Out of it with them, it is ours.
+    Take,
     /// The rest is for the test menu.
     Toggle,
     Fly,
@@ -1485,6 +1504,7 @@ pub fn read_order(line: &str) -> Option<Order> {
         }
         "friend" => Order::Friend,
         "ride" => Order::Ride,
+        "take" => Order::Take,
         "toggle" => Order::Toggle,
         "fly" => Order::Fly,
         "bring" => Order::Bring,
@@ -1534,6 +1554,13 @@ unsafe fn orders() {
                     .unwrap_or_else(PoisonError::into_inner)
                     .get_or_insert_default()
                     .ride = true;
+            }
+            Order::Take => {
+                GARAGE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert_default()
+                    .take = true;
             }
             Order::Friend => match LINK.get().and_then(Link::friend) {
                 Some(friend) => {
@@ -1900,6 +1927,16 @@ pub fn talk_key(key: chat::Typed) {
     });
 }
 
+/// The friend takes the car we drive.
+pub fn robbed(car: u32) {
+    GARAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_default()
+        .robbed = Some(car);
+    unsafe { hook::toast("One World", "Your friend took your car", 6.0) };
+}
+
 /// The friend wrote something.
 pub fn talk_heard(text: &str) {
     let open = with_chat(|c| {
@@ -2012,6 +2049,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     let mut foot = (Instant::now(), Vec::new());
     let mut down = [false; 4];
     let mut connected = false;
+    let mut waits: Option<Instant> = None;
     let mut last = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(30));
@@ -2080,6 +2118,18 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             }
             let words = with_chat(|c| c.view(Instant::now())).filter(|_| front);
             talk_screen.show(module, GetForegroundWindow(), words);
+        }
+        if hook::waits_for_loading() != waits.is_some() {
+            match waits.take() {
+                None => {
+                    say("the game stands still to load a place");
+                    waits = Some(Instant::now());
+                }
+                Some(since) => say(&format!(
+                    "the game goes on after {:.1} s of loading",
+                    since.elapsed().as_secs_f32()
+                )),
+            }
         }
         if link.connected() != connected {
             connected = !connected;
