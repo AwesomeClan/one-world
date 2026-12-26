@@ -1,6 +1,7 @@
 //! Shows the other player a moment late, so that late and lost packets don't
 //! make them jerk.
 
+use crate::car;
 use crate::skeleton::Bone;
 use crate::wire::Player;
 use std::collections::VecDeque;
@@ -15,6 +16,8 @@ const AHEAD: f64 = 100_000.0;
 const SILENT: f64 = 1_000_000.0;
 /// Farther than this between two moments is a jump, not a walk.
 const JUMP: f32 = 5.0;
+/// The same in a car: 100 metres a second with some packets lost.
+const CAR_JUMP: f32 = 30.0;
 
 struct Shot {
     sent: f64,
@@ -107,12 +110,19 @@ impl Playback {
             self.guessed += 1;
             let mut shown = last.player.clone();
             if let Some(before) = self.shots.len().checked_sub(2).map(|i| &self.shots[i])
-                && apart(&before.player, &last.player) < JUMP
+                && !jumps(&before.player, &last.player)
             {
                 let part = (time - last.sent).min(AHEAD) / (last.sent - before.sent);
                 for i in 0..3 {
                     let step = last.player.place[i] - before.player.place[i];
                     shown.place[i] += step * part as f32;
+                }
+                if let Some((was, is)) = before.player.car.zip(last.player.car)
+                    && let Some(car) = shown.car.as_mut().filter(|_| was.id == is.id)
+                {
+                    for i in 0..3 {
+                        car.place[i] += (is.place[i] - was.place[i]) * part as f32;
+                    }
                 }
             }
             return Some(shown);
@@ -125,25 +135,33 @@ impl Playback {
     }
 }
 
-fn apart(a: &Player, b: &Player) -> f32 {
-    (0..3)
-        .map(|i| (a.place[i] - b.place[i]).powi(2))
-        .sum::<f32>()
-        .sqrt()
+fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+fn jumps(a: &Player, b: &Player) -> bool {
+    let most = if a.seat.is_some() { CAR_JUMP } else { JUMP };
+    flat(a.place, b.place) > most
 }
 
 fn between(a: &Player, b: &Player, part: f32) -> Player {
     use std::f32::consts::{PI, TAU};
-    if apart(a, b) > JUMP
-        || a.in_vehicle != b.in_vehicle
-        || a.character != b.character
-        || a.body.slots != b.body.slots
+    if jumps(a, b) || a.seat != b.seat || a.character != b.character || a.body.slots != b.body.slots
     {
         return a.clone();
     }
     let mut out = a.clone();
     for i in 0..3 {
         out.place[i] += (b.place[i] - a.place[i]) * part;
+    }
+    if let (Some(car), Some(to)) = (out.car.as_mut(), b.car)
+        && car.id == to.id
+        && flat(car.place, to.place) < CAR_JUMP
+    {
+        for i in 0..3 {
+            car.place[i] += (to.place[i] - car.place[i]) * part;
+        }
+        car.turn = car::turn_between(car.turn, to.turn, part);
     }
     out.heading += ((b.heading - a.heading + PI).rem_euclid(TAU) - PI) * part;
     for (bone, to) in out.body.pose.iter_mut().zip(&b.body.pose) {

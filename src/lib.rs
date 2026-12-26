@@ -2,8 +2,10 @@
 //! body is moved to the friend's place every frame and takes their pose. The
 //! host decides who plays whom; the guest always gets the other one.
 //!
-//! F6 turns it on and off, F7 goes to the friend.
+//! F6 turns it on and off, F7 goes to the friend, F8 gets into their car.
 
+pub mod car;
+pub mod garage;
 pub mod hook;
 pub mod link;
 pub mod playback;
@@ -13,6 +15,8 @@ pub mod setup;
 pub mod skeleton;
 pub mod wire;
 
+use car::{Car, Seat};
+use garage::{Garage, Someone, Work};
 use link::Link;
 use skeleton::{Body, Bone, Skeleton, Source};
 use std::ffi::c_void;
@@ -89,6 +93,8 @@ struct Counts {
     drawn_turned: Spread,
     /// How far the friend goes from frame to frame.
     stride: Spread,
+    /// Frames in a car.
+    seated: u32,
     posed: u32,
     other_body: u32,
     errors: u32,
@@ -102,6 +108,9 @@ struct State {
     sent: bool,
     played: u32,
     clock: u32,
+    /// Our car and seat, for the friend.
+    car: Option<Car>,
+    seat: Option<Seat>,
     target: Option<Target>,
     posed: Option<Posed>,
     counts: Counts,
@@ -187,7 +196,8 @@ unsafe fn look(drawable: *const u8) {
             link.send(Player {
                 place,
                 heading: unsafe { heading_of(entity) },
-                in_vehicle: unsafe { hook::in_vehicle(id) },
+                car: st.car,
+                seat: st.seat,
                 character: st.played,
                 clock: st.clock,
                 body: Source {
@@ -284,7 +294,7 @@ unsafe fn join() {
     };
     let ready = match stage {
         0 => link.connected() && hook::other_than(unsafe { hook::played() }).is_some(),
-        _ => link.friend().is_some_and(|f| !f.in_vehicle),
+        _ => link.friend().is_some_and(|f| f.seat.is_none()),
     };
     let mut guard = state();
     let st = guard.get_or_insert_default();
@@ -345,6 +355,7 @@ enum Step {
         far: bool,
     },
     Protect(hook::Handle, bool),
+    Car(Work),
     Bring(usize),
     Switch(u32),
     Clock(u32),
@@ -363,6 +374,7 @@ impl Step {
                     far,
                 } => hook::place(person, to, heading, far),
                 Step::Protect(who, on) => hook::protect(who, on),
+                Step::Car(work) => work.run(),
                 Step::Bring(character) => hook::bring(character),
                 Step::Switch(name) => {
                     say(&format!("changing to {}", name_of(name)));
@@ -396,9 +408,53 @@ fn waited(since: &mut Option<Instant>) -> bool {
     ready
 }
 
+/// Only the scripts step takes it, so the game may draw meanwhile.
+static GARAGE: Mutex<Option<Garage>> = Mutex::new(None);
+
+unsafe fn share_cars(
+    me: Option<Someone>,
+    body: Option<Someone>,
+    friend: Option<&Player>,
+) -> garage::Shared {
+    let mut garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = HOST.load(Ordering::Relaxed);
+    let shared = unsafe {
+        garage
+            .get_or_insert_default()
+            .step(host, me, body, friend, IN_SIGHT)
+    };
+    for line in &shared.news {
+        say(&format!("cars: {line}"));
+    }
+    shared
+}
+
+/// # Safety
+/// In place of the game's scripts step; null or a living entity.
+unsafe fn someone(person: *const u8) -> Option<Someone> {
+    if person.is_null() {
+        return None;
+    }
+    let id = unsafe { person_id(person) }?;
+    let handle = unsafe { hook::handle(person) };
+    Some(Someone { person, id, handle })
+}
+
 unsafe fn next_steps() -> Vec<Step> {
     let mut steps = Vec::new();
     if !ON.load(Ordering::Relaxed) {
+        let left = GARAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|g| !g.is_empty());
+        if left {
+            // Copies go away, but not from under anyone.
+            let facts = unsafe { hook::facts() };
+            let [me, body] = [facts.me, facts.person].map(|p| unsafe { someone(p as _) });
+            let cars = unsafe { share_cars(me, body, None) };
+            steps.extend(cars.work.into_iter().map(Step::Car));
+        }
         let before = state().get_or_insert_default().target.take();
         steps.extend(before.map(|t| Step::Protect(t.handle, false)));
         return steps;
@@ -412,12 +468,20 @@ unsafe fn next_steps() -> Vec<Step> {
         unsafe { person_id(person) }
     };
     let handle = id.map(|_| unsafe { hook::handle(person) });
+    let me = unsafe { someone(facts.me as *const u8) };
+    // The body of the one the friend plays, not of someone else.
+    let fits = |f: &&Player| hook::other_than(facts.played) == Some(f.character);
+    let body = unsafe { someone(person) }
+        .filter(|b| friend.as_ref().is_some_and(|f| fits(&f)) && !unsafe { hook::is_player(b.id) });
+    let cars = unsafe { share_cars(me, body, friend.as_ref()) };
+    steps.extend(cars.work.into_iter().map(Step::Car));
 
     let mut guard = state();
     let st = guard.get_or_insert_default();
     st.sent = false;
     st.played = facts.played;
     st.clock = facts.clock;
+    (st.car, st.seat) = (cars.car, cars.seat);
     st.counts.steps += 1;
 
     if let Some(friend) = &friend
@@ -443,18 +507,11 @@ unsafe fn next_steps() -> Vec<Step> {
         (Some(f), _) if hook::other_than(facts.played) != Some(f.character) => {
             Err("you both play the same character")
         }
-        (Some(f), _) if f.in_vehicle => Err("the friend is in a vehicle"),
         (Some(f), Some(here)) if flat(f.place, here) > IN_SIGHT => {
             Err("the friend is far away, F7 goes there")
         }
         (Some(f), _) => match (id, handle) {
-            (Some(id), Some(handle)) if !unsafe { hook::is_player(id) } => {
-                if unsafe { hook::in_vehicle(id) } {
-                    Err("their body sits in a vehicle")
-                } else {
-                    Ok((f, id, handle))
-                }
-            }
+            (Some(id), Some(handle)) if !unsafe { hook::is_player(id) } => Ok((f, id, handle)),
             _ => {
                 if facts.character != 0 && waited(&mut st.asked_body) {
                     steps.push(Step::Bring(facts.character));
@@ -483,16 +540,22 @@ unsafe fn next_steps() -> Vec<Step> {
             }
             let from = unsafe { place_of(person) };
             st.counts.moved += 1;
-            steps.push(Step::Move {
-                person,
-                to: friend.place,
-                heading: friend.heading,
-                far: flat(from, friend.place) >= FAR || (from[2] - friend.place[2]).abs() >= FAR,
-            });
+            // Their car takes them along.
+            if cars.seated {
+                st.counts.seated += 1;
+            } else {
+                steps.push(Step::Move {
+                    person,
+                    to: friend.place,
+                    heading: friend.heading,
+                    far: flat(from, friend.place) >= FAR
+                        || (from[2] - friend.place[2]).abs() >= FAR,
+                });
+            }
             st.target = Some(Target {
                 id,
                 handle,
-                put: Some((friend.place, friend.heading)),
+                put: (!cars.seated).then_some((friend.place, friend.heading)),
                 pose: friend.body,
             });
         }
@@ -509,6 +572,8 @@ pub enum Order {
     Go([f32; 3]),
     /// To the friend.
     Friend,
+    /// Into the friend's car.
+    Ride,
 }
 
 pub fn read_order(line: &str) -> Option<Order> {
@@ -528,6 +593,7 @@ pub fn read_order(line: &str) -> Option<Order> {
             Order::Go(to)
         }
         "friend" => Order::Friend,
+        "ride" => Order::Ride,
         _ => return None,
     };
     words.next().is_none().then_some(order)
@@ -547,6 +613,13 @@ unsafe fn orders() {
             Order::Go(to) => {
                 unsafe { hook::start_teleport(to) };
                 *travel = Some(Instant::now());
+            }
+            Order::Ride => {
+                GARAGE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert_default()
+                    .ride = true;
             }
             Order::Friend => match LINK.get().and_then(Link::friend) {
                 Some(friend) => {
@@ -643,8 +716,8 @@ fn report(link: &Link, since: Duration) {
         say(&format!("  friend not shown: {hidden}"));
     }
     say(&format!(
-        "  shown in {} of {} frames, errors {}",
-        c.moved, c.steps, c.errors
+        "  shown in {} of {} frames, {} of them in a car, errors {}",
+        c.moved, c.steps, c.seated, c.errors
     ));
     if c.moved > 0 {
         say(&format!(
@@ -821,7 +894,7 @@ fn game_in_front() -> bool {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
-    say("one world 0.3.0, waiting for the game");
+    say("one world 0.4.0, waiting for the game");
     // Orders from an earlier start don't count.
     let mut file = std::fs::metadata(beside_dll("one-world.txt"))
         .and_then(|m| m.modified())
@@ -863,20 +936,21 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         "guest"
     };
     say(&format!(
-        "ready, {role}. F6 = on or off, F7 = to the friend"
+        "ready, {role}. F6 = on or off, F7 = to the friend, F8 = into their car"
     ));
 
     const F6: i32 = 0x75;
     const F7: i32 = 0x76;
-    let mut down = [false; 2];
+    const F8: i32 = 0x77;
+    let mut down = [false; 3];
     let mut connected = false;
     let mut last = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(30));
         // Not 0 also for a press since the last look that is over already.
         // SAFETY: a plain query.
-        let now = [F6, F7].map(|key| unsafe { GetAsyncKeyState(key) } != 0);
-        let pressed = [0, 1].map(|i| now[i] && !down[i]);
+        let now = [F6, F7, F8].map(|key| unsafe { GetAsyncKeyState(key) } != 0);
+        let pressed = [0, 1, 2].map(|i| now[i] && !down[i]);
         down = now;
         if pressed[0] && game_in_front() {
             let on = !ON.load(Ordering::Relaxed);
@@ -884,11 +958,13 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             // SAFETY: a plain call.
             unsafe { Beep(if on { 880 } else { 330 }, 110) };
         }
-        if pressed[1] && game_in_front() {
-            ORDERS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(Order::Friend);
+        for (key, order) in [(1, Order::Friend), (2, Order::Ride)] {
+            if pressed[key] && game_in_front() {
+                ORDERS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(order);
+            }
         }
         if link.connected() != connected {
             connected = !connected;

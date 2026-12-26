@@ -1,6 +1,7 @@
 //! What goes over the network. Everything that comes in is checked here: the
 //! rest of the mod only sees numbers in a sane range.
 
+use crate::car::{self, Car, Seat};
 use crate::skeleton::{Bone, Source};
 
 /// Data per packet, so that no router has to split one.
@@ -9,6 +10,8 @@ pub const PART: usize = 1120;
 pub const DAY: u32 = 86_400;
 const MOST_PARTS: usize = 16;
 const MOST_BONES: usize = 1024;
+/// More seats than any vehicle has.
+const MOST_SEAT: i8 = 31;
 /// Metres per step of a bone's position: 0.2 mm, up to 6.5 m from the middle.
 const STEP: f32 = 0.0002;
 
@@ -59,7 +62,9 @@ pub struct Player {
     pub place: [f32; 3],
     /// In radians.
     pub heading: f32,
-    pub in_vehicle: bool,
+    /// The car they drive or drove last.
+    pub car: Option<Car>,
+    pub seat: Option<Seat>,
     /// Who they play, as the game's number for the name.
     pub character: u32,
     /// The time of day in their game, in seconds.
@@ -192,7 +197,18 @@ pub fn pack(p: &Player) -> Vec<u8> {
     for v in p.place.iter().chain([&p.heading]) {
         out.extend(v.to_le_bytes());
     }
-    out.push(p.in_vehicle.into());
+    out.push(u8::from(p.car.is_some()) | u8::from(p.seat.is_some()) << 1);
+    if let Some(c) = &p.car {
+        out.extend(c.id.to_le_bytes());
+        out.extend(c.model.to_le_bytes());
+        for v in c.place.iter().chain(&c.turn) {
+            out.extend(v.to_le_bytes());
+        }
+    }
+    if let Some((id, seat)) = p.seat {
+        out.extend(id.to_le_bytes());
+        out.push(seat as u8);
+    }
     out.extend(p.character.to_le_bytes());
     out.extend(p.clock.to_le_bytes());
     out.extend((bones as u16).to_le_bytes());
@@ -221,10 +237,19 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
     let mut r = Reader(bytes);
     let place = [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?];
     let heading = r.float(10.0)?;
-    let in_vehicle = match r.byte()? {
-        0 => false,
-        1 => true,
-        _ => return None,
+    let has = r.byte().filter(|b| *b < 4)?;
+    let car = if has & 1 != 0 {
+        Some(unpack_car(&mut r)?)
+    } else {
+        None
+    };
+    let seat = if has & 2 != 0 {
+        let id = u32::from_le_bytes(r.take()?);
+        let seat = r.byte()? as i8;
+        (id != 0 && (-1..=MOST_SEAT).contains(&seat)).then_some(())?;
+        Some((id, seat))
+    } else {
+        None
     };
     let character = u32::from_le_bytes(r.take()?);
     let clock = u32::from_le_bytes(r.take()?);
@@ -256,7 +281,8 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
     r.0.is_empty().then_some(Player {
         place,
         heading,
-        in_vehicle,
+        car,
+        seat,
         character,
         clock,
         body: Source {
@@ -265,6 +291,16 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
             base_bones,
         },
     })
+}
+
+fn unpack_car(r: &mut Reader) -> Option<Car> {
+    let car = Car {
+        id: u32::from_le_bytes(r.take()?),
+        model: u64::from_le_bytes(r.take()?),
+        place: [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?],
+        turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
+    };
+    (car.id != 0 && car.model != 0).then_some(car)
 }
 
 /// The three smaller numbers of a turn in 15 bits each, and which one is left out.

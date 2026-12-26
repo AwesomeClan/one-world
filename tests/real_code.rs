@@ -2,6 +2,7 @@
 //! image is mapped but never started. Needs `POSE_TEST_IMAGE`, larp's image
 //! of the game.
 
+use one_world::car::{Car, Matrix, moved, place_of};
 use one_world::hook::{JASON, LUCIA};
 use one_world::link::Link;
 use one_world::skeleton::Source;
@@ -214,6 +215,100 @@ extern "system" fn seconds() -> u32 {
     CLOCK.load(SeqCst) % 60
 }
 
+/// Person, their car and seat.
+static SEATS: Mutex<Vec<(usize, usize, i32)>> = Mutex::new(Vec::new());
+static FROZEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static DELETED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Place and heading of every car ordered.
+static ORDERED: Mutex<Vec<(u64, [f32; 4])>> = Mutex::new(Vec::new());
+/// The game's own copy of what to call, and its data.
+static LATER: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+static LAST_SETTINGS: Mutex<Option<(u64, [f32; 4])>> = Mutex::new(None);
+
+extern "system" fn vehicle_of(id: u32) -> usize {
+    let seats = SEATS.lock().unwrap();
+    let find = |s: &&(usize, usize, i32)| unsafe { ((s.0 + 0x9C) as *const u32).read() } == id;
+    seats.iter().find(find).map_or(0, |s| s.1)
+}
+extern "system" fn seat_of(person: usize) -> i32 {
+    let seats = SEATS.lock().unwrap();
+    seats.iter().find(|s| s.0 == person).map_or(-3, |s| s.2)
+}
+extern "system" fn vehicle_by(handle: *const u64) -> u64 {
+    let at = unsafe { handle.read() };
+    if DELETED.lock().unwrap().contains(&at) {
+        0
+    } else {
+        at
+    }
+}
+extern "system" fn model(_: *const u64) -> u64 {
+    0xCAFE
+}
+extern "system" fn sit(call: *const *const u64) {
+    let args = unsafe { std::slice::from_raw_parts(*call, 5) };
+    let (car, seat) = (args[2] as usize, args[4] as i32);
+    let mut seats = SEATS.lock().unwrap();
+    // Taken: nothing happens.
+    if !seats.iter().any(|s| (s.1, s.2) == (car, seat)) {
+        seats.retain(|s| s.0 != args[0] as usize);
+        seats.push((args[0] as usize, car, seat));
+    }
+}
+extern "system" fn freeze(call: *const *const u64) {
+    let args = unsafe { std::slice::from_raw_parts(*call, 3) };
+    FROZEN.lock().unwrap().push((args[0], args[2]));
+}
+extern "system" fn delete_car(call: *const *const *const u64) {
+    let car = unsafe { (**call).read() };
+    let seats = SEATS.lock().unwrap();
+    assert!(
+        !seats.iter().any(|s| s.1 as u64 == car),
+        "someone sits in it"
+    );
+    DELETED.lock().unwrap().push(car);
+}
+extern "system" fn rider(person: usize) -> usize {
+    person
+}
+extern "system" fn get_out(person: usize, how: u64) {
+    assert_eq!(how, 0x4_0000_0000);
+    SEATS.lock().unwrap().retain(|s| s.0 != person);
+}
+extern "system" fn check(_: usize, error: usize) -> u8 {
+    assert_eq!(error, 0);
+    1
+}
+extern "system" fn fill(settings: *const u8, order: *const u8, script: u32) {
+    assert_eq!((script, order as usize % 32), (0, 0));
+    let read = |at| unsafe { settings.add(at).cast::<f32>().read() };
+    let model = unsafe { settings.cast::<u64>().read() };
+    *LAST_SETTINGS.lock().unwrap() =
+        Some((model, [read(0x20), read(0x24), read(0x28), read(0x30)]));
+}
+/// Copies what to call the way the game does (`0x12BA500`).
+extern "system" fn send(done: *const [usize; 4], _: usize, _: usize, _: usize) -> i32 {
+    let [data, call, copy, end] = unsafe { done.read() };
+    assert!(end != 0);
+    let copy: extern "system" fn(*mut u32, usize) = unsafe { std::mem::transmute(copy) };
+    let mut own = 0u32;
+    copy(&mut own, data);
+    *LATER.lock().unwrap() = Some((call, own));
+    let settings = LAST_SETTINGS.lock().unwrap().take().unwrap();
+    ORDERED.lock().unwrap().push(settings);
+    5
+}
+/// The ordered car is ready.
+fn deliver(car: *mut u8) {
+    let (call, own) = LATER.lock().unwrap().take().expect("nothing was ordered");
+    let call: extern "system" fn(*const u32, u32, *mut u8) = unsafe { std::mem::transmute(call) };
+    call(&own, 5, car);
+}
+extern "system" fn set_matrix(thing: *mut u8, to: *const Matrix, a: u8, b: u8, c: u8) {
+    assert_eq!((to as usize % 32, a, b, c), (0, 1, 1, 0));
+    unsafe { put(thing, 0x40, to.read()) };
+}
+
 /// The mod plays the guest's PC, this test is the host.
 #[test]
 fn the_friend_goes_along() {
@@ -308,13 +403,30 @@ fn the_friend_goes_along() {
     // Its own code is back.
     assert_eq!(unsafe { ((game + 0x28D_4690) as *const u8).read() }, 0x48);
     // What needs a running game.
-    for rva in [0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910, 0x450_AC70] {
+    for rva in [
+        0x528_5AB0, 0x528_58A0, 0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910, 0x450_AC70,
+    ] {
         patch(rva, &[0xC3]);
     }
-    patch(0x4DD_7510, &[0x31, 0xC0, 0xC3]);
     // Available: yes.
     patch(0x43E_FC20, &[0xB0, 0x01, 0xC3]);
+    // No physics here.
+    patch(0xA6_DDA0, &[0x31, 0xC0, 0xC3]);
+    patch(0x50B_B780, &[0x31, 0xC0, 0xC3]);
     for (rva, to) in [
+        (0x4DD_7510, vehicle_of as *const () as usize),
+        (0xD3_5050, vehicle_by as *const () as usize),
+        (0xC5_1630, model as *const () as usize),
+        (0x214_6820, seat_of as *const () as usize),
+        (0x4BF_8EA0, sit as *const () as usize),
+        (0x3C0_8A00, freeze as *const () as usize),
+        (0x4A8_0530, delete_car as *const () as usize),
+        (0x1B6_1240, rider as *const () as usize),
+        (0x78_D0C0, get_out as *const () as usize),
+        (0x4AB_8720, check as *const () as usize),
+        (0x4AB_8800, check as *const () as usize),
+        (0x4AB_8920, fill as *const () as usize),
+        (0x79_20B0, send as *const () as usize),
         (0x59B_F440, place as *const () as usize),
         (0x20F_4D80, played as *const () as usize),
         (0x4FC_D1C0, definition as *const () as usize),
@@ -371,6 +483,14 @@ fn the_friend_goes_along() {
     stand(me.entity, [100.0, 50.0, 7.0], 0.0);
     stand(body.entity, [105.0, 50.0, 7.0], 0.0);
     HIDDEN_BODY.store(body.entity as usize, SeqCst);
+    let ways = zeroed(0x200);
+    unsafe {
+        put(ways, 0x170, set_matrix as *const () as usize);
+        put(me.entity, 0, ways);
+        put(body.entity, 0, ways);
+        // The player, where the game keeps them.
+        put(game as *mut u8, 0xAB5_6E38, me.entity);
+    }
     let people = [&me, &body];
     let own = body.get();
 
@@ -400,7 +520,8 @@ fn the_friend_goes_along() {
     let host = |place: [f32; 3], character: u32, k: f32| Player {
         place,
         heading: 1.0,
-        in_vehicle: false,
+        car: None,
+        seat: None,
         character,
         clock: 13 * 3600,
         body: pose(k),
@@ -483,6 +604,141 @@ fn the_friend_goes_along() {
     assert!(placed().is_empty());
     assert_eq!(body.get(), own, "the pose goes back");
     assert_eq!(protected().last(), Some(&(1, who, 0)));
+
+    // They get into a car: it is ordered once, where it is and as it is turned.
+    let new_car = || {
+        let car = zeroed(0x200);
+        unsafe {
+            put(car, 0, ways);
+            put(car, 0x30, 2u8);
+        }
+        stand(car, [0.0; 3], 0.0);
+        car
+    };
+    let at = |x: f32, half: f32| Car {
+        id: 77,
+        model: 0xBEEF,
+        place: [x, 50.0, 7.0],
+        turn: [0.0, 0.0, half.sin(), half.cos()],
+    };
+    let drives = |car: Car, seat| Player {
+        car: Some(car),
+        seat,
+        ..host(car.place, JASON, 0.2)
+    };
+    let where_is = |thing: *const u8| unsafe { place_of(&thing.add(0x40).cast::<Matrix>().read()) };
+    let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| near(a[i], b[i], 0.01));
+    let wheel = Some((77, -1));
+    (0..40).for_each(|_| frame(drives(at(110.0, 0.5), wheel)));
+    let list = std::mem::take(&mut *ORDERED.lock().unwrap());
+    assert_eq!(list.len(), 1, "one car, not one a frame");
+    let (model, [x, y, z, turned]) = list[0];
+    assert_eq!((model, x, y, z), (0xBEEF, 110.0, 50.0, 7.0));
+    assert!(near(turned, 1.0, 1e-4), "{turned}");
+    let copy = new_car();
+    deliver(copy);
+    placed();
+    (0..40).for_each(|_| frame(drives(at(110.0, 0.5), wheel)));
+    assert_eq!(*FROZEN.lock().unwrap(), [(copy as u64, 1)]);
+    let sits = |who: *mut u8| {
+        let seats = SEATS.lock().unwrap();
+        seats
+            .iter()
+            .find(|s| s.0 == who as usize)
+            .map(|s| (s.1, s.2))
+    };
+    assert_eq!(sits(body.entity), Some((copy as usize, -1)), "at the wheel");
+    placed();
+    (0..40).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert!(placed().is_empty(), "nobody is put on their feet in a car");
+    let right = moved(&[[0.0; 4]; 4], [118.0, 50.0, 7.0], at(0.0, 1.0).turn);
+    let got = unsafe { copy.add(0x40).cast::<Matrix>().read() };
+    assert!((0..3).all(|i| (0..3).all(|k| near(got[i][k], right[i][k], 1e-4))));
+    assert!(close(where_is(copy), [118.0, 50.0, 7.0]));
+    assert!(shows(0.2), "their pose in the car too");
+
+    // We ride along, next to them, and the car takes us with it.
+    let ride = dll.with_file_name("one-world.txt");
+    std::fs::write(&ride, "ride").unwrap();
+    (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(me.entity), Some((copy as usize, 0)));
+    stand(me.entity, [118.0, 51.0, 7.0], 0.0);
+    (0..40).for_each(|_| frame(drives(at(125.0, 1.0), wheel)));
+    assert!(
+        close(where_is(me.entity), [125.0, 51.0, 7.0]),
+        "{:?}",
+        where_is(me.entity)
+    );
+    let sent = friend.friend().unwrap();
+    assert_eq!((sent.seat, sent.car), (Some((77, 0)), None));
+
+    // They get out and we take the wheel: now we say where it is.
+    let mut on_foot = drives(at(125.0, 1.0), None);
+    (0..40).for_each(|_| frame(on_foot.clone()));
+    assert_eq!(sits(body.entity), None, "out of the car");
+    assert!(!placed().is_empty(), "and on their feet");
+    *SEATS.lock().unwrap() = vec![(me.entity as usize, copy as usize, -1)];
+    (0..5).for_each(|_| frame(on_foot.clone()));
+    stand(copy, [140.0, 50.0, 7.0], 0.0);
+    stand(me.entity, [140.0, 50.0, 7.0], 0.0);
+    on_foot.car = None;
+    (0..40).for_each(|_| frame(on_foot.clone()));
+    assert_eq!(FROZEN.lock().unwrap().last(), Some(&(copy as u64, 0)));
+    assert!(close(where_is(copy), [140.0, 50.0, 7.0]), "ours to move");
+    let sent = friend.friend().unwrap();
+    assert_eq!(sent.seat, Some((77, -1)));
+    let sent = sent.car.unwrap();
+    assert_eq!((sent.id, sent.model), (77, 0xCAFE));
+    assert!(close(sent.place, [140.0, 50.0, 7.0]));
+
+    // They ride with us in a car of our own, under a number of ours.
+    let own_car = new_car();
+    stand(own_car, [100.0, 50.0, 7.0], 0.0);
+    stand(me.entity, [100.0, 50.0, 7.0], 0.0);
+    *SEATS.lock().unwrap() = vec![(me.entity as usize, own_car as usize, -1)];
+    (0..40).for_each(|_| frame(on_foot.clone()));
+    let (number, seat) = friend.friend().unwrap().seat.unwrap();
+    assert!(number != 77 && seat == -1);
+    assert_eq!(
+        *DELETED.lock().unwrap(),
+        [copy as u64],
+        "the copy is not needed"
+    );
+    let mut rides = on_foot.clone();
+    rides.seat = Some((number, 0));
+    (0..40).for_each(|_| frame(rides.clone()));
+    assert_eq!(sits(body.entity), Some((own_car as usize, 0)));
+    assert!(ORDERED.lock().unwrap().is_empty() && FROZEN.lock().unwrap().len() == 2);
+
+    // A car that comes after they changed their mind goes away again.
+    SEATS.lock().unwrap().clear();
+    (0..40).for_each(|_| frame(drives(at(110.0, 0.5), wheel)));
+    (0..40).for_each(|_| frame(on_foot.clone()));
+    let late = new_car();
+    deliver(late);
+    (0..5).for_each(|_| frame(on_foot.clone()));
+    assert_eq!(DELETED.lock().unwrap().last(), Some(&(late as u64)));
+    let count = DELETED.lock().unwrap().len();
+
+    // Switched off with them at the wheel of a copy: nothing is left behind.
+    (0..40).for_each(|_| frame(drives(at(110.0, 0.5), wheel)));
+    let copy = new_car();
+    deliver(copy);
+    (0..40).for_each(|_| frame(drives(at(110.0, 0.5), wheel)));
+    assert_eq!(sits(body.entity), Some((copy as usize, -1)));
+    on(0);
+    let start = Instant::now();
+    while DELETED.lock().unwrap().len() == count {
+        assert!(start.elapsed() < Duration::from_secs(4), "a copy is left");
+        frame(host(near_me, JASON, 0.2));
+    }
+    assert_eq!(sits(body.entity), None);
+    assert!(
+        !DELETED.lock().unwrap().contains(&(own_car as u64)),
+        "never a real one"
+    );
+    on(1);
+    stand(me.entity, [100.0, 50.0, 7.0], 0.0);
 
     // Long enough for a report.
     let start = Instant::now();

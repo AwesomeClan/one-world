@@ -1,3 +1,4 @@
+use one_world::car::{self, Car};
 use one_world::link::Link;
 use one_world::playback::Playback;
 use one_world::seal::{self, Key, Opened, Refused, Seal};
@@ -44,7 +45,8 @@ fn walker(seconds: f64) -> Player {
             2.5,
         ],
         heading: ((round + 3.0).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI) as f32,
-        in_vehicle: false,
+        car: None,
+        seat: None,
         character: 7,
         clock: 3600,
         body: Source {
@@ -54,6 +56,15 @@ fn walker(seconds: f64) -> Player {
                 .collect(),
             base_bones: bones as usize,
         },
+    }
+}
+
+fn car(id: u32, place: [f32; 3], turn: [f32; 4]) -> Car {
+    Car {
+        id,
+        model: 0x1234_5678_9ABC,
+        place,
+        turn: car::normal(turn).unwrap(),
     }
 }
 
@@ -94,12 +105,13 @@ fn pose_apart(a: &Player, b: &Player) -> f32 {
 #[test]
 fn a_player_survives_the_trip() {
     let mut p = walker(3.0);
-    p.in_vehicle = true;
+    p.car = Some(car(9, [-1300.0, 1500.0, 2.0], [0.0, 0.0, 0.6, 0.8]));
+    p.seat = Some((9, 3));
     let bytes = wire::pack(&p);
     let got = wire::unpack(&bytes).unwrap();
     assert_eq!(
-        (got.place, got.heading, got.in_vehicle),
-        (p.place, p.heading, true)
+        (got.place, got.heading, got.car, got.seat),
+        (p.place, p.heading, p.car, p.seat)
     );
     assert!(pose_apart(&got, &p) < 0.00011, "{}", pose_apart(&got, &p));
     println!(
@@ -595,4 +607,92 @@ fn costs_little() {
     let network = start.elapsed() / 1000;
     println!("a frame: {show:?} to show, {network:?} on the network threads");
     assert!(show + network < Duration::from_millis(1));
+}
+
+#[test]
+fn cars_are_checked_on_arrival() {
+    let mut p = walker(1.0);
+    let good = car(9, [1.0, 2.0, 3.0], [0.0, 0.0, 0.6, 0.8]);
+    let sane = |p: &Player| wire::unpack(&wire::pack(p)).is_some();
+    p.car = Some(good);
+    assert!(sane(&p));
+    for bad in [
+        Car { id: 0, ..good },
+        Car { model: 0, ..good },
+        Car {
+            turn: [0.0; 4],
+            ..good
+        },
+        Car {
+            place: [f32::NAN, 0.0, 0.0],
+            ..good
+        },
+        Car {
+            place: [1e9, 0.0, 0.0],
+            ..good
+        },
+    ] {
+        p.car = Some(bad);
+        assert!(!sane(&p), "{bad:?}");
+    }
+    p.car = None;
+    for seat in [(9, -2), (9, 32), (0, 0)] {
+        p.seat = Some(seat);
+        assert!(!sane(&p), "{seat:?}");
+    }
+}
+
+/// 60 metres a second round a wide bend, with one moment in ten lost.
+#[test]
+fn a_fast_car_drives_smoothly() {
+    let driver = |t: f64| {
+        let round = t * 60.0 / 200.0;
+        let place = [
+            (200.0 * round.cos()) as f32,
+            (200.0 * round.sin()) as f32,
+            5.0,
+        ];
+        let half = round / 2.0;
+        let mut p = walker(0.0);
+        p.place = place;
+        p.car = Some(car(
+            9,
+            place,
+            [0.0, 0.0, half.sin() as f32, half.cos() as f32],
+        ));
+        p.seat = Some((9, -1));
+        p
+    };
+    let mut dice = Dice(77);
+    let mut p = Playback::default();
+    let mut last: Option<Player> = None;
+    let (mut most, mut least, mut off) = (0.0f32, f32::INFINITY, 0.0f32);
+    let mut sent = 0.0;
+    for frame in 0..1200 {
+        let now = f64::from(frame) / 60.0;
+        while sent <= now {
+            if dice.roll() > 0.1 {
+                p.add((now * 1e6) as u64, (sent * 1e6) as u64, driver(sent));
+            }
+            sent += 1.0 / 30.0;
+        }
+        let Some(shown) = p.at((now * 1e6) as u64) else {
+            continue;
+        };
+        let c = shown.car.unwrap();
+        // The bend is 200 metres wide everywhere, and the nose follows it.
+        if now > 3.0 {
+            off = off.max((c.place[0].hypot(c.place[1]) - 200.0).abs());
+            let turned = 2.0 * c.turn[2].atan2(c.turn[3]);
+            let along = c.place[1].atan2(c.place[0]);
+            let wrong = (turned - along).sin().abs();
+            assert!(wrong < 0.02, "{wrong}");
+            let l = last.as_ref().unwrap().car.unwrap().place;
+            let step = (c.place[0] - l[0]).hypot(c.place[1] - l[1]);
+            (most, least) = (most.max(step), least.min(step));
+        }
+        last = Some(shown);
+    }
+    println!("off the road {off:.2} m, steps {least:.2} to {most:.2} m, 1.00 is right");
+    assert!(off < 0.3 && most < 1.3 && least > 0.7);
 }

@@ -1,5 +1,11 @@
 # Puts one-world.dll and one-world-link.txt into larp's mods folder.
-param([string]$Larp, [string]$Friend, [switch]$Quiet)
+# Without one-world.dll next to it, it downloads it from the project's page.
+#   -Larp    folder with larp-launcher.exe, looked for when left out
+#   -Link    the private one-world-link.txt from the host, looked for next to
+#            this file, in Downloads and on the Desktop when left out
+#   -Friend  the other PC's address, or address:port, if the link file has none
+#   -Quiet   never asks; exit code 0 = installed, 1 = not, with the reason
+param([string]$Larp, [string]$Link, [string]$Friend, [switch]$Quiet)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
@@ -22,7 +28,6 @@ function Find-Larp {
 
 try {
     $dll = Join-Path $here 'one-world.dll'
-    if (-not (Test-Path -LiteralPath $dll)) { throw 'one-world.dll is not next to this installer. Extract the whole zip first.' }
     if (-not (Test-Larp $Larp)) {
         Write-Host 'Looking for larp...'
         $Larp = Find-Larp
@@ -37,16 +42,17 @@ try {
     if ($busy) { throw 'larp is running. Close it and start this again.' }
 
     # The link file: next to this, or where a browser or Discord puts it.
-    $link = @($here, "$env:USERPROFILE\Downloads", "$env:USERPROFILE\Desktop") |
+    if ($Link -and -not (Test-Path -LiteralPath $Link)) { throw "There is no file $Link" }
+    if (-not $Link) { $Link = @($here, "$env:USERPROFILE\Downloads", "$env:USERPROFILE\Desktop") |
         ForEach-Object { Join-Path $_ 'one-world-link.txt' } |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1 }
     $mods = Join-Path $Larp 'mods'
     $target = Join-Path $mods 'one-world-link.txt'
-    if (-not $link) {
-        if (-not (Test-Path -LiteralPath $target)) { throw 'one-world-link.txt was not found. Ask your friend for it and save it next to this installer.' }
-        $link = $target
+    if (-not $Link) {
+        if (-not (Test-Path -LiteralPath $target)) { throw 'one-world-link.txt was not found. The host sends it to you privately. Save it in Downloads and start this again.' }
+        $Link = $target
     }
-    $lines = @([IO.File]::ReadAllLines($link))
+    $lines = @([IO.File]::ReadAllLines($Link))
     $address = { param($l) ($l | Where-Object { $_ -match '^\s*friend\s+\S' } | Select-Object -First 1) -replace '^\s*friend\s+', '' }
     if (-not $Friend) { $Friend = & $address $lines }
     if (-not $Friend -and (Test-Path -LiteralPath $target)) { $Friend = & $address ([IO.File]::ReadAllLines($target)) }
@@ -56,6 +62,19 @@ try {
     if (-not $Friend -and ($lines -match '^\s*role\s+guest')) { throw "Without your friend's address you can't join them." }
     $lines = @($lines | Where-Object { $_ -notmatch '^\s*friend(\s|$)' }) + "friend $Friend"
 
+    if (-not (Test-Path -LiteralPath $dll)) {
+        Write-Host 'Downloading one-world.dll...'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        $page = 'https://raw.githubusercontent.com/AwesomeClan/one-world/main/download'
+        $dll = Join-Path ([IO.Path]::GetTempPath()) 'one-world-download.dll'
+        Invoke-WebRequest -UseBasicParsing "$page/one-world.dll" -OutFile $dll
+        $right = "$(Invoke-RestMethod -UseBasicParsing "$page/one-world.dll.sha256")".Trim()
+        if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne $right) {
+            throw 'The download is not complete or was just updated. Try again in five minutes.'
+        }
+    }
+
     New-Item -ItemType Directory -Force -Path $mods | Out-Null
     foreach ($old in 'move-test.dll', 'pose-test.dll') {
         $p = Join-Path $mods $old
@@ -63,7 +82,8 @@ try {
     }
     Copy-Item -LiteralPath $dll -Destination (Join-Path $mods 'one-world.dll') -Force
     [IO.File]::WriteAllLines($target, [string[]]$lines)
-    Write-Host 'Done. Start larp.' -ForegroundColor Green
+    Write-Host "Done: $mods"
+    Write-Host 'Start larp.' -ForegroundColor Green
     $code = 0
 } catch {
     Write-Host "Not installed: $($_.Exception.Message)" -ForegroundColor Red
