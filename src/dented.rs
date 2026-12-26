@@ -245,6 +245,7 @@ impl Dented {
                 link.tell(&Event::Dent(car.id, dent));
             }
             if let Some(to) = work.set {
+                crate::say(&format!("dents: car {:08x} as the friend has it", car.id));
                 known
                     .0
                     .done(&to, unsafe { hook::set_dents(car.vehicle, &to) });

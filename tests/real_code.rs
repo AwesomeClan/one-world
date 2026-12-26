@@ -487,7 +487,19 @@ extern "system" fn car_harm(id: u32) -> *const u8 {
     let one = all.iter().find(|d| id_of(d.vehicle) == id);
     one.map_or(std::ptr::null(), |d| d.harm)
 }
+/// How often the lock around the shapes is held.
+static SHAPES: AtomicUsize = AtomicUsize::new(0);
+static SHAPES_AT: AtomicUsize = AtomicUsize::new(0);
+extern "system" fn shapes_take(lock: usize) {
+    assert_eq!(SHAPES.fetch_add(1, SeqCst), 0);
+    SHAPES_AT.store(lock, SeqCst);
+}
+extern "system" fn shapes_free(lock: *const usize) {
+    assert_eq!(SHAPES.fetch_sub(1, SeqCst), 1);
+    assert_eq!(unsafe { *lock }, SHAPES_AT.load(SeqCst));
+}
 extern "system" fn make_dents(body: usize, how: u8) {
+    assert_eq!(SHAPES.load(SeqCst), 1);
     assert_eq!(how, 1);
     DENTED.lock().unwrap().push("made");
     let all = DENTABLE.lock().unwrap();
@@ -519,6 +531,7 @@ extern "system" fn dents_follow(
     c: u8,
     d: u8,
 ) {
+    assert_eq!(SHAPES.load(SeqCst), 1);
     let known = DENTABLE.lock().unwrap();
     assert!(known.iter().any(|k| k.body as usize == body));
     assert_eq!([a, b, c, d], [1, 0, 0, 0]);
@@ -2257,6 +2270,8 @@ fn the_friend_goes_along() {
         (0x4E9_8AF0, car_body as *const () as usize),
         (0x4DB_7A10, car_harm as *const () as usize),
         (0x1A4_4210, harm_news as *const () as usize),
+        (0xF_D6E0, shapes_take as *const () as usize),
+        (0x98_CF70, shapes_free as *const () as usize),
         (0x30_2820, hit_bone as *const () as usize),
         (0x3C0_4930, explode as *const () as usize),
         (0x3C0_4BB0, explode_as as *const () as usize),
@@ -4241,6 +4256,8 @@ fn the_friend_goes_along() {
     }
     let done = std::mem::take(&mut *DENTED.lock().unwrap());
     assert_eq!(done, ["made", "told", "followed"], "once");
+    let lock = SHAPES_AT.load(SeqCst);
+    assert_eq!((lock, SHAPES.load(SeqCst)), (game + 0xA95_DE00, 0));
     assert_eq!(friend.events(), []);
     let mut flat = lorry(117.0);
     flat.hurt = Hurt {

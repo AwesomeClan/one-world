@@ -43,6 +43,11 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.10.1:
+
+- The dents of a friend's car were put on without waiting for the game's physics, which
+  could crash the game. Works together with 0.10.0, but both should update.
+
 New in 0.10.0:
 
 - Your friend's car: a short press of **E** (**Y** on an Xbox controller) at any door gets
@@ -106,7 +111,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.10.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.10.1`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

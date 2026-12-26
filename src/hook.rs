@@ -308,6 +308,11 @@ const LOADS_AROUND: usize = 0x227_9E50;
 const CONTROL_OFF: usize = 0x198_C8A0;
 const CAR_HARM: usize = 0x4DB_7A10;
 const CAR_DENTED: usize = 0x1A4_4210;
+/// The lock around the shapes of everything that moves: the physics hold it on
+/// other threads while they work with them. `fn(lock)`, `fn(&lock)`.
+const SHAPES_LOCK: usize = 0xA95_DE00;
+const SHAPES_TAKE: usize = 0xF_D6E0;
+const SHAPES_FREE: usize = 0x98_CF70;
 /// From the place of a hit to the bone's name.
 const HIT_BONE: usize = 0x30_2820;
 /// Health of a person now and at most, and whether they live.
@@ -621,7 +626,7 @@ const MARKER: usize = 0x44B_E440;
 const TOAST_WAYS: usize = 0x63A_7C80;
 const TOAST_WAYS_2: usize = 0x61C_9A18;
 
-const EXPECTED: [(usize, &[u8]); 297] = [
+const EXPECTED: [(usize, &[u8]); 299] = [
     (
         LOADS_AROUND,
         &[
@@ -655,6 +660,18 @@ const EXPECTED: [(usize, &[u8]); 297] = [
         &[
             0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x33,
             0x81, 0xe1,
+        ],
+    ),
+    (
+        SHAPES_TAKE,
+        &[
+            65, 87, 65, 86, 65, 85, 65, 84, 86, 87, 83, 72, 131, 236, 48, 72,
+        ],
+    ),
+    (
+        SHAPES_FREE,
+        &[
+            65, 87, 65, 86, 65, 84, 86, 87, 85, 83, 72, 131, 236, 48, 72, 139,
         ],
     ),
     (
@@ -2961,6 +2978,29 @@ impl Drop for ScriptLock {
         type Lock = unsafe extern "system" fn(usize);
         // SAFETY: taken in `take`.
         unsafe { game::<Lock>(UNLOCK)(BASE.load(Ordering::Acquire) + SCRIPT_LOCK) };
+    }
+}
+
+/// Nobody else reads or changes the shapes of cars meanwhile. After the script
+/// lock, the way script functions do it.
+struct ShapesLock;
+
+impl ShapesLock {
+    /// # Safety
+    /// See `set_clock`.
+    unsafe fn take() -> ShapesLock {
+        type Take = unsafe extern "system" fn(usize);
+        unsafe { game::<Take>(SHAPES_TAKE)(BASE.load(Ordering::Acquire) + SHAPES_LOCK) };
+        ShapesLock
+    }
+}
+
+impl Drop for ShapesLock {
+    fn drop(&mut self) {
+        type Free = unsafe extern "system" fn(*const usize);
+        let lock = BASE.load(Ordering::Acquire) + SHAPES_LOCK;
+        // SAFETY: taken in `take`.
+        unsafe { game::<Free>(SHAPES_FREE)(&lock) };
     }
 }
 
@@ -5860,6 +5900,7 @@ unsafe fn dents_seen(dents: *const u8) -> [usize; 2] {
 pub unsafe fn dents(car: *const u8) -> Option<crate::dented::Now> {
     unsafe {
         let _lock = ScriptLock::take();
+        let _shapes = ShapesLock::take();
         let (_, dents) = dents_of(car)?;
         if dents.is_null() {
             return Some(None);
@@ -5888,6 +5929,8 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
         unsafe extern "system" fn(*mut u8, *const u8, *const Parts, *const Parts, u8, u8, u8, u8);
     unsafe {
         let _lock = ScriptLock::take();
+        // Parts of the shape are given back below, and the physics may be at them.
+        let _shapes = ShapesLock::take();
         let (body, mut dents) = dents_of(car)?;
         if dents.is_null() {
             let id = car.add(0x9C).cast::<u32>().read();
