@@ -164,7 +164,21 @@ pub struct Thing {
     pub yours: bool,
     /// The other one has it; this only repeats where.
     pub away: bool,
+    /// What it is as a weapon, once it lies there for whoever takes it.
+    pub gun: Option<Gun>,
 }
+
+/// Everything the game needs to make the same weapon once more.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gun {
+    pub kind: u32,
+    /// Bullets in it.
+    pub loaded: u16,
+    /// What is on it, 0 for nothing more.
+    pub parts: [u32; GUN_PARTS],
+}
+
+pub const GUN_PARTS: usize = 8;
 
 /// What someone wears, in the game's own numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -387,7 +401,14 @@ pub fn pack(p: &Player) -> Vec<u8> {
         out.extend(t.carry.to_le_bytes());
         out.extend(t.turns.to_le_bytes());
         out.push(t.tint);
-        out.push(u8::from(t.yours) | u8::from(t.away) << 1);
+        out.push(u8::from(t.yours) | u8::from(t.away) << 1 | u8::from(t.gun.is_some()) << 2);
+        if let Some(gun) = &t.gun {
+            out.extend(gun.kind.to_le_bytes());
+            out.extend(gun.loaded.to_le_bytes());
+            for part in gun.parts {
+                out.extend(part.to_le_bytes());
+            }
+        }
     }
     out.push(u8::from(p.ride.is_some()));
     if let Some(ride) = &p.ride {
@@ -687,9 +708,21 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
         tint: r.byte()?,
         yours: false,
         away: false,
+        gun: None,
     };
     let what = r.byte()?;
     (thing.yours, thing.away) = (what & 1 != 0, what & 2 != 0);
+    if what & 4 != 0 {
+        let mut gun = Gun {
+            kind: u32::from_le_bytes(r.take()?),
+            loaded: u16::from_le_bytes(r.take()?),
+            ..Gun::default()
+        };
+        for part in &mut gun.parts {
+            *part = u32::from_le_bytes(r.take()?);
+        }
+        thing.gun = Some(gun).filter(|g| g.kind != 0);
+    }
     (thing.id != 0 && thing.model != 0).then_some(thing)
 }
 

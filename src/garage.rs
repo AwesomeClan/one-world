@@ -325,6 +325,8 @@ impl Garage {
             && crate::crowd::is_person(id)
             && id != source.id
             && me.is_some_and(|m| m.id != id)
+            // There they see it for themselves.
+            && !street.is_lent(id)
             && self.threatened.is_none_or(|(last, time)| {
                 time.elapsed()
                     >= if last == id {

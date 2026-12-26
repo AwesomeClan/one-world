@@ -233,7 +233,8 @@ impl Link {
         let _ = self.out.try_send((self.shared.now(), out));
     }
 
-    /// The host's side: everyone and every car around, at this moment.
+    /// The host's side: everyone and every car around, at this moment. The
+    /// guest's: those of the host's people whom it has.
     pub fn send_street(&self, cars: Vec<RawCar>, people: Vec<Raw>) {
         let out = Out::Street(cars, people);
         let _ = self.out.try_send((self.shared.now(), out));
@@ -547,7 +548,7 @@ fn receive(shared: &Shared) {
                 data,
             }) => {
                 let whole = streets.add(number, sent, index, count, data);
-                let Some((sent, bytes)) = whole.filter(|_| !shared.host) else {
+                let Some((sent, bytes)) = whole else {
                     continue;
                 };
                 match crowd::unpack(&bytes) {

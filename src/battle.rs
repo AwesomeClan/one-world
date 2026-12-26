@@ -7,7 +7,9 @@ use crate::cash::Cash;
 use crate::crowd::{is_car, is_person};
 use crate::dented::{self, Dented};
 use crate::doors;
-use crate::fight::{Causes, Dents, Event, Front, Glass, Hurt, MINE, One, Shot, Song, YOURS};
+use crate::fight::{
+    Causes, Dents, Event, Front, Glass, Hit, Hurt, KEPT, MINE, One, Shot, Song, YOURS,
+};
 use crate::garage::Someone;
 use crate::hook::{self, Handle};
 use crate::lights::Lights;
@@ -36,6 +38,8 @@ const LOOKS: usize = 3;
 /// Metres to a car that we drive into, or kick.
 const RAMS: f32 = 7.0;
 const KICKS: f32 = 3.0;
+/// What nobody survives.
+const DEADLY: f32 = 2000.0;
 /// The friend's health is set again after this long, also when it is the same.
 const HEALTH: Duration = Duration::from_secs(1);
 /// An explosion here that is only the picture of one the host told about.
@@ -76,6 +80,8 @@ pub struct Scene {
     pub cars: Vec<(u32, Handle, *const u8)>,
     /// Copies here, people and cars, with the host's numbers.
     pub copies: Vec<(*const u8, u32)>,
+    /// The guest's side: those of the host's people whom this game runs.
+    pub ours_now: Vec<(*const u8, u32)>,
     pub car_copies: Vec<(u32, Handle, *const u8)>,
     /// How the cars are that the other side moves.
     pub told: Vec<(u32, Hurt, Lamps)>,
@@ -97,6 +103,10 @@ const IN: usize = 1;
 #[derive(Default)]
 pub struct Battle {
     contact: Option<(u32, Instant)>,
+    /// How we hit those of the host's who are ours for now, last.
+    blows: HashMap<u32, Hit>,
+    /// The friend's body, and whose side it was on.
+    side: Option<(u32, Handle, u32)>,
     causes: Causes,
     dents: Dents,
     dented: Dented,
@@ -157,6 +167,12 @@ fn differs(one: [u8; 5], other: [u8; 5]) -> bool {
     both.any(|(a, b)| a.abs_diff(b) >= MARKED_MORE)
 }
 
+/// While one runs, its script has people of its own.
+fn hook_mission() -> bool {
+    // SAFETY: only used in place of the game's scripts step.
+    unsafe { hook::mission_runs() }
+}
+
 unsafe fn one(entity: *const u8) -> One {
     if entity.is_null() {
         return (0, 0);
@@ -198,6 +214,7 @@ impl Battle {
             self.their_doors.clear();
             self.their_trains.clear();
             self.obey.let_go();
+            self.take_sides(None, None);
             self.said
                 .stop()
                 .into_iter()
@@ -235,6 +252,9 @@ impl Battle {
                 && !their.is_null()
             {
                 self.mirror(body, their, health);
+            }
+            if scene.host {
+                self.take_sides(scene.me.filter(|_| !me.is_null()), body);
             }
             if let Some((body, own)) = scene.body.filter(|_| !their.is_null()) {
                 self.skin(link, scene, body, own, friend);
@@ -310,7 +330,42 @@ impl Battle {
                     .filter_map(|c| Some((hook::number(c.0)?, c.1)))
                     .collect(),
                 live: scene.live,
+                lent: scene.ours_now.iter().map(|c| (c.0 as usize, c.1)).collect(),
+                lent_numbers: scene
+                    .ours_now
+                    .iter()
+                    .filter_map(|c| Some((hook::number(c.0)?, c.1)))
+                    .collect(),
             }));
+        }
+    }
+
+    /// In the host's game everybody likes or hates the friend's body as they do
+    /// our own player; it gets its own side back afterwards.
+    unsafe fn take_sides(&mut self, me: Option<Someone>, body: Option<Someone>) {
+        if self.side.map(|s| s.0) == body.map(|b| b.id) {
+            return;
+        }
+        if let Some((_, before, side)) = self.side.take()
+            && !unsafe { hook::person(before) }.is_null()
+        {
+            unsafe { hook::set_group(before, side) };
+        }
+        let (Some(me), Some(body)) = (me, body) else {
+            return;
+        };
+        unsafe {
+            if hook::person(body.handle).is_null() {
+                return;
+            }
+            let (ours, its) = (hook::group(me.handle), hook::group(body.handle));
+            if ours != 0 {
+                hook::set_group(body.handle, ours);
+                self.side = Some((body.id, body.handle, its));
+                crate::say(&format!(
+                    "street: the friend's body is with {ours:x}, was {its:x}"
+                ));
+            }
         }
     }
 
@@ -454,6 +509,8 @@ impl Battle {
             let others = unsafe { hook::everyone(PEOPLE) };
             let others = others.into_iter();
             ours.extend(others.filter(|p| p.1 != me && Some(p.1) != body && near(p.1)));
+        } else {
+            ours.extend(scene.ours_now.iter().map(|p| (p.1, p.0)));
         }
         for (person, blood) in new {
             if let Some(who) = ours.iter().find(|p| p.1 as usize == person) {
@@ -579,13 +636,28 @@ impl Battle {
         let now = Instant::now();
         let (hits, mut shots, blasts) = hook::take_caught();
         for hit in hits {
+            if hit.attacker == KEPT {
+                self.blows.insert(hit.victim, hit);
+                continue;
+            }
             self.counts.hits[OUT] += 1;
             link.tell(&Event::Hit(hit));
         }
+        for id in crate::with_street(|s| s.take_fallen()) {
+            let blow = self.blows.remove(&id);
+            let (weapon, bone, flags) = blow.map_or((0, 0, 0), |b| (b.weapon, b.bone, b.flags));
+            crate::say(&format!("street: {id} died here, by weapon {weapon:x}"));
+            link.tell(&Event::Died(id, weapon, bone, flags));
+        }
         let us = |who: usize| who != 0 && (who == me as usize || who == car as usize);
+        let lent = |who: usize| {
+            let one = scene.ours_now.iter().find(|p| p.0 as usize == who);
+            one.map(|p| p.1)
+        };
         shots.retain(|s| {
             // What the guest's game makes of its copies is not real.
-            (scene.host || us(s.shooter)) && s.shooter != their as usize
+            (scene.host || us(s.shooter) || lent(s.shooter).is_some())
+                && s.shooter != their as usize
         });
         for s in &shots {
             self.causes.shot(now, s.from, s.to);
@@ -601,7 +673,11 @@ impl Battle {
             .iter()
             .filter_map(|s| {
                 let known = everyone.iter().find(|e| e.1 as usize == s.shooter);
-                let shooter = if us(s.shooter) { MINE } else { known?.0 };
+                let shooter = match lent(s.shooter) {
+                    _ if us(s.shooter) => MINE,
+                    Some(id) => id,
+                    None => known?.0,
+                };
                 Some(Shot {
                     shooter,
                     from: s.from,
@@ -645,16 +721,83 @@ impl Battle {
         [me, their]: [*const u8; 2],
         body: Option<Someone>,
     ) {
-        let copy = |id: u32| scene.copies.iter().find(|c| c.1 == id).map(|c| c.0);
+        let copy = |id: u32| {
+            if scene.host && is_person(id) {
+                // One of ours whom the guest's game has.
+                return Some(unsafe { hook::by_number(id) }).filter(|p| !p.is_null());
+            }
+            scene.copies.iter().find(|c| c.1 == id).map(|c| c.0)
+        };
         let whose = |who: u32| match who {
             talk::HOST | talk::FRIEND if (who == talk::HOST) != scene.host => their,
-            who => {
-                let copy = scene.copies.iter().find(|c| c.1 == who);
-                copy.map_or(std::ptr::null(), |c| c.0)
-            }
+            who => copy(who).unwrap_or(std::ptr::null()),
         };
         for event in link.events() {
             match event {
+                Event::Lend(id, group, health) if !scene.host => {
+                    let taken = crate::with_street(|s| unsafe { s.lent(id, group, health) });
+                    if taken {
+                        crate::say(&format!("street: {id} is ours now"));
+                    } else {
+                        link.tell(&Event::Back(id, u8::MAX));
+                    }
+                }
+                Event::Back(id, health) => {
+                    crate::with_street(|s| {
+                        if scene.host {
+                            unsafe { s.end_loan(id, Some(health)) };
+                        } else {
+                            s.returned(id);
+                        }
+                    });
+                }
+                Event::Died(id, weapon, bone, flags) if scene.host => unsafe {
+                    crate::with_street(|s| s.end_loan(id, None));
+                    let victim = hook::by_number(id);
+                    if victim.is_null()
+                        || victim == me
+                        || victim == their
+                        || hook::is_player(id)
+                        || hook::dead(victim)
+                    {
+                        continue;
+                    }
+                    self.counts.hits[IN] += 1;
+                    if weapon != 0 && !their.is_null() {
+                        // By the friend, so that whoever saw it knows.
+                        let hit = Hit {
+                            victim: id,
+                            attacker: MINE,
+                            amount: DEADLY,
+                            weapon,
+                            bone,
+                            flags,
+                        };
+                        hook::hurt(victim, their, &hit);
+                    }
+                    if !hook::dead(victim) {
+                        hook::set_health(victim, hook::handle(victim), 0);
+                    }
+                },
+                Event::Lend(..) | Event::Died(..) => {}
+                Event::Contact(id, words)
+                    if scene.host
+                        && if words != 0 {
+                            crate::with_street(|s| s.is_lent(id))
+                        } else {
+                            !hook_mission()
+                                && crate::with_street(|s| unsafe {
+                                    s.lend(link, id, true, &[me as usize, their as usize])
+                                })
+                        } =>
+                {
+                    if words != 0
+                        && let Some(person) = copy(id)
+                    {
+                        unsafe { hook::say_words(hook::handle(person), words) };
+                        self.words.insert(id, words);
+                    }
+                }
                 Event::Contact(id, words) => {
                     if scene.host
                         && is_person(id)
@@ -680,8 +823,12 @@ impl Battle {
                                 continue;
                             }
                             if words == 0 {
+                                if self.contact.is_none_or(|c| c.0 != id) {
+                                    crate::say(&format!("street: the friend has to do with {id}"));
+                                }
                                 self.contact = Some((id, Instant::now()));
                                 if !hook::surrendered(h)
+                                    && !hook::upset(h)
                                     && link.friend().is_some_and(|f| f.aim != Some(id))
                                 {
                                     hook::face_guest(h, source.handle);
@@ -696,7 +843,10 @@ impl Battle {
                     }
                 }
                 Event::Hit(hit) => {
-                    let (victim, attacker) = if scene.host {
+                    let (victim, attacker) = if scene.host && hit.victim == YOURS {
+                        // By one of our people whom the guest's game has.
+                        (Some(me), copy(hit.attacker))
+                    } else if scene.host {
                         let known = is_person(hit.victim);
                         let who = known.then(|| unsafe { hook::by_number(hit.victim) });
                         (who.filter(|w| *w != me && *w != their), Some(their))
@@ -759,6 +909,7 @@ impl Battle {
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
+                Event::Picked(id) => crate::picked(id),
                 Event::Enter(car, seat) => crate::gets_in(car, seat),
                 Event::Dent(car, dent) => self.dented.heard(car, &dent),
                 Event::Shed(car, anew, off) => self.sheds.heard(car, anew, &off),

@@ -21,8 +21,9 @@ once while doing so and shared cars are barely tried. Make a manual save first.
 - When the story keeps a character to itself, your friend gets a body of their own
   until that character is free. Changing plays the game's own effect.
 
-- Same people, traffic and police for both: the host's game decides about them, the
-  guest sees the same ones, with clothes, cars, doors, lights, horns and radio.
+- Same people, traffic and police for both, with clothes, cars, doors, lights, horns and
+  radio. The host's game decides about them, except for people close to the guest: those
+  run in the guest's game, and the host sees what they do there.
 - The same traffic lights, and the same song on the same station.
 - Hits, shots, explosions, fire, blood, breaking glass, wrecked cars and flat tyres.
   You can't hurt each other.
@@ -43,10 +44,24 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
-## 0.12.0 guest interaction test build
+New in 0.13.0:
 
-Both PCs need 0.12.0. The network format has changed. Back up your saves
-and previous DLL first. This build has only been checked offline.
+- People on the street are shared out between both games. Whoever is close to the guest, or
+  whom the guest looks at or aims at, runs in the guest's game for as long as that lasts. So
+  they notice the guest, talk, get scared, fight back and can be robbed, and the host sees
+  it. They go back when things calm down, or when the host turns to them.
+- The guest's shots and punches count. Before, the mod missed them and only falls, cars and
+  the like got through.
+- A gun one of you drops can be picked up by the other, with its bullets and parts.
+- Gangs and others treat the friend like the host's own player.
+
+Police, animals, people with a gun in their hand, shop clerks and everybody in a mission
+stay with the host's game, so the guest can't rob shops alone. Both of you need 0.13.0, it
+doesn't connect to older versions. Not tried in the real game yet: make a manual save first.
+
+New in 0.12.0:
+
+This version was only checked offline.
 
 - Use the game's usual controls to focus on a pedestrian. The guest's game
   can run that person's response locally while the host receives the focus
@@ -164,7 +179,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.12.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.13.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

@@ -40,8 +40,83 @@ const JOBS: usize = 3;
 const SWEEP: Duration = Duration::from_millis(250);
 const AT_ONCE: usize = 12;
 
+/// Metres somebody goes in the host's game until they count as moving, and how
+/// long without that until they stand.
+const STRAYS: f32 = 0.5;
+const RESTS: Duration = Duration::from_millis(600);
+/// How often the host hears whom the guest has to do with.
+const CONTACT: Duration = Duration::from_millis(1000);
+
+/// People belong to the game of the player who is closest to them or has to do
+/// with them: it runs them, and the other one shows what they do there. All are
+/// the host's at first. How many the guest may have at a time.
+const MOST_LENT: usize = 14;
+/// Metres to the guest within which the host gives people away by itself, how
+/// much closer than the host they have to be, how often it looks, and how many
+/// go at once.
+const CLOSE: f32 = 16.0;
+const CLOSER: f32 = 2.0;
+const SHARE: Duration = Duration::from_millis(350);
+const SHARES: usize = 2;
+/// Who came back stays this long, and longer when the guest's game could not
+/// have them at all.
+const STAYS: Duration = Duration::from_secs(3);
+const STAYS_ON: Duration = Duration::from_secs(30);
+/// The host hears nothing of them for so long: they are its own again.
+const LOST: Duration = Duration::from_secs(3);
+/// The guest gives those back who have been calm for so long and are farther
+/// away than this, or this much closer to the host, and anybody beyond `FAR`.
+const CALM: Duration = Duration::from_secs(5);
+const AWAY: f32 = 28.0;
+const THEIRS: f32 = 5.0;
+const FAR: f32 = 110.0;
+/// How often it is looked whether somebody is calm.
+const MOODS: Duration = Duration::from_millis(200);
+/// Metres up to which the guest talks to people, and aims at them.
+const TALKS: f32 = 18.0;
+const AIMS: f32 = 60.0;
+/// The police stay with the host, whose stars count.
+const POLICE: [u32; 5] = [
+    0x2A31_8608,
+    0x7D0B_139E,
+    0xB08D_4479,
+    0x28AE_66AB,
+    0xA49E_591C,
+];
+
 const CARS: usize = 2;
 const PEOPLE: usize = 3;
+
+/// Where somebody was put last: the place, the way they look, how they lie.
+type Put = ([f32; 3], f32, Option<[f32; 4]>);
+
+/// Since when somebody has been calm, and when that was looked at.
+struct Mood {
+    calm: Instant,
+    looked: Instant,
+}
+
+/// Somebody of the host's whom the guest's game has.
+struct Loan {
+    heard: Instant,
+    health: u8,
+    put: Option<Put>,
+}
+
+/// Who the players are in this frame, for the host's side of that.
+#[derive(Default)]
+pub struct Players {
+    /// Where the friend is, on foot.
+    pub friend: Option<[f32; 3]>,
+    pub here: Option<[f32; 3]>,
+    /// Whom the friend aims at.
+    pub aim: Option<u32>,
+    /// The players and their bodies.
+    pub not: [usize; 3],
+    pub mission: bool,
+    /// The two are together.
+    pub live: bool,
+}
 
 struct CarCopy {
     id: u32,
@@ -61,9 +136,16 @@ struct PersonCopy {
     model: u64,
     ready: bool,
     available: bool,
-    local_until: Option<Instant>,
+    /// Ours for now: they live here, and the host shows it.
+    ours: Option<Mood>,
+    /// They died while they were ours, and stay as they fell.
+    fell: bool,
+    /// Where they were in the host's game when they moved last, and when.
+    rest: Option<([f32; 3], Instant)>,
+    /// When the host heard last that the guest has to do with them.
+    called: Option<Instant>,
     said: u32,
-    put: Option<([f32; 3], f32, Option<[f32; 4]>)>,
+    put: Option<Put>,
     /// Nobody can bump into the dead.
     dead: bool,
     /// When the fire on them was looked at last.
@@ -115,6 +197,15 @@ pub struct Street {
     told: Option<Instant>,
     dressed: HashMap<u32, Dressed>,
     looks: Looks,
+    /// The host's side: whom the guest has, when it was looked last who is to
+    /// go, and until when those stay who came back.
+    lent: HashMap<u32, Loan>,
+    shared: Option<Instant>,
+    back: HashMap<u32, Instant>,
+    /// Who was not to be had when it was looked last.
+    refused_people: HashMap<u32, Instant>,
+    /// The guest's: who died since the last time.
+    fallen: Vec<u32>,
     cars: Vec<CarCopy>,
     people: Vec<PersonCopy>,
     ordered: Vec<Order>,
@@ -185,6 +276,49 @@ unsafe fn seat(person: *const u8) -> Option<i8> {
     i8::try_from(unsafe { hook::seat_of(person) })
         .ok()
         .filter(|s| (-1..=31).contains(s))
+}
+
+/// Somebody as the other game is to show them, but for their clothes.
+unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Option<Raw> {
+    unsafe {
+        let model = Some(hook::entity_model(person)).filter(|m| *m != 0)?;
+        let skeleton = Skeleton::read(hook::skeleton_of(person))?;
+        let matrix = hook::matrix(person);
+        Some(Raw {
+            seen: Seen {
+                id,
+                place: place_of(&matrix),
+                heading: matrix[0][1].atan2(matrix[1][1]),
+                lean: lean_of(&matrix).filter(|_| seat.is_none()),
+                dead: hook::dead(person),
+                seat,
+                model,
+                clothes: Clothes::default(),
+                held: (away <= PARTS).then(|| gun_of(person)).flatten(),
+                burning: hook::spare_handle(person).is_some_and(|h| hook::burning(h)),
+                joints: Vec::new(),
+                away,
+            },
+            body: source(&skeleton),
+            parents: skeleton.parents(),
+        })
+    }
+}
+
+/// Puts somebody where they are in the other game, if they moved there.
+unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>) {
+    let now = (to.place, to.heading, to.lean);
+    if last.replace(now) == Some(now) {
+        return;
+    }
+    let from = place_of(&unsafe { hook::matrix(person) });
+    let far = flat(from, to.place) >= 20.0 || (from[2] - to.place[2]).abs() >= 20.0;
+    unsafe {
+        hook::place(person, to.place, to.heading, far);
+        if let Some(lean) = to.lean {
+            hook::lay(person, to.place, lean);
+        }
+    }
 }
 
 fn again(since: &mut Option<Instant>) -> bool {
@@ -274,10 +408,21 @@ impl Street {
 
     /// All copies here: where they are, and the host's number for them.
     pub fn copies(&self) -> Vec<(*const u8, u32)> {
-        let people = self.people.iter().map(|p| (p.person, p.id));
-        people
+        let theirs = self.people.iter().filter(|p| p.ours.is_none() && !p.fell);
+        theirs
+            .map(|p| (p.person, p.id))
             .chain(self.cars.iter().map(|c| (c.vehicle, c.id)))
             .collect()
+    }
+
+    /// The host's people who live in this game now, or died in it.
+    pub fn ours(&self) -> Vec<(*const u8, u32)> {
+        let ours = self.people.iter().filter(|p| p.ours.is_some() || p.fell);
+        ours.map(|p| (p.person, p.id)).collect()
+    }
+
+    pub fn take_fallen(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.fallen)
     }
 
     pub(crate) fn aim_id(&self, person: *const u8) -> Option<u32> {
@@ -379,12 +524,6 @@ impl Street {
             if not.contains(&person) || people.len() == crate::crowd::MOST_PEOPLE {
                 continue;
             }
-            let model = unsafe { hook::entity_model(person) };
-            let skeleton = unsafe { Skeleton::read(hook::skeleton_of(person)) };
-            let (Some(skeleton), true) = (skeleton, model != 0) else {
-                continue;
-            };
-            let matrix = unsafe { hook::matrix(person) };
             let inside = unsafe { hook::vehicle_of(part_number(person)) };
             if !inside.is_null() && unsafe { hook::is_train(hook::entity_model(inside)) } {
                 continue;
@@ -395,26 +534,11 @@ impl Street {
                 let car = garage.id_of(inside).or(unsafe { hook::number(inside) });
                 car.zip(unsafe { seat(person) })
             };
-            people.push(Raw {
-                seen: Seen {
-                    id,
-                    place: place_of(&matrix),
-                    heading: matrix[0][1].atan2(matrix[1][1]),
-                    lean: lean_of(&matrix).filter(|_| seat.is_none()),
-                    dead: unsafe { hook::dead(person) },
-                    seat,
-                    model,
-                    clothes: unsafe { self.clothes(id, person, &mut fresh) },
-                    held: (away <= PARTS).then(|| unsafe { gun_of(person) }).flatten(),
-                    burning: unsafe {
-                        hook::spare_handle(person).is_some_and(|h| hook::burning(h))
-                    },
-                    joints: Vec::new(),
-                    away,
-                },
-                body: unsafe { source(&skeleton) },
-                parents: unsafe { skeleton.parents() },
-            });
+            let Some(mut raw) = (unsafe { seen(id, person, away, seat) }) else {
+                continue;
+            };
+            raw.seen.clothes = unsafe { self.clothes(id, person, &mut fresh) };
+            people.push(raw);
         }
         self.dressed
             .retain(|id, _| people.iter().any(|p| p.seen.id == *id));
@@ -485,7 +609,7 @@ impl Street {
             let bodies = self
                 .people
                 .iter()
-                .filter(|p| p.local_until.is_none())
+                .filter(|p| p.ours.is_none() && !p.fell)
                 .map(|p| {
                     let shown = people.iter().find(|s| s.id == p.id);
                     (p.own, shown.and_then(|s| s.joints.clone()))
@@ -538,7 +662,10 @@ impl Street {
                             model: o.model,
                             ready: false,
                             available: false,
-                            local_until: None,
+                            ours: None,
+                            fell: false,
+                            rest: None,
+                            called: None,
                             said: 0,
                             put: None,
                             dead: false,
@@ -683,23 +810,79 @@ impl Street {
             let own = cars.iter().map(|c| (c.id, c.handle, c.vehicle));
             own.chain(scene.cars.iter().copied()).find(|c| c.0 == id)
         };
+        let friend = scene
+            .body
+            .map(|b| place_of(&unsafe { hook::matrix(b.person) }));
         for copy in &mut self.people {
             let Some(to) = people.iter().find(|p| p.id == copy.id) else {
                 continue;
             };
-            let near = scene
-                .here
-                .is_some_and(|pos| crate::skeleton::apart(pos, to.place) < 18.);
-            let available =
-                scene.live && near && to.seat.is_none() && !to.dead && scene.me.is_some();
-            let target = available && (focus == copy.person || aim == copy.person);
-            let was_local = copy.local_until.is_some();
-            if target && copy.ready {
-                copy.local_until = Some(Instant::now() + Duration::from_secs(3));
-            } else if !available || copy.local_until.is_some_and(|end| Instant::now() >= end) {
-                copy.local_until = None;
+            if copy.fell {
+                continue;
             }
-            if (was_local && copy.local_until.is_none()) || (copy.available && !available) {
+            if copy.ours.is_some() && unsafe { hook::dead(copy.person) } {
+                copy.ours = None;
+                copy.fell = true;
+                self.fallen.push(copy.id);
+                continue;
+            }
+            let apart = scene
+                .here
+                .map_or(f32::INFINITY, |h| crate::skeleton::apart(h, to.place));
+            let near = apart < TALKS;
+            let free = scene.live && to.seat.is_none() && !to.dead && scene.me.is_some();
+            let available = free && near;
+            let target =
+                available && focus == copy.person || free && apart < AIMS && aim == copy.person;
+            let gone = copy.rest.map_or(f32::INFINITY, |(at, _)| {
+                crate::skeleton::apart(at, to.place)
+            });
+            if gone > STRAYS {
+                copy.rest = Some((to.place, Instant::now()));
+            }
+            if let Some(mood) = &mut copy.ours {
+                let place = place_of(&unsafe { hook::matrix(copy.person) });
+                if mood.looked.elapsed() >= MOODS {
+                    mood.looked = Instant::now();
+                    if target
+                        || unsafe { hook::upset(copy.handle) || hook::surrendered(copy.handle) }
+                    {
+                        mood.calm = Instant::now();
+                    }
+                }
+                let away = scene.here.map_or(f32::INFINITY, |h| flat(h, place));
+                let theirs = friend.is_some_and(|f| flat(f, place) + THEIRS < away);
+                let over = !free
+                    || away > FAR
+                    || !target && mood.calm.elapsed() >= CALM && (away > AWAY || theirs)
+                    || !unsafe { hook::vehicle_of(copy.own) }.is_null();
+                let words = unsafe { hook::last_words(copy.handle) };
+                if words != 0
+                    && words != copy.said
+                    && let Some(link) = crate::LINK.get()
+                {
+                    link.tell(&crate::fight::Event::Contact(copy.id, words));
+                }
+                copy.said = words;
+                if !over {
+                    continue;
+                }
+                if let Some(link) = crate::LINK.get() {
+                    let health = unsafe { hook::health(copy.person) };
+                    link.tell(&crate::fight::Event::Back(copy.id, health));
+                }
+                copy.ours = None;
+                copy.ready = false;
+                copy.available = false;
+                copy.put = None;
+            } else if target
+                && copy.called.is_none_or(|t| t.elapsed() >= CONTACT)
+                && let Some(link) = crate::LINK.get()
+            {
+                copy.called = Some(Instant::now());
+                link.tell(&crate::fight::Event::Contact(copy.id, 0));
+            }
+            if copy.available && !available {
                 copy.ready = false;
                 copy.put = None;
             }
@@ -709,29 +892,10 @@ impl Street {
                     hook::stand_still(copy.handle);
                 }
             }
-            if available && (!copy.available || copy.put.is_none() && !was_local && !target) {
+            if available && !copy.available {
                 unsafe { hook::available(copy.handle) };
             }
             copy.available = available;
-            if copy.local_until.is_some() {
-                // Release the standing task once. Never clear a conversation
-                // every frame or replace the animation with the host's pose.
-                if !was_local {
-                    unsafe { hook::release_copy(copy.handle) };
-                    crate::say(&format!("street: local interaction with {}", copy.id));
-                }
-                let words = unsafe { hook::last_words(copy.handle) };
-                if let Some(link) = crate::LINK.get() {
-                    if !was_local {
-                        link.tell(&crate::fight::Event::Contact(copy.id, 0));
-                    } else if words != 0 && words != copy.said {
-                        link.tell(&crate::fight::Event::Contact(copy.id, words));
-                    }
-                }
-                copy.said = words;
-                copy.put = None;
-                continue;
-            }
             if copy.fire.is_none_or(|t| t.elapsed() >= FIRE) {
                 copy.fire = Some(Instant::now());
                 unsafe {
@@ -772,19 +936,288 @@ impl Street {
                 }
                 continue;
             }
-            let now = (to.place, to.heading, to.lean);
-            if copy.put.replace(now) == Some(now) {
-                continue;
+            unsafe { put(copy.person, to, &mut copy.put) };
+        }
+    }
+
+    /// The guest's side: the host gives us somebody. Back at once if they are
+    /// not to be had here.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub(crate) unsafe fn lent(&mut self, id: u32, group: u32, health: u8) -> bool {
+        let known = self.people.iter_mut().find(|p| p.id == id);
+        let copy = known.filter(|p| p.ready && !p.fell && !p.dead);
+        let Some(copy) = copy.filter(|p| unsafe {
+            !p.person.is_null() && !hook::dead(p.person) && hook::vehicle_of(p.own).is_null()
+        }) else {
+            return false;
+        };
+        let now = Instant::now();
+        let new = Mood {
+            calm: now,
+            looked: now,
+        };
+        if copy.ours.replace(new).is_some() {
+            return true;
+        }
+        unsafe {
+            hook::release_copy(copy.handle);
+            hook::available(copy.handle);
+            if group != 0 {
+                hook::set_group(copy.handle, group);
             }
-            let from = place_of(&unsafe { hook::matrix(copy.person) });
-            let far = flat(from, to.place) >= 20.0 || (from[2] - to.place[2]).abs() >= 20.0;
-            unsafe {
-                hook::place(copy.person, to.place, to.heading, far);
-                if let Some(lean) = to.lean {
-                    hook::lay(copy.person, to.place, lean);
-                }
+            if health < u8::MAX {
+                hook::set_health(copy.person, copy.handle, health);
+            }
+            copy.said = hook::last_words(copy.handle);
+            // Whoever was on their way goes on.
+            if copy.rest.is_some_and(|(_, t)| t.elapsed() < RESTS)
+                && let Some((_, heading, _)) = copy.put
+            {
+                hook::wander(copy.handle, heading);
             }
         }
+        copy.put = None;
+        true
+    }
+
+    /// The host has them again.
+    pub(crate) fn returned(&mut self, id: u32) {
+        if let Some(copy) = self.people.iter_mut().find(|p| p.id == id && !p.fell) {
+            copy.ours = None;
+            copy.ready = false;
+            copy.available = false;
+            copy.put = None;
+        }
+    }
+
+    /// What the host is to show of those who are ours, if it is time.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub unsafe fn tell_ours(&mut self, here: [f32; 3]) -> Option<Vec<Raw>> {
+        let some = self.people.iter().any(|p| p.ours.is_some());
+        if !some || self.told.is_some_and(|t| t.elapsed() < EVERY) {
+            return None;
+        }
+        self.told = Some(Instant::now());
+        let ours = self.people.iter().filter(|p| p.ours.is_some());
+        let raw = ours.filter_map(|p| unsafe {
+            let away = flat(place_of(&hook::matrix(p.person)), here);
+            seen(p.id, p.person, away, None)
+        });
+        Some(raw.collect())
+    }
+
+    /// The host's side: whether the guest's game has them.
+    pub(crate) fn is_lent(&self, id: u32) -> bool {
+        self.lent.contains_key(&id)
+    }
+
+    pub fn lends(&self) -> bool {
+        !self.lent.is_empty()
+    }
+
+    /// Gives somebody to the guest's game, if it can have them: `asked` for
+    /// by the guest, or only because they are close.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub(crate) unsafe fn lend(
+        &mut self,
+        link: &crate::link::Link,
+        id: u32,
+        asked: bool,
+        not: &[usize],
+    ) -> bool {
+        if self.is_lent(id) {
+            return true;
+        }
+        self.back.retain(|_, until| *until > Instant::now());
+        self.refused_people.retain(|_, t| t.elapsed() < STAYS);
+        let known = self.refused_people.contains_key(&id);
+        if self.lent.len() >= MOST_LENT || self.back.contains_key(&id) || known && !asked {
+            return false;
+        }
+        unsafe {
+            let person = hook::by_number(id);
+            if person.is_null()
+                || not.contains(&(person as usize))
+                || hook::is_player(id)
+                || hook::dead(person)
+                || !hook::vehicle_of(part_number(person)).is_null()
+                || person == hook::focused_person()
+                || person == hook::aimed_person()
+            {
+                return false;
+            }
+            let Some(handle) = hook::spare_handle(person) else {
+                return false;
+            };
+            let how = hook::manner(handle);
+            let why = if how.kept || !hook::by_chance(person) {
+                "a script has them"
+            } else if !how.human {
+                "no human"
+            } else if how.gun {
+                "a gun in the hand"
+            } else if POLICE.contains(&how.group) {
+                "police"
+            } else if hook::upset(handle) {
+                "fights or flees"
+            } else if !asked && how.busy {
+                "busy"
+            } else if !asked && how.armed {
+                "armed"
+            } else {
+                ""
+            };
+            if !why.is_empty() {
+                if asked && !known {
+                    let group = how.group;
+                    crate::say(&format!(
+                        "street: {id} stays with us: {why}, group {group:x}"
+                    ));
+                }
+                // Looked at again after a while, or when asked for.
+                self.refused_people.insert(id, Instant::now());
+                return false;
+            }
+            let health = hook::health(person);
+            hook::mirror_body(handle);
+            hook::stand_still(handle);
+            link.tell(&crate::fight::Event::Lend(id, how.group, health));
+            let by = if asked { "asked for" } else { "close" };
+            let group = how.group;
+            crate::say(&format!(
+                "street: the friend's game has {id} now, {by}, group {group:x}"
+            ));
+            self.lent.insert(
+                id,
+                Loan {
+                    heard: Instant::now(),
+                    health,
+                    put: None,
+                },
+            );
+        }
+        true
+    }
+
+    /// The guest does not have them any more.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub(crate) unsafe fn end_loan(&mut self, id: u32, health: Option<u8>) {
+        let Some(loan) = self.lent.remove(&id) else {
+            return;
+        };
+        let not_there = health == Some(u8::MAX) && loan.put.is_none();
+        let stays = if not_there { STAYS_ON } else { STAYS };
+        self.back.insert(id, Instant::now() + stays);
+        unsafe {
+            let person = hook::by_number(id);
+            if person.is_null() || hook::dead(person) {
+                return;
+            }
+            let handle = hook::handle(person);
+            hook::release_copy(handle);
+            if let Some(health) = health.filter(|h| *h != 0 && *h < loan.health) {
+                hook::set_health(person, handle, health);
+            }
+            if let Some((_, heading, _)) = loan.put {
+                hook::wander(handle, heading);
+            }
+        }
+    }
+
+    /// The host's side, one frame: whom the guest's game has does here what
+    /// they do there, and whoever is closer to the guest goes over.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub unsafe fn share(
+        &mut self,
+        link: &crate::link::Link,
+        people: &[Shown],
+        who: &Players,
+    ) -> Poses {
+        let mut over = Vec::new();
+        let mut poses = Vec::new();
+        // Whom our own player turns to comes back, unless the friend has them
+        // at gunpoint.
+        let wants = if self.lent.is_empty() {
+            [std::ptr::null(); 2]
+        } else {
+            unsafe { [hook::focused_person(), hook::aimed_person()] }
+        };
+        for (id, loan) in &mut self.lent {
+            unsafe {
+                let person = hook::by_number(*id);
+                if person.is_null() || !who.live {
+                    over.push(*id);
+                    continue;
+                }
+                let own = part_number(person);
+                let to = people.iter().find(|p| p.id == *id && !p.dead);
+                if to.is_some() {
+                    loan.heard = Instant::now();
+                }
+                let hurt = hook::dead(person) || hook::health(person) < loan.health;
+                let wanted = wants.contains(&person) && who.aim != Some(*id);
+                if hurt || wanted || loan.heard.elapsed() >= LOST {
+                    over.push(*id);
+                    continue;
+                }
+                let Some(to) = to else { continue };
+                if to.burning {
+                    hook::set_burning(hook::handle(person), true);
+                    over.push(*id);
+                    continue;
+                }
+                put(person, to, &mut loan.put);
+                poses.push((own, to.joints.clone()));
+            }
+        }
+        for id in over {
+            unsafe {
+                let person = hook::by_number(id);
+                let health = if person.is_null() {
+                    0
+                } else {
+                    hook::health(person)
+                };
+                link.tell(&crate::fight::Event::Back(id, health));
+                self.end_loan(id, None);
+            }
+        }
+        if let Some(friend) = who.friend.filter(|_| who.live && !who.mission)
+            && self.shared.is_none_or(|t| t.elapsed() >= SHARE)
+        {
+            self.shared = Some(Instant::now());
+            let mut near: Vec<(f32, u32)> = unsafe { hook::everyone(PEOPLE) }
+                .into_iter()
+                .filter(|p| !self.is_lent(p.0))
+                .filter_map(|(id, person)| {
+                    let place = place_of(&unsafe { hook::matrix(person) });
+                    let away = crate::skeleton::apart(friend, place);
+                    let ours = who
+                        .here
+                        .map_or(f32::INFINITY, |h| crate::skeleton::apart(h, place));
+                    (away < CLOSE && away + CLOSER < ours).then_some((away, id))
+                })
+                .collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut gone = 0;
+            for (_, id) in near {
+                if gone == SHARES {
+                    break;
+                }
+                gone += usize::from(unsafe { self.lend(link, id, false, &who.not) });
+            }
+        }
+        poses
     }
 
     unsafe fn dress(&mut self, people: &[&Shown]) {

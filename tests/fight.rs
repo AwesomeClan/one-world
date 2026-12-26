@@ -33,6 +33,7 @@ fn front(host: bool) -> Front {
         copies: copies.clone().collect(),
         numbers: copies.map(|_| (COPY, 77)).collect(),
         live: !host,
+        ..Front::default()
     }
 }
 

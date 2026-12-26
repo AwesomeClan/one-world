@@ -1679,7 +1679,7 @@ extern "system" fn collision(call: *const *const u64) {
 static DEAD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static HEALTHS: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
 static HURTS: Mutex<Vec<Harm>> = Mutex::new(Vec::new());
-static OWN_HITS: Mutex<Vec<(usize, u8, f32)>> = Mutex::new(Vec::new());
+static OWN_HITS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static OWN_SHOTS: AtomicU32 = AtomicU32::new(0);
 static OWN_BLASTS: AtomicU32 = AtomicU32::new(0);
 static EXPLODED: Mutex<Vec<(u64, f32, f32)>> = Mutex::new(Vec::new());
@@ -1747,19 +1747,12 @@ extern "system" fn hurt(
 extern "system" fn hit_bone(out: *mut u32, place: u64) {
     unsafe { out.write(place as u32) }
 }
-/// The rest of the hit function: whether the hit was refused before.
-extern "system" fn own_hit(
-    sum: *const u8,
-    victim: usize,
-    result: *const u8,
-    _: u64,
-    away: f32,
-    _: usize,
-    _: usize,
-) {
-    assert!(!sum.is_null());
-    let refused = unsafe { result.add(8).read() };
-    OWN_HITS.lock().unwrap().push((victim, refused, away));
+/// The rest of the hit function: only what is not refused gets there.
+extern "system" fn own_hit(sum: *const u8, result: *const u8) -> u8 {
+    assert!(!result.is_null());
+    let victim = unsafe { sum.add(0x20).cast::<usize>().read() };
+    OWN_HITS.lock().unwrap().push(victim);
+    1
 }
 extern "system" fn own_shot(_: usize, _: usize) {
     OWN_SHOTS.fetch_add(1, SeqCst);
@@ -2885,8 +2878,8 @@ fn the_friend_goes_along() {
             nothing as *const () as usize,
         ),
         (
-            0x1F9_ED70 + 9,
-            &[0x48, 0x81, 0xC4, 0x88, 0, 0, 0, 0x5F, 0x5E],
+            0x172_B5C0 + 6,
+            &[0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F],
             own_hit as *const () as usize,
         ),
         (
@@ -3560,6 +3553,7 @@ fn the_friend_goes_along() {
                 turns: 0,
                 yours: false,
                 away: false,
+                gun: None,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -3593,6 +3587,7 @@ fn the_friend_goes_along() {
                 turns,
                 yours: false,
                 away,
+                gun: None,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -4779,19 +4774,28 @@ fn the_friend_goes_along() {
     friend.shots();
     let still = |frames: usize| (0..frames).for_each(|_| street(112.0, 0.4, None));
     let hits = |victim: *mut u8, attacker: u32| {
-        let (sum, result) = (zeroed(0x100), zeroed(0x20));
+        let (sum, result) = (zeroed(0x100), zeroed(0x80));
         unsafe {
+            put(sum, 0x10, 9u64);
+            put(sum, 0x20, victim);
             put(sum, 0x60, attacker);
             put(sum, 0x68, 0x55u64);
             put(sum, 0x70, 40.0f32);
             put(sum, 0x7C, 0xABCu32);
         }
-        type HitFn = extern "system" fn(*const u8, *mut u8, *mut u8, u64, f32, usize, usize);
-        let hit: HitFn = unsafe { std::mem::transmute(game + 0x1F9_ED70) };
-        hit(sum, victim, result, 9, 12.5, 0, 0);
-        let (who, refused, away) = OWN_HITS.lock().unwrap().pop().expect("the game's own");
-        assert_eq!((who, away), (victim as usize, 12.5));
-        refused == 1
+        type HitFn = extern "system" fn(*mut u8, *mut u8) -> u8;
+        let hit: HitFn = unsafe { std::mem::transmute(game + 0x172_B5C0) };
+        let counts = hit(sum, result) == 1;
+        let marks = unsafe { (result.add(8).read() & 1, sum.add(0x58).read() & 1) };
+        assert_eq!(marks, if counts { (0, 0) } else { (1, 1) });
+        let went_on = OWN_HITS.lock().unwrap().pop();
+        assert_eq!(went_on, counts.then_some(victim as usize));
+        // One that was worked out before is not told again.
+        if !counts {
+            hit(sum, result);
+            assert_eq!(OWN_HITS.lock().unwrap().pop(), Some(victim as usize));
+        }
+        !counts
     };
     let nobody = 0x1_FFFF;
     assert!(hits(walker.entity, person_number(10)));
@@ -5814,6 +5818,7 @@ fn the_friend_goes_along() {
             theirs: None,
             cars: Vec::new(),
             copies: Vec::new(),
+            ours_now: Vec::new(),
             car_copies: Vec::new(),
             told: Vec::new(),
         };
@@ -5880,6 +5885,7 @@ fn the_friend_goes_along() {
         theirs: None,
         cars: vec![(van_id, [van.entity as u64, 1], van.entity)],
         copies: Vec::new(),
+        ours_now: Vec::new(),
         car_copies: Vec::new(),
         told: Vec::new(),
     };
@@ -5922,6 +5928,7 @@ fn the_friend_goes_along() {
         theirs: None,
         cars: vec![(van_id, [van.entity as u64, 1], van.entity)],
         copies: Vec::new(),
+        ours_now: Vec::new(),
         car_copies: Vec::new(),
         told: Vec::new(),
     };
@@ -5957,6 +5964,7 @@ fn the_friend_goes_along() {
             theirs: Some(van_id),
             cars: Vec::new(),
             copies: Vec::new(),
+            ours_now: Vec::new(),
             car_copies: Vec::new(),
             told: vec![(van_id, Hurt::default(), lamps)],
         };
@@ -6023,6 +6031,7 @@ fn the_friend_goes_along() {
             theirs: None,
             cars: Vec::new(),
             copies: Vec::new(),
+            ours_now: Vec::new(),
             car_copies: Vec::new(),
             told: Vec::new(),
         };

@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 pub const NOBODY: u32 = 0;
 pub const MINE: u32 = 1;
 pub const YOURS: u32 = 2;
+/// The attacker of a hit that is only written down here.
+pub const KEPT: u32 = 3;
 
 const MOST_PLACE: f32 = 30_000.0;
 /// More than any weapon does at once.
@@ -191,6 +193,16 @@ pub enum Event {
     Worn(Worn),
     /// Out of this car: whoever sends it takes the wheel.
     Take(u32),
+    /// The host's game: this person is run by the guest's for now. With whom
+    /// they are, and how well.
+    Lend(u32, u32, u8),
+    /// Whoever says so has them no more, or wants them back; how well.
+    Back(u32, u8),
+    /// Somebody the guest's game had died there: by which weapon, where it hit
+    /// and what the game says of the hit, 0 for not by the guest.
+    Died(u32, u32, u32, u64),
+    /// The weapon that lay there under this number of theirs is ours now.
+    Picked(u32),
     /// We are on the way into this car of theirs, to this seat; `garage::NOT`
     /// for no longer.
     Enter(u32, i8),
@@ -430,6 +442,28 @@ impl Event {
                 out.extend(car.to_le_bytes());
                 out.push(*seat as u8);
             }
+            Event::Lend(id, group, health) => {
+                out.push(37);
+                out.extend(id.to_le_bytes());
+                out.extend(group.to_le_bytes());
+                out.push(*health);
+            }
+            Event::Back(id, health) => {
+                out.push(38);
+                out.extend(id.to_le_bytes());
+                out.push(*health);
+            }
+            Event::Died(id, weapon, bone, flags) => {
+                out.push(39);
+                for v in [id, weapon, bone] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(flags.to_le_bytes());
+            }
+            Event::Picked(id) => {
+                out.push(36);
+                out.extend(id.to_le_bytes());
+            }
             Event::Take(car) => {
                 out.push(29);
                 out.extend(car.to_le_bytes());
@@ -625,6 +659,22 @@ impl Event {
                 let off = (0..count).map(one).collect::<Option<Off>>()?;
                 (car != 0 && (anew || count > 0)).then_some(Event::Shed(car, anew, off))
             }
+            37 => {
+                let [id, group] = r.words()?;
+                let health = r.byte()?;
+                crate::crowd::is_person(id).then_some(Event::Lend(id, group, health))
+            }
+            38 => {
+                let [id] = r.words()?;
+                let health = r.byte()?;
+                crate::crowd::is_person(id).then_some(Event::Back(id, health))
+            }
+            39 => {
+                let [id, weapon, bone] = r.words()?;
+                let flags = u64::from_le_bytes(r.take()?);
+                crate::crowd::is_person(id).then_some(Event::Died(id, weapon, bone, flags))
+            }
+            36 => Some(Event::Picked(u32::from_le_bytes(r.take()?))),
             29 => Some(Event::Take(u32::from_le_bytes(r.take()?))),
             28 => {
                 let long = usize::from(u16::from_le_bytes(r.take()?));
@@ -946,6 +996,10 @@ pub struct Front {
     pub numbers: HashMap<u32, u32>,
     /// The street is the host's now.
     pub live: bool,
+    /// Those of the host's whom this game runs for now, in memory and by this
+    /// game's own number, with the host's number.
+    pub lent: HashMap<usize, u32>,
+    pub lent_numbers: HashMap<u32, u32>,
 }
 
 /// A hit on a pane of glass: where the pane is, what kind of hit the game says
@@ -978,6 +1032,8 @@ pub struct Blood {
 pub enum Verdict {
     Pass,
     Refuse,
+    /// It counts here, by us on somebody the host will want to know about.
+    Keep(u32),
     /// Not here: the other side's game decides.
     Tell {
         victim: u32,
@@ -999,7 +1055,21 @@ impl Front {
         let by_me = !nobody && (self.is(self.me, attacker) || self.is(self.car, attacker));
         let by_friend =
             !nobody && (self.is(self.friend, attacker) || self.is(self.friend_car, attacker));
+        if let Some(id) = self.lent.get(&victim) {
+            return match (by_me, by_friend) {
+                (true, _) => Verdict::Keep(*id),
+                // Only shown: the host's game has the real one.
+                (_, true) => Verdict::Refuse,
+                _ => Verdict::Pass,
+            };
+        }
         if victim != 0 && victim == self.friend.0 {
+            if let Some(id) = self.lent_numbers.get(&attacker) {
+                return Verdict::Tell {
+                    victim: YOURS,
+                    attacker: *id,
+                };
+            }
             // The guest's game knows no better than the host's own word.
             let told = self.host && !by_me && (blast || !nobody && !by_friend);
             return match told {

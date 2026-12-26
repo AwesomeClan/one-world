@@ -653,6 +653,8 @@ enum Step {
     World(Act),
     /// The host's street.
     Street(Vec<crowd::ShownCar>, Vec<crowd::Shown>, Scene),
+    /// The host's side: those of its people whom the guest's game has.
+    Share(Vec<crowd::Shown>, street::Players),
     /// The friend's things.
     Things(Vec<Thing>),
     /// Clothes: us, and the friend's body, whether it was made for them, and
@@ -709,9 +711,9 @@ impl Step {
                 }
                 Step::Battle(mut scene) => {
                     scene.cars = their_cars();
-                    (scene.copies, scene.car_copies) = with_street(|s| {
+                    (scene.copies, scene.car_copies, scene.ours_now) = with_street(|s| {
                         s.refresh();
-                        (s.copies(), s.car_copies())
+                        (s.copies(), s.car_copies(), s.ours())
                     });
                     if let Some(link) = LINK.get() {
                         with_battle(|b| b.step(link, &scene));
@@ -742,13 +744,11 @@ impl Step {
                     Act::Stars(to) => hook::set_stars(to),
                 },
                 Step::Street(cars, people, scene) => {
-                    let poses = with_street(|s| s.show(&cars, &people, &scene));
-                    let mut guard = state();
-                    let st = guard.get_or_insert_default();
-                    st.street
-                        .retain(|id, _| poses.iter().any(|(own, _)| own == id));
-                    for (own, joints) in poses {
-                        st.street.entry(own).or_default().joints = joints;
+                    pose_street(with_street(|s| s.show(&cars, &people, &scene)));
+                }
+                Step::Share(people, who) => {
+                    if let Some(link) = LINK.get() {
+                        pose_street(with_street(|s| s.share(link, &people, &who)));
                     }
                 }
                 Step::Things(things) => with_props(|p| p.show(&things)),
@@ -763,6 +763,17 @@ impl Step {
                 }
             }
         }
+    }
+}
+
+/// Who of the street is to be shown in a pose of the other game's.
+fn pose_street(poses: street::Poses) {
+    let mut guard = state();
+    let st = guard.get_or_insert_default();
+    st.street
+        .retain(|id, _| poses.iter().any(|(own, _)| own == id));
+    for (own, joints) in poses {
+        st.street.entry(own).or_default().joints = joints;
     }
 }
 
@@ -792,6 +803,11 @@ fn waited(since: &mut Option<Instant>) -> bool {
 static GARAGE: Mutex<Option<Garage>> = Mutex::new(None);
 static WARDROBE: Mutex<Option<Wardrobe>> = Mutex::new(None);
 static PROPS: Mutex<Option<props::Props>> = Mutex::new(None);
+
+/// The friend picked up what we had lying around.
+fn picked(id: u32) {
+    with_props(|p| unsafe { p.picked(id) });
+}
 
 fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
     let mut props = PROPS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -894,6 +910,7 @@ fn gun_of(who: &crowd::Shown) -> Option<Thing> {
         turns: 0,
         yours: false,
         away: false,
+        gun: None,
     })
 }
 
@@ -1165,6 +1182,9 @@ unsafe fn next_steps() -> Vec<Step> {
         }
         let before = state().get_or_insert_default().target.take();
         steps.extend(before.into_iter().flat_map(|t| unsafe { release(&t) }));
+        if with_street(|s| s.lends()) {
+            steps.push(Step::Share(Vec::new(), street::Players::default()));
+        }
         if with_street(|s| !s.is_empty()) {
             let facts = unsafe { hook::facts() };
             let [me, body] = [facts.me, facts.person].map(|p| unsafe { someone(p as _) });
@@ -1315,8 +1335,26 @@ unsafe fn next_steps() -> Vec<Step> {
             };
             steps.push(Step::Street(shown_cars, people, scene));
         }
+        if let (Some(here), Some(link)) = (here, LINK.get())
+            && let Some(ours) = with_street(|s| unsafe { s.tell_ours(here) })
+        {
+            link.send_street(Vec::new(), ours);
+        }
     } else if let (Some(friend), Some(link)) = (&friend, LINK.get()) {
         unsafe { tell_street(link, me, body, [cars.ours, cars.theirs], friend) };
+        let people = link.street(|place| flat(place, friend.place) <= SMOOTH);
+        let here = me.map(|m| unsafe { place_of(m.person) });
+        let who = street::Players {
+            friend: (friend.car.is_none() && friend.health != 0).then_some(friend.place),
+            here,
+            aim: friend.aim,
+            not: [me, body, real].map(|p| p.map_or(0, |p| p.person as usize)),
+            mission,
+            live: here.is_none_or(|h| flat(h, friend.place) <= STREET_ENDS),
+        };
+        steps.push(Step::Share(people.map_or(Vec::new(), |p| p.1), who));
+    } else if with_street(|s| s.lends()) {
+        steps.push(Step::Share(Vec::new(), street::Players::default()));
     }
 
     let black = (filmed.is_some() || mission) && unsafe { hook::dark() };
@@ -1428,6 +1466,7 @@ unsafe fn next_steps() -> Vec<Step> {
         theirs: friend.as_ref().and_then(|f| f.car).map(|c| c.id),
         cars: Vec::new(),
         copies: Vec::new(),
+        ours_now: Vec::new(),
         car_copies: Vec::new(),
         told,
     };

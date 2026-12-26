@@ -6,13 +6,15 @@ use crate::car::{self, Car, Lamps, Look, MOST_WHEELS, Matrix, PRESET, Slip};
 use crate::cash::{Account, Change, Stack};
 use crate::doors::{MOST as MOST_DOORS, Order};
 use crate::effect::View;
-use crate::fight::{Blast, Blood, Front, Glass, Hit, Hurt, NOBODY, Shot, Song, Track, Verdict};
+use crate::fight::{
+    Blast, Blood, Front, Glass, Hit, Hurt, KEPT, NOBODY, Shot, Song, Track, Verdict,
+};
 use crate::garage::Someone;
 use crate::lights::{Held, Light};
 use crate::map;
 use crate::marks::{MOST_CHANGES, Mark};
 use crate::skeleton::{apart, metres};
-use crate::wire::{Clothes, MOST_MARKS, MOST_WORN, Thing};
+use crate::wire::{Clothes, GUN_PARTS, Gun, MOST_MARKS, MOST_WORN, Thing};
 use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -218,6 +220,11 @@ const OBJECT_BY: usize = 0x133_BBD0;
 const OBJECT_ORDER: usize = 0x86_E840;
 const OBJECT_SEND: usize = 0x127_6FA0;
 const OBJECT_ROOM: usize = 0x509_CE30;
+/// `fn(wish, script, done, failed) -> number`: a weapon or another item that
+/// lies in the world for whoever takes it, -1 for none.
+const WORLD_ITEM: usize = 0x4AB_7600;
+/// `fn(object, 5)`: it stays until it is taken away.
+const KEEP_OBJECT: usize = 0x121_5FE0;
 /// `fn(thing) -> task` of one that somebody can pick up; the task has a pointer
 /// to the way it is carried, which has its name.
 const CARRY_TASK: usize = 0xB0_7760;
@@ -291,10 +298,11 @@ const FEW_CARS: usize = 0x4A9_2990;
 const FEW_DRIVERS: usize = 0x4A9_0FD0;
 const FEW_PARKED: usize = 0x4A9_08C0;
 
-/// Every hit on a person goes through here, whoever or whatever did it, and
-/// how much of its beginning has to go elsewhere for the jump.
-const HIT: usize = 0x1F9_ED70;
-const HIT_BEGIN: usize = 9;
+/// Works out what a hit on a person does, whoever or whatever did it, and how
+/// much of its beginning has to go elsewhere for the jump. Falls, cars and
+/// scripts get here one way, and bullets and fists another.
+const HIT: usize = 0x172_B5C0;
+const HIT_BEGIN: usize = 6;
 /// Every bullet that a person or a car fires.
 const SHOT: usize = 0x141_7D80;
 const SHOT_BEGIN: usize = 8;
@@ -326,6 +334,28 @@ const LIFE: usize = 0x4E2_3940;
 const SET_HEALTH: usize = 0x3C1_3BE0;
 const REVIVE: usize = 0x4BD_5680;
 const CAN_FALL: usize = 0x4BD_83B0;
+/// What scripts ask about somebody, `person` first: `IS_ENTITY_A_MISSION_ENTITY`,
+/// `GET_BEST_PED_WEAPON(.., 0, 1)`, `IS_PED_ARMED(.., 4)`, a gun in the hand,
+/// `IS_PED_USING_ANY_SCENARIO(.., 0)`, `IS_PED_HUMAN`,
+/// `_IS_PED_IN_ANY_CONVERSATION(.., 0)` and `GET_PED_RELATIONSHIP_GROUP_HASH`.
+const OF_MISSION: usize = 0x3C0_D820;
+const BEST_WEAPON: usize = 0x4A8_21A0;
+const ARMED: usize = 0x4A8_9230;
+const IN_SCENARIO: usize = 0x445_FC30;
+const IS_HUMAN: usize = 0x4BD_0A10;
+const IN_CONVERSATION: usize = 0x4BF_5E10;
+const LIKES_AS: usize = 0x4BC_D6A0;
+/// `SET_PED_RELATIONSHIP_GROUP_HASH(person, group)` and
+/// `TASK_WANDER_STANDARD(person, heading, 0)`.
+const SET_GROUP: usize = 0x4BD_A5D0;
+const WANDER: usize = 0x44C_A780;
+/// The weapon of those who have none.
+const FISTS: u32 = 0x5595_784F;
+/// `IS_PED_IN_COMBAT(person, with whom)`, `IS_PED_FLEEING(person)` and
+/// `IS_PED_IN_MELEE_COMBAT(person)`.
+const IN_COMBAT: usize = 0x3CD_46A0;
+const FLEES: usize = 0x4BD_05E0;
+const IN_FIST_FIGHT: usize = 0x4BD_0AF0;
 /// Body, engine and tank of a car, from 0 to 1.
 const CAR_HEALTH: [usize; 3] = [0x4A8_6150, 0x4A8_65D0, 0x4A8_7020];
 const SET_CAR_HEALTH: [usize; 3] = [0x4A9_1FD0, 0x4A9_3100, 0x4A9_4170];
@@ -674,7 +704,105 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 323] = [
+const EXPECTED: [(usize, &[u8]); 337] = [
+    (
+        OF_MISSION,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3c, 0x48,
+        ],
+    ),
+    (
+        WANDER,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3b, 0x48,
+        ],
+    ),
+    (
+        BEST_WEAPON,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
+            0x78, 0x68,
+        ],
+    ),
+    (
+        ARMED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5c, 0x48,
+        ],
+    ),
+    (
+        IN_SCENARIO,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5f, 0x48,
+        ],
+    ),
+    (
+        IS_HUMAN,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3c, 0x48,
+        ],
+    ),
+    (
+        IN_CONVERSATION,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5f, 0x48,
+        ],
+    ),
+    (
+        LIKES_AS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3b, 0x48,
+        ],
+    ),
+    (
+        SET_GROUP,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        WORLD_ITEM,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0xa8,
+        ],
+    ),
+    (
+        KEEP_OBJECT,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x99, 0xb4, 0x00, 0x00, 0x00, 0x89,
+            0xd6, 0x8b,
+        ],
+    ),
+    (
+        IN_COMBAT,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x66,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        FLEES,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        IN_FIST_FIGHT,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
     (
         FIT_SHAPE,
         &[
@@ -2003,8 +2131,8 @@ const EXPECTED: [(usize, &[u8]); 323] = [
     (
         HIT,
         &[
-            0x56, 0x57, 0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x48, 0x89, 0xcf, 0x48, 0x8b,
-            0x8c, 0x24,
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x38,
         ],
     ),
     (
@@ -3718,6 +3846,59 @@ pub(crate) unsafe fn face_guest([a, b]: Handle, [x, y]: Handle) {
         call(0x44C87F0, &mut [a, b, x, y, 1600, 0, 0]);
     }
 }
+/// They fight or run away, and nobody is to talk them out of it.
+pub(crate) unsafe fn upset([a, b]: Handle) -> bool {
+    unsafe {
+        call(IN_COMBAT, &mut [a, b, 0, 0]) & 0xFF != 0
+            || call(FLEES, &mut [a, b]) & 0xFF != 0
+            || call(IN_FIST_FIGHT, &mut [a, b]) & 0xFF != 0
+    }
+}
+/// What somebody of the street is up to, for whoever wants to have them.
+pub(crate) struct Manner {
+    /// A script holds on to them.
+    pub kept: bool,
+    pub human: bool,
+    /// They sit, lean, work or talk to somebody.
+    pub busy: bool,
+    /// A gun in the hand, and any weapon at all.
+    pub gun: bool,
+    pub armed: bool,
+    /// Whom they are with, for who likes whom.
+    pub group: u32,
+}
+
+/// # Safety
+/// A living person during the script step.
+pub(crate) unsafe fn manner([a, b]: Handle) -> Manner {
+    let is = |at: usize, args: &mut [u64]| unsafe { call(at, args) } & 0xFF != 0;
+    let best = unsafe { call(BEST_WEAPON, &mut [a, b, 0, 1]) } as u32;
+    Manner {
+        kept: is(OF_MISSION, &mut [a, b]),
+        human: is(IS_HUMAN, &mut [a, b]),
+        busy: is(IN_SCENARIO, &mut [a, b, 0]) || is(IN_CONVERSATION, &mut [a, b, 0]),
+        gun: is(ARMED, &mut [a, b, 4]),
+        armed: best != 0 && best != FISTS,
+        group: unsafe { group([a, b]) },
+    }
+}
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn group([a, b]: Handle) -> u32 {
+    unsafe { call(LIKES_AS, &mut [a, b]) as u32 }
+}
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn set_group([a, b]: Handle, to: u32) {
+    unsafe { call(SET_GROUP, &mut [a, b, to.into()]) };
+}
+/// They walk on, this way at first.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn wander([a, b]: Handle, heading: f32) {
+    unsafe { call(WANDER, &mut [a, b, heading.to_bits().into(), 0]) };
+}
 pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
     unsafe { call(0x4BD0D20, &mut [a, b]) != 0 }
 }
@@ -3727,7 +3908,8 @@ pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
 pub(crate) unsafe fn focused_person() -> *const u8 {
     let mut target = [0u64; 4];
     unsafe {
-        if call(0x4501370, &mut [0, target.as_mut_ptr() as u64, 0, 0]) != 0 {
+        // The last one: also whom they hold right now.
+        if call(0x4501370, &mut [0, target.as_mut_ptr() as u64, 0, 1]) != 0 {
             return person([target[0], target[1]]);
         }
     }
@@ -4460,6 +4642,143 @@ pub unsafe fn order_object(thing: &Thing) -> bool {
             &Nothing([0; 32]),
         );
         sent != -1
+    }
+}
+
+static MADE_GUNS: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
+
+/// Weapons that came since the last time, with the numbers from `order_gun`.
+pub fn made_guns() -> Vec<(u32, Handle)> {
+    std::mem::take(&mut *MADE_GUNS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+unsafe extern "system" fn gun_made(number: *const u32, _: u32, object: *const u8) {
+    if number.is_null() || object.is_null() {
+        return;
+    }
+    let mut handle = [0u64; 2];
+    unsafe {
+        game::<unsafe extern "system" fn(*const u8, *mut Handle, u32)>(HANDLE)(
+            object,
+            &mut handle,
+            2,
+        );
+        game::<unsafe extern "system" fn(*const u8, u32)>(KEEP_OBJECT)(object, 5);
+        MADE_GUNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((number.read(), handle));
+    }
+}
+
+/// Has the game put a weapon there that anybody can pick up. It comes some
+/// frames later. Parts this game does not know are left out by it.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn order_gun(id: u32, [x, y, z]: [f32; 3], gun: &Gun) -> bool {
+    /// As the game keeps a function with something of its own.
+    #[repr(C, align(16))]
+    struct Kept {
+        own: [u32; 20],
+        call: *const c_void,
+        copy: unsafe extern "system" fn(*mut u32, *const u32),
+        end: unsafe extern "system" fn(*mut u32),
+    }
+    #[repr(C, align(16))]
+    struct Wish([u32; 36]);
+    #[repr(C, align(16))]
+    struct Parts([u32; 10 + GUN_PARTS]);
+    type Make = unsafe extern "system" fn(*const Wish, u32, *mut Kept, *mut Kept) -> i32;
+    let mut parts = Parts([0; 10 + GUN_PARTS]);
+    let some = gun.parts.iter().filter(|p| **p != 0);
+    let mut count = 0;
+    for part in some {
+        parts.0[10 + count] = *part;
+        count += 1;
+    }
+    // How many there are, and how many bytes from one to the next.
+    (parts.0[2], parts.0[4]) = (count as u32, 4);
+    let list = &raw const parts as u64;
+    let mut wish = Wish([0; 36]);
+    let set = [
+        (0x18, gun.kind),
+        (0x20, list as u32),
+        (0x24, (list >> 32) as u32),
+        (0x40, x.to_bits()),
+        (0x44, y.to_bits()),
+        (0x48, z.to_bits()),
+        (0x7C, gun.loaded.into()),
+        (0x80, 1),
+    ];
+    set.iter().for_each(|(at, value)| wish.0[at / 4] = *value);
+    let kept = |call: *const c_void| {
+        let mut own = [0; 20];
+        own[0] = id;
+        Kept {
+            own,
+            call,
+            copy: later_copy,
+            end: later_end,
+        }
+    };
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<Make>(WORLD_ITEM)(
+            &wish,
+            0,
+            &mut kept(gun_made as *const c_void),
+            &mut kept(car_failed as *const c_void),
+        ) != -1
+    }
+}
+
+/// What a weapon that lies there is made of, `None` for other things.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn as_gun(of: Handle) -> Option<Gun> {
+    const KIND: usize = 0x28;
+    const PARTS: usize = 0x44;
+    const LOADS: usize = 0x328;
+    const LOAD_COUNT: usize = 0x330;
+    const LOAD: usize = 0x338;
+    /// The name of a kind of weapon, and of a part.
+    const NAME: usize = 0x20;
+    unsafe {
+        let thing = object(of);
+        if thing.is_null() {
+            return None;
+        }
+        let _lock = ScriptLock::take();
+        let number = thing.add(0x9C).cast::<u32>().read();
+        let weapon = game::<unsafe extern "system" fn(u32) -> *const u8>(WEAPON)(number);
+        if weapon.is_null() {
+            return None;
+        }
+        let name = |at: usize| {
+            let what = weapon.add(at).cast::<*const u8>().read();
+            if what.is_null() {
+                0
+            } else {
+                what.add(NAME).cast::<u32>().read()
+            }
+        };
+        let mut gun = Gun {
+            kind: name(KIND),
+            ..Gun::default()
+        };
+        let count = weapon.add(PARTS).cast::<u32>().read() as usize;
+        for (i, part) in gun.parts.iter_mut().enumerate().take(count) {
+            *part = name(PARTS + 4 + i * 8);
+        }
+        let loads = weapon.add(LOADS).cast::<*const u8>().read();
+        let load = weapon.add(LOAD).cast::<u32>().read();
+        if !loads.is_null() && load < weapon.add(LOAD_COUNT).cast::<u16>().read().into() {
+            let loaded = loads.add(load as usize * 0x14 + 0xC).cast::<i32>().read();
+            gun.loaded = loaded.clamp(0, i32::from(u16::MAX)) as u16;
+        }
+        (gun.kind != 0).then_some(gun)
     }
 }
 
@@ -6248,76 +6567,106 @@ pub unsafe fn bleed(person: *const u8, blood: &Blood) {
 }
 
 /// In place of `HIT`.
-unsafe extern "system" fn hit(
-    sum: *const u8,
-    victim: *const u8,
-    result: *mut u8,
-    flags: u64,
-    away: f32,
-    place: *const c_void,
-    spot: *const c_void,
-) {
-    type OwnHit = unsafe extern "system" fn(
-        *const u8,
-        *const u8,
-        *mut u8,
-        u64,
-        f32,
-        *const c_void,
-        *const c_void,
-    );
-    if OWN.get() == Own::No && !sum.is_null() && !victim.is_null() && !result.is_null() {
-        let (attacker, amount) = unsafe {
+unsafe extern "system" fn hit(sum: *mut u8, result: *mut u8) -> u8 {
+    // One with the mark was worked out before.
+    let new = OWN.get() == Own::No
+        && !sum.is_null()
+        && !result.is_null()
+        && unsafe { result.add(8).read() } & 1 == 0;
+    let victim = if new {
+        unsafe { sum.add(0x20).cast::<*const u8>().read() }
+    } else {
+        std::ptr::null()
+    };
+    if !victim.is_null() && unsafe { judged(sum, victim) } {
+        unsafe { counts_for_nothing(sum, result) };
+        return 0;
+    }
+    type OwnHit = unsafe extern "system" fn(*mut u8, *mut u8) -> u8;
+    let own = OWN_HIT.load(Ordering::Acquire);
+    unsafe { std::mem::transmute::<usize, OwnHit>(own)(sum, result) }
+}
+
+/// Whether a hit is not to happen here. One the other side decides about is
+/// told to it.
+unsafe fn judged(sum: *const u8, victim: *const u8) -> bool {
+    let (attacker, amount) = unsafe {
+        (
+            sum.add(0x60).cast::<u32>().read(),
+            sum.add(0x70).cast::<f32>().read(),
+        )
+    };
+    let verdict = caught(|c| {
+        let front = c.front.as_ref()?;
+        let blown = !c.fresh.is_empty() && {
+            let at = car::place_of(&unsafe { matrix(victim) });
+            let new = |t: Instant| t.elapsed() < Duration::from_secs(1);
+            c.fresh
+                .iter()
+                .any(|f| new(f.0) && apart(f.1, at) < BLAST_REACH)
+        };
+        Some(front.judge(victim as usize, attacker, blown))
+    });
+    let told = match verdict {
+        Some(Verdict::Tell { victim, attacker }) => Some((victim, attacker)),
+        Some(Verdict::Keep(victim)) => Some((victim, KEPT)),
+        _ => None,
+    };
+    if let Some((victim, attacker)) = told
+        && amount.is_finite()
+        && amount >= 0.0
+    {
+        type Bone = unsafe extern "system" fn(*mut u32, u64);
+        let mut bone = 0u32;
+        // SAFETY: the game asks the same way who was hit where; it checks
+        // the number itself.
+        let (weapon, flags) = unsafe {
+            let at = sum.add(0x68).cast::<u64>().read_unaligned();
+            game::<Bone>(HIT_BONE)(&mut bone, at);
             (
-                sum.add(0x60).cast::<u32>().read(),
-                sum.add(0x70).cast::<f32>().read(),
+                sum.add(0x7C).cast::<u32>().read(),
+                sum.add(0x10).cast::<u64>().read(),
             )
         };
-        let verdict = caught(|c| {
-            let front = c.front.as_ref()?;
-            let blown = !c.fresh.is_empty() && {
-                let at = car::place_of(&unsafe { matrix(victim) });
-                let new = |t: Instant| t.elapsed() < Duration::from_secs(1);
-                c.fresh
-                    .iter()
-                    .any(|f| new(f.0) && apart(f.1, at) < BLAST_REACH)
-            };
-            Some(front.judge(victim as usize, attacker, blown))
+        caught(|c| {
+            if c.hits.len() < MOST_CAUGHT {
+                c.hits.push(Hit {
+                    victim,
+                    attacker,
+                    amount,
+                    weapon,
+                    bone,
+                    flags,
+                });
+            }
         });
-        if let Some(Verdict::Tell { victim, attacker }) = verdict
-            && amount.is_finite()
-            && amount >= 0.0
-        {
-            type Bone = unsafe extern "system" fn(*mut u32, u64);
-            let mut bone = 0u32;
-            // SAFETY: the game asks the same way who was hit where; it checks
-            // the number itself.
-            let weapon = unsafe {
-                let at = sum.add(0x68).cast::<u64>().read_unaligned();
-                game::<Bone>(HIT_BONE)(&mut bone, at);
-                sum.add(0x7C).cast::<u32>().read()
-            };
-            caught(|c| {
-                if c.hits.len() < MOST_CAUGHT {
-                    c.hits.push(Hit {
-                        victim,
-                        attacker,
-                        amount,
-                        weapon,
-                        bone,
-                        flags,
-                    });
-                }
-            });
-        }
-        if verdict.is_some_and(|v| v != Verdict::Pass) {
-            // The game's own mark for a hit that counts for nothing.
-            unsafe { *result.add(8) |= 1 };
-        }
     }
-    let own = OWN_HIT.load(Ordering::Acquire);
+    matches!(verdict, Some(Verdict::Tell { .. } | Verdict::Refuse))
+}
+
+/// What the game itself leaves behind for a hit on somebody nothing can hurt.
+unsafe fn counts_for_nothing(sum: *mut u8, result: *mut u8) {
     unsafe {
-        std::mem::transmute::<usize, OwnHit>(own)(sum, victim, result, flags, away, place, spot)
+        let none = |at: usize, long: usize| result.add(at).write_bytes(0, long);
+        let one = 1.0f32.to_bits();
+        result.add(8).write(1);
+        *result.add(9) &= 4;
+        none(0xA, 3);
+        *result.add(0xD) &= 0xC0;
+        none(0x10, 0x14);
+        for at in [0x24, 0x28, 0x3C] {
+            result.add(at).cast::<u32>().write_unaligned(one);
+        }
+        none(0x2C, 0x10);
+        none(0x40, 4);
+        result
+            .add(0x48)
+            .cast::<u64>()
+            .write_unaligned(0xFFFF_FFFF_0000_0000);
+        none(0x50, 0xC);
+        none(0x60, 0x1C);
+        // Whoever carries hits out leaves this one alone.
+        *sum.add(0x58) |= 1;
     }
 }
 

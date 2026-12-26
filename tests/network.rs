@@ -131,6 +131,7 @@ fn everything_arrives_as_it_was() {
             turns: 3,
             yours: true,
             away: false,
+            gun: None,
         })
         .collect();
     p.slips = (0..4).map(slip).collect();
@@ -344,6 +345,7 @@ fn things_go_along() {
             turns: 3,
             yours: true,
             away: false,
+            gun: None,
         }];
         p
     };
