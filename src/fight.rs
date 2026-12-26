@@ -3,6 +3,7 @@
 //! that player; whoever moves a car decides about its damage.
 
 use crate::broken::{Broke, Moved};
+use crate::dented::Dent;
 use crate::doors::Order;
 use crate::lights::{self, Held, Light};
 use crate::map::Change;
@@ -180,6 +181,10 @@ pub enum Event {
     Broke(Broke),
     /// Something of the world was pushed and lies still again.
     Moved(Moved),
+    /// Something typed in the chat.
+    Say(String),
+    /// How a car is dented, or a part of it.
+    Dent(u32, Dent),
 }
 
 /// In seconds; some stations play one mix for hours.
@@ -382,6 +387,23 @@ impl Event {
                 all.for_each(|a| out.extend(a.to_le_bytes()));
                 out.extend(told.start.to_le_bytes());
             }
+            Event::Say(text) => {
+                out.push(28);
+                out.extend((text.len() as u16).to_le_bytes());
+                out.extend(text.as_bytes());
+            }
+            Event::Dent(car, dent) => {
+                out.push(27);
+                out.extend(car.to_le_bytes());
+                out.extend(dent.points.to_le_bytes());
+                out.extend(dent.first.to_le_bytes());
+                floats(out, &[dent.step]);
+                out.push(dent.moves.len() as u8);
+                for (on, by) in &dent.moves {
+                    out.push(*on);
+                    out.extend(by.map(|v| v as u8));
+                }
+            }
             Event::Swing(door, open) => {
                 out.push(10);
                 out.extend(door.to_le_bytes());
@@ -525,6 +547,33 @@ impl Event {
                     speed: r.float(trains::FASTEST)?,
                 };
                 (train.kind != 0).then_some(Event::Train(train))
+            }
+            28 => {
+                let long = usize::from(u16::from_le_bytes(r.take()?));
+                if long > crate::chat::MOST_BYTES {
+                    return None;
+                }
+                let (text, rest) = r.0.split_at_checked(long)?;
+                r.0 = rest;
+                let text = std::str::from_utf8(text).ok()?;
+                (crate::chat::clean(text).as_deref() == Some(text))
+                    .then(|| Event::Say(text.to_string()))
+            }
+            27 => {
+                let car = number(r)?;
+                let points = u16::from_le_bytes(r.take()?);
+                let first = u16::from_le_bytes(r.take()?);
+                let step = r.float(1.0)?;
+                let count = r.byte()?;
+                let one = |_| Some((r.byte()?, r.take::<3>()?.map(|v| v as i8)));
+                let moves = (0..count).map(one).collect::<Option<_>>()?;
+                let dent = Dent {
+                    points,
+                    first,
+                    step,
+                    moves,
+                };
+                (car != 0 && dent.is_good()).then_some(Event::Dent(car, dent))
             }
             26 => match (number(r)?, number(r)?) {
                 (0, _) => None,
@@ -956,9 +1005,9 @@ impl Looks {
 
 /// Cars the other side moves, as they are damaged here.
 #[derive(Default)]
-pub struct Dents(HashMap<u32, Dent>);
+pub struct Dents(HashMap<u32, Harm>);
 
-struct Dent {
+struct Harm {
     told: Hurt,
     /// At the last look; `None` right after it was changed.
     own: Option<Hurt>,
@@ -977,7 +1026,7 @@ const ROUNDED: u8 = 2;
 impl Dents {
     /// `ours`: something of this game may have done it.
     pub fn look(&mut self, car: u32, told: Hurt, now: Hurt, ours: bool) -> Mend {
-        let dent = self.0.entry(car).or_insert(Dent {
+        let dent = self.0.entry(car).or_insert(Harm {
             told: now,
             own: Some(now),
         });

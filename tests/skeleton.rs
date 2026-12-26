@@ -1,4 +1,4 @@
-use one_world::skeleton::{Body, Bone, Source, metres, transfer};
+use one_world::skeleton::{Body, Bone, Source, added, metres, transfer};
 
 type V = [f32; 3];
 
@@ -51,6 +51,7 @@ fn bones_are_matched_by_bone_not_by_slot() {
         pose: vec![flat(1.0), flat(2.0)],
         slots: vec![-1, 1, 0],
         base_bones: 3,
+        more: 0,
     };
     let own = [flat(7.0), flat(8.0)];
     let body = Body {
@@ -77,6 +78,33 @@ fn bones_are_matched_by_bone_not_by_slot() {
     );
 }
 
+/// With the same clothes on, a shirt moves as it does in the other game; with
+/// others on, it hangs on the body here.
+#[test]
+fn a_shirt_moves_as_over_there() {
+    let at = |x: f32| bone([0.0; 3], [x, 0.0, 1.0], 1.0);
+    let parents = [-1i16, 0, 1];
+    let own = [at(0.0), at(0.5), at(0.6)];
+    let from = |more: u32| Source {
+        pose: vec![at(1.0), at(1.7), at(1.95)],
+        slots: vec![0, 1, 2],
+        base_bones: 1,
+        more,
+    };
+    let body = Body {
+        pose: &own,
+        slots: &[0, 1, 2],
+        parents: &parents,
+        base_bones: 1,
+    };
+    let same = transfer(&body, &from(added(&parents, 1))).unwrap();
+    assert_eq!((same.taken, same.along), (3, 0));
+    assert_eq!([1, 2].map(|i| same.pose[i][4]), [1.7, 1.95]);
+    let other = transfer(&body, &from(added(&[-1, 0, 0], 1))).unwrap();
+    assert_eq!((other.taken, other.along), (1, 2));
+    assert_eq!([1, 2].map(|i| other.pose[i][4]), [1.5, 1.6]);
+}
+
 /// Bones 0 and 1 are the body, 2 has no matrix, 3 is a hat's on 2 and 4 the
 /// hat's brim on 3. 5 hangs on itself.
 #[test]
@@ -90,6 +118,7 @@ fn clothes_keep_their_place_on_the_body() {
         pose: vec![new_head, own[0]],
         slots: vec![1, 0, -1],
         base_bones: 3,
+        more: 0,
     };
     let slots = [0, 1, -1, 2, 3, 4];
     let body = Body {

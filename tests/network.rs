@@ -63,6 +63,7 @@ fn walker(seconds: f64) -> Player {
                 .map(|i| if i % 9 == 4 { -1 } else { i })
                 .collect(),
             base_bones: bones as usize,
+            more: 0,
         },
         parts: None,
         clothes: Clothes::default(),
@@ -391,8 +392,15 @@ fn a_player_survives_the_trip() {
     let mut p = walker(3.0);
     p.car = Some(car(9, [-1300.0, 1500.0, 2.0], [0.0, 0.0, 0.6, 0.8]));
     p.seat = Some((9, 3));
+    // The last forty are those of a shirt and hair.
+    p.body.base_bones -= 40;
+    p.body.more = 0xABCD_1234;
     let bytes = wire::pack(&p);
     let got = wire::unpack(&bytes).unwrap();
+    assert_eq!(
+        (got.body.base_bones, got.body.slots.len(), got.body.more),
+        (p.body.base_bones, p.body.slots.len(), p.body.more)
+    );
     assert_eq!(
         (got.place, got.heading, got.car, got.seat),
         (p.place, p.heading, p.car, p.seat)
@@ -574,13 +582,14 @@ fn jumps_and_silence() {
             assert!(apart(&shown, &walker(0.0)) < 1.0 || apart(&shown, &far) < 1.0);
         }
     }
-    assert!(p.at(1_200_000).is_some());
-    assert!(
-        p.at(2_000_000).is_none(),
-        "gone after a second without news"
-    );
-    p.add(5_000_000, 5_000_000, walker(0.0));
-    assert!(p.at(5_010_000).is_some(), "and back");
+    // Their game hangs: they stand where they are, in the pose they had.
+    let still = p.at(1_200_000).unwrap();
+    let later = p.at(4_500_000).expect("a hang is not the end");
+    assert!(apart(&still, &later) < 0.01);
+    assert_eq!(still.body.pose, later.body.pose);
+    assert!(p.at(6_500_000).is_none(), "gone after five seconds");
+    p.add(9_000_000, 9_000_000, walker(0.0));
+    assert!(p.at(9_010_000).is_some(), "and back");
 }
 
 fn socket() -> UdpSocket {

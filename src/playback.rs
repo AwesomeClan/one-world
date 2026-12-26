@@ -13,7 +13,9 @@ const LEAST_DELAY: f64 = 40_000.0;
 const MOST_DELAY: f64 = 250_000.0;
 /// How long to go on in the same direction when nothing new is there.
 const AHEAD: f64 = 100_000.0;
-const SILENT: f64 = 1_000_000.0;
+/// A game that loads something is quiet for a moment: they stand still in
+/// their last pose until this is over.
+const SILENT: f64 = 5_000_000.0;
 /// Farther than this between two moments is a jump, not a walk.
 const JUMP: f32 = 5.0;
 /// The same in a car: 100 metres a second with some packets lost.

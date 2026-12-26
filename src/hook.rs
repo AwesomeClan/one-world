@@ -108,6 +108,7 @@ const SEAT: usize = 0x214_6820;
 const SIT: usize = 0x4BF_8EA0;
 /// Walks to a car and gets in: `(person, car, wait, seat, speed, how)`.
 const ENTER: usize = 0x4BF_A020;
+const ENTERING: usize = 0x4BF_4FC0;
 /// Orders one after the other: those for nobody go into the list until it is
 /// closed `(list)`, then somebody does them `(person, list)`.
 const CLOSE_LIST: usize = 0x44B_D930;
@@ -300,6 +301,11 @@ const BLAST: usize = 0x1C5_81A0;
 const BLAST_BEGIN: usize = 6;
 /// Makes a hit with any weapon.
 const HURT: usize = 0x14F_DAF0;
+const CAR_BODY: usize = 0x4E9_8AF0;
+const CONTROLS_OF: usize = 0xA3_35D0;
+const CONTROL_OFF: usize = 0x198_C8A0;
+const CAR_HARM: usize = 0x4DB_7A10;
+const CAR_DENTED: usize = 0x1A4_4210;
 /// From the place of a hit to the bone's name.
 const HIT_BONE: usize = 0x30_2820;
 /// Health of a person now and at most, and whether they live.
@@ -600,7 +606,115 @@ const THIS_THREAD: usize = 0x117_12A0;
 const THREAD_LIVES: usize = 0x446_9A40;
 
 /// The start of each function, so that another build is left alone.
-const EXPECTED: [(usize, &[u8]); 282] = [
+/// The makers of the game's own notices, see `toast`. `TOAST` itself is only
+/// checked, it names the two tables.
+const TOAST: usize = 0x23C_08E0;
+const FEED_BASE: usize = 0x58B_8960;
+const PICTURE: usize = 0x587_B200;
+const COPY_WORDS: usize = 0x4FB_5BF0;
+const POST_FEED: usize = 0x1CA_1CD0;
+const FEEDS: usize = 0x139_0610;
+const HAS_MARKER: usize = 0x44C_0DE0;
+const MARKER: usize = 0x44B_E440;
+const TOAST_WAYS: usize = 0x63A_7C80;
+const TOAST_WAYS_2: usize = 0x61C_9A18;
+
+const EXPECTED: [(usize, &[u8]); 296] = [
+    (
+        CONTROLS_OF,
+        &[
+            0x85, 0xc9, 0x75, 0x07, 0x31, 0xc9, 0xe9, 0x15, 0x00, 0x00, 0x00, 0x83, 0xf9, 0x01,
+            0x75, 0x07,
+        ],
+    ),
+    (
+        CONTROL_OFF,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x71, 0x08, 0x48,
+            0x89, 0xcf,
+        ],
+    ),
+    (
+        CAR_BODY,
+        &[
+            0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xe1, 0xf0, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00,
+            0xe8, 0x8d,
+        ],
+    ),
+    (
+        CAR_HARM,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x33,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        CAR_DENTED,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x59, 0x08, 0x48, 0x89, 0xce,
+            0x48, 0x89,
+        ],
+    ),
+    (
+        ENTERING,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x6a, 0x48,
+        ],
+    ),
+    (
+        TOAST,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0x4d, 0x8b, 0x48,
+            0x20, 0x48, 0x89, 0xd3, 0x4c, 0x89, 0xc7, 0xba, 0x0c, 0x00, 0x00, 0x00, 0x48, 0x89,
+            0xce, 0x49, 0x89, 0xd8, 0xe8, 0x5b, 0x80, 0x4f, 0x03, 0x48, 0x8d, 0x05, 0x74, 0x73,
+            0xfe, 0x03, 0x48, 0x8d, 0x0d, 0x05, 0x91, 0xe0, 0x03, 0x4c, 0x8d, 0x76, 0x58, 0x48,
+            0x89, 0x06, 0x48, 0x89, 0x4e, 0x10, 0x4c, 0x89,
+        ],
+    ),
+    (
+        FEED_BASE,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x50, 0xc5, 0xf8, 0x29, 0x74,
+            0x24, 0x40,
+        ],
+    ),
+    (
+        PICTURE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x83, 0xc1, 0x18, 0xc5, 0xf8,
+            0x57, 0xc0,
+        ],
+    ),
+    (
+        COPY_WORDS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x38, 0x48, 0x89, 0xce,
+            0x85, 0xd2,
+        ],
+    ),
+    (
+        POST_FEED,
+        &[
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x89, 0xc6, 0x45, 0x8b, 0x40,
+            0x34, 0x89,
+        ],
+    ),
+    (FEEDS, &[0x48, 0x8b, 0x05, 0x99, 0x43, 0xa9, 0x08, 0xc3]),
+    (
+        HAS_MARKER,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x2c, 0x48,
+        ],
+    ),
+    (
+        MARKER,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
+            0x78, 0x37,
+        ],
+    ),
     (
         SCORE,
         &[
@@ -3205,6 +3319,17 @@ pub unsafe fn sit([a, b]: Handle, [c, d]: Handle, seat: i8) {
     unsafe { call(SIT, &mut [a, b, c, d, i64::from(seat) as u64]) };
 }
 
+/// The car somebody is on the way into, null without one.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn entering([a, b]: Handle) -> *const u8 {
+    unsafe {
+        let back = call_wide(ENTERING, &mut [a, b, 0]);
+        vehicle([back[0], back[1]])
+    }
+}
+
 /// Nothing but the mod moves it, or the game does again.
 ///
 /// # Safety
@@ -4035,6 +4160,144 @@ unsafe extern "system" fn person_failed(number: *const u32, why: u32) {
         let failed = Some((unsafe { number.read() }, why));
         *FAILED_PERSON.lock().unwrap_or_else(PoisonError::into_inner) = failed;
     }
+}
+
+/// Nothing the player presses or moves counts in this frame: what scripts do
+/// with one control at a time, for all there are.
+///
+/// # Safety
+/// In place of the game's scripts step.
+pub unsafe fn no_controls() {
+    type Off = unsafe extern "system" fn(*mut u8, *const [u8; 4], u32);
+    const MOST: usize = 4096;
+    unsafe {
+        let _lock = ScriptLock::take();
+        let pad = game::<unsafe extern "system" fn(u32) -> *mut u8>(CONTROLS_OF)(0);
+        if pad.is_null() {
+            return;
+        }
+        let controls = pad.add(0x2C0);
+        let count = controls.add(0x44).cast::<u32>().read() as usize;
+        if controls.add(0x48).cast::<usize>().read() == 0 || count > MOST {
+            return;
+        }
+        // Its number, and which making of the list it is of. There is no 0.
+        let age = controls.add(0x2785).read();
+        for i in 1..count {
+            let [low, high] = (i as u16).to_le_bytes();
+            game::<Off>(CONTROL_OFF)(controls, &[low, high, age, 0], 0);
+        }
+    }
+}
+
+/// The game's own notice at the edge of the screen, with its sound, as the
+/// function behind `0x44C1D30` makes it out of what a script fills in. The
+/// picture is the one the phone shows for a sender it doesn't know.
+///
+/// # Safety
+/// In place of the game's scripts step.
+pub unsafe fn toast(title: &str, words: &str, seconds: f32) -> bool {
+    use crate::menu::number_of;
+    type Room = unsafe extern "system" fn(usize) -> *mut u8;
+    type Base = unsafe extern "system" fn(*mut u8, u32, *const *const u8, *const u8);
+    type Picture = unsafe extern "system" fn(*mut u8);
+    type Copy = unsafe extern "system" fn(*const u8, i32) -> *mut u8;
+    type Post = unsafe extern "system" fn(*mut u8, u32, *mut u8) -> i32;
+    const SIZE: usize = 0xC8;
+    const TOASTS: u32 = 0xC;
+    const UNKNOWN_SENDER: u64 = 0x2B1E_7A73_8B07_F219;
+    let text = |t: &str| -> Vec<u8> { t.bytes().filter(|b| *b != 0).chain([0]).collect() };
+    unsafe {
+        let _lock = ScriptLock::take();
+        let feeds = game::<unsafe extern "system" fn() -> *mut u8>(FEEDS)();
+        if feeds.is_null() {
+            return false;
+        }
+        let new = game::<Room>(ALLOC)(SIZE);
+        if new.is_null() {
+            return false;
+        }
+        // Without a type to look in, every value starts out empty.
+        let nothing = std::ptr::null();
+        game::<Base>(FEED_BASE)(new, TOASTS, &nothing, std::ptr::null());
+        let base = BASE.load(Ordering::Acquire);
+        new.cast::<usize>().write(base + TOAST_WAYS);
+        new.add(0x10).cast::<usize>().write(base + TOAST_WAYS_2);
+        game::<Picture>(PICTURE)(new.add(0x58));
+        new.add(0x90).write_bytes(0, 0xC4 - 0x90);
+        let put = |at: usize, name: &str| new.add(at).cast::<u32>().write(number_of(name));
+        put(0x34, "toast_feedcat_general");
+        put(0x3C, "hud_toast_soundset");
+        put(0x40, "collectible_update");
+        new.add(0x4C).cast::<f32>().write(seconds);
+        new.add(0x58).cast::<u64>().write(UNKNOWN_SENDER);
+        for (at, words) in [(0x98, title), (0xA8, words)] {
+            let own = game::<Copy>(COPY_WORDS)(text(words).as_ptr(), -1);
+            new.add(at).cast::<*mut u8>().write(own);
+        }
+        new.add(0x48).cast::<u32>().write(TOASTS);
+        game::<Post>(POST_FEED)(feeds, TOASTS, new) != 0
+    }
+}
+
+/// Where the player's marker on the map is. The height may be missing.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn marker() -> Option<[f32; 3]> {
+    unsafe {
+        if call(HAS_MARKER, &mut [0]) & 0xFF == 0 {
+            return None;
+        }
+        let back = call_wide(MARKER, &mut [0]);
+        let at = [back[0], back[0] >> 32, back[1]].map(|v| f32::from_bits(v as u32));
+        at.iter().all(|v| v.abs() < 30_000.0).then_some(at)
+    }
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn repair([a, b]: Handle) {
+    unsafe { call(REPAIR, &mut [a, b]) };
+}
+
+/// Which way the picture on the screen looks, in radians.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn looking() -> Option<[f32; 3]> {
+    let back = unsafe { call_wide(FINAL_TURN, &mut [TURN_ORDER]) };
+    let turn = [back[0], back[0] >> 32, back[1]].map(|v| f32::from_bits(v as u32));
+    turn.iter().all(|v| v.abs() < 10.0).then_some(turn)
+}
+
+static MADE_TEST_CARS: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn test_car_made(_: *const u32, _: u32, vehicle: *const u8) {
+    if !vehicle.is_null() {
+        let car = unsafe { handle(vehicle) };
+        (MADE_TEST_CARS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+        .push(car);
+    }
+}
+
+pub fn made_test_cars() -> usize {
+    std::mem::take(
+        &mut *MADE_TEST_CARS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    )
+    .len()
+}
+
+/// A car for the test menu, see `order_car`.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn order_test_car(car: &Car, heading: f32) -> bool {
+    unsafe { have_car_made(0, car, heading, test_car_made as *const c_void) }
 }
 
 static MADE_PEOPLE: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
@@ -5449,6 +5712,136 @@ pub unsafe fn car_hurt([a, b]: Handle) -> Hurt {
             wrecked: call(CAR_WRECKED, &mut [a, b]) & 0xFF != 0,
             burning: burning([a, b]),
         }
+    }
+}
+
+const DENTS_KIND: usize = 0x620_9280;
+
+/// The body of a car as the game's physics has it, and its dents; `None` when
+/// the car is not among the things that move.
+unsafe fn dents_of(car: *const u8) -> Option<(*const u8, *mut u8)> {
+    unsafe {
+        let body = game::<unsafe extern "system" fn(*const u8) -> *const u8>(CAR_BODY)(car);
+        if body.is_null() {
+            return None;
+        }
+        let moving = body.add(0x170).cast::<*const u8>().read();
+        if moving.is_null() {
+            return None;
+        }
+        Some((body, moving.add(0x118).cast::<*mut u8>().read()))
+    }
+}
+
+/// How many points it has, those of this car and those of a new one.
+unsafe fn dent_points(dents: *const u8) -> Option<(usize, *mut [f32; 4], *const [f32; 3])> {
+    unsafe {
+        let kind = BASE.load(Ordering::Acquire) + DENTS_KIND;
+        let model = dents.add(0x78).cast::<*const u8>().read();
+        let points = dents.add(0x140).cast::<*mut [f32; 4]>().read();
+        if dents.cast::<usize>().read() != kind || model.is_null() || points.is_null() {
+            return None;
+        }
+        let new = model.add(0x40).cast::<*const [f32; 3]>().read();
+        let count = dents.add(0x13C).cast::<u32>().read() as usize;
+        let fits = !new.is_null() && (1..=crate::dented::MOST_POINTS).contains(&count);
+        fits.then_some((count, points, new))
+    }
+}
+
+unsafe fn dents_seen(dents: *const u8) -> [usize; 2] {
+    [dents as usize, unsafe {
+        dents.add(0xFC).cast::<u32>().read() as usize
+    }]
+}
+
+/// How far each point of a car's shape is from where it belongs; `None` when
+/// it can't be told now.
+///
+/// # Safety
+/// `car` is a car of this frame. See `set_clock`.
+pub unsafe fn dents(car: *const u8) -> Option<crate::dented::Now> {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let (_, dents) = dents_of(car)?;
+        if dents.is_null() {
+            return Some(None);
+        }
+        let (count, points, new) = dent_points(dents)?;
+        let moved: Vec<[f32; 3]> = (0..count)
+            .map(|i| {
+                let (now, was) = (points.add(i).read(), new.add(i).read_unaligned());
+                std::array::from_fn(|k| now[k] - was[k])
+            })
+            .collect();
+        let good = moved.iter().flatten().all(|v| v.is_finite());
+        good.then(|| Some((dents_seen(dents), moved)))
+    }
+}
+
+/// Dents a car, as the game does it after a crash: moves the points and has
+/// all that follows them made anew. `None` when it can't be dented now.
+///
+/// # Safety
+/// See `dents`.
+pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
+    type Make = unsafe extern "system" fn(*const u8, u8);
+    type Parts = [u32; 8];
+    type Follow =
+        unsafe extern "system" fn(*mut u8, *const u8, *const Parts, *const Parts, u8, u8, u8, u8);
+    unsafe {
+        let _lock = ScriptLock::take();
+        let (body, mut dents) = dents_of(car)?;
+        if dents.is_null() {
+            let id = car.add(0x9C).cast::<u32>().read();
+            let harm = game::<unsafe extern "system" fn(u32) -> *const u8>(CAR_HARM)(id);
+            // What the game itself asks first.
+            if harm.is_null() || harm.add(0x278).read() != 1 || harm.add(0x29C).read() & 1 == 0 {
+                return None;
+            }
+            let make = body.cast::<*const Make>().read().add(0x180 / 8).read();
+            make(body, 1);
+            dents = dents_of(car)?.1;
+            if dents.is_null() {
+                return None;
+            }
+            game::<unsafe extern "system" fn(*const u8)>(CAR_DENTED)(harm);
+        }
+        let (count, points, new) = dent_points(dents)?;
+        if count != to.len() {
+            return None;
+        }
+        // The game keeps what it was after the last crash as well.
+        let last = dents.add(0x150).cast::<*mut [f32; 4]>().read();
+        let last = Some(last)
+            .filter(|l| !l.is_null() && dents.add(0x14C).cast::<u32>().read() as usize == count);
+        for (i, by) in to.iter().enumerate() {
+            let was = new.add(i).read_unaligned();
+            let mut point = points.add(i).read();
+            for k in 0..3 {
+                point[k] = was[k] + by[k];
+            }
+            points.add(i).write(point);
+            if let Some(last) = last {
+                last.add(i).write(point);
+            }
+        }
+        // That it is dented, and two numbers that count the changes.
+        let number = |at| dents.add(at).cast::<u32>();
+        number(0xF4).write(number(0xF4).read().max(1));
+        for at in [0xF8, 0xFC] {
+            number(at).write(number(at).read().wrapping_add(1));
+        }
+        #[repr(align(32))]
+        struct Which([Parts; 2]);
+        let parts = number(0x12C).read().min(256);
+        let mut which = Which([[0; 8], [u32::MAX; 8]]);
+        for part in 0..parts {
+            which.0[0][part as usize / 32] |= 1 << (part % 32);
+        }
+        let follow = dents.cast::<*const Follow>().read().add(3).read();
+        follow(dents, body, &which.0[0], &which.0[1], 1, 0, 0, 0);
+        Some(dents_seen(dents))
     }
 }
 

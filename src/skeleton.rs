@@ -135,6 +135,15 @@ pub struct Transferred {
     pub left: usize,
 }
 
+/// A number for the bones that clothes and hair add, by how many there are and
+/// what each hangs on. The same clothes on the same body have the same one.
+pub fn added(parents: &[i16], base_bones: usize) -> u32 {
+    let more = parents.get(base_bones..).unwrap_or_default();
+    more.iter().fold(0x811C_9DC5, |sum, parent| {
+        (sum ^ u32::from(*parent as u16)).wrapping_mul(0x0100_0193)
+    })
+}
+
 /// `own` in the pose of `from`, `None` when the bodies do not match.
 pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
     if own.base_bones != from.base_bones {
@@ -146,8 +155,12 @@ pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
             .and_then(|&s| usize::try_from(s).ok())
             .filter(|&s| s < len)
     };
+    // Shirts and hair move by themselves: as they do over there, once both have
+    // the same on. Until then they hang on the body as they do here.
+    let dressed =
+        own.slots.len() == from.slots.len() && added(own.parents, own.base_bones) == from.more;
     let source = |bone: usize| {
-        (bone < own.base_bones)
+        (bone < own.base_bones || dressed)
             .then(|| slot(&from.slots, bone, from.pose.len()))
             .flatten()
     };
@@ -231,6 +244,8 @@ pub struct Source {
     pub pose: Vec<Bone>,
     pub slots: Vec<i16>,
     pub base_bones: usize,
+    /// Which bones clothes and hair add, see `added`.
+    pub more: u32,
 }
 
 /// Metres between two places.
@@ -351,6 +366,7 @@ pub fn assembled(joints: &[Option<Joint>], parents: &[i16]) -> Source {
         pose,
         slots,
         base_bones: joints.len(),
+        more: 0,
     }
 }
 

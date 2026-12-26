@@ -147,6 +147,7 @@ unsafe fn source(skeleton: &Skeleton) -> Source {
         pose: unsafe { skeleton.pose() },
         slots: unsafe { skeleton.slots() },
         base_bones: skeleton.base_bones,
+        more: 0,
     }
 }
 
@@ -330,7 +331,9 @@ impl Street {
         self.looks.keep(|id| near_cars.iter().any(|c| c.1 == id));
         // Whose last look is the longest ago.
         let mut old: Vec<_> = near_cars.iter().map(|c| (c.1, c.2)).collect();
-        old.sort_by_key(|c| std::cmp::Reverse(self.looks.age(c.0)));
+        // Asked once each: the clock goes on while it sorts, and an order that
+        // changes in between ends in a panic.
+        old.sort_by_cached_key(|c| std::cmp::Reverse(self.looks.age(c.0)));
         for (id, vehicle) in old.into_iter().take(LOOKS) {
             self.looks.at(id, HURT, || unsafe {
                 hook::car_hurt(hook::handle(vehicle))

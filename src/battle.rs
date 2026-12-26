@@ -5,6 +5,7 @@ use crate::broken::Broken;
 use crate::car::{Lamps, place_of};
 use crate::cash::Cash;
 use crate::crowd::{is_car, is_person};
+use crate::dented::{self, Dented};
 use crate::doors;
 use crate::fight::{Causes, Dents, Event, Front, Glass, Hurt, MINE, One, Shot, Song, YOURS};
 use crate::garage::Someone;
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant};
 /// Metres from the friend up to which they hear of a shot or an explosion.
 const SHOTS: f32 = 150.0;
 const BLASTS: f32 = 250.0;
+/// Metres around us that cars of the street are looked at for dents.
+const DENTS: f32 = 120.0;
 /// Shots shown in one frame.
 const AT_ONCE: usize = 30;
 /// Between two looks at a car the other side moves, and how many in a frame.
@@ -93,6 +96,7 @@ const IN: usize = 1;
 pub struct Battle {
     causes: Causes,
     dents: Dents,
+    dented: Dented,
     looked: HashMap<u32, Instant>,
     /// Whose health was set, to what and when.
     health: Option<(u32, u8, Instant)>,
@@ -230,6 +234,7 @@ impl Battle {
                 self.skin(link, scene, body, own, friend);
             }
             self.dents(link, scene, [me, car]);
+            self.shapes(link, scene, [me, car]);
             self.lamps(scene);
             if scene.host && !me.is_null() {
                 let ours = place_of(&hook::matrix(me));
@@ -698,6 +703,8 @@ impl Battle {
                 Event::Song(station, song) if !scene.host => unsafe { self.sing(station, song) },
                 Event::Talk(talk) if !scene.host => self.said.talk(talk, Instant::now()),
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
+                Event::Say(text) => crate::talk_heard(&text),
+                Event::Dent(car, dent) => self.dented.heard(car, &dent),
                 Event::Broke(_) | Event::Moved(_) => self.broken.heard(event),
                 Event::Glass(hit) => {
                     if self.is_new(&hit) {
@@ -857,10 +864,56 @@ impl Battle {
             .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
     }
 
+    /// Something of ours may have damaged the car `id`.
+    fn did(
+        &self,
+        scene: &Scene,
+        id: u32,
+        there: [f32; 3],
+        [me, car]: [Option<[f32; 3]>; 2],
+    ) -> bool {
+        // Two players who ram each other: each game sees to its own car.
+        let street = Some(id) != scene.theirs;
+        self.causes.near(there)
+            || street && car.is_some_and(|car| apart(car, there) < RAMS)
+            || car.is_none() && me.is_some_and(|me| apart(me, there) < KICKS)
+    }
+
+    /// The dents of all cars around: ours are told, and the others get theirs.
+    unsafe fn shapes(&mut self, link: &Link, scene: &Scene, us: [*const u8; 2]) {
+        let place = |entity: *const u8| place_of(&unsafe { hook::matrix(entity) });
+        let us = us.map(|entity| (!entity.is_null()).then(|| place(entity)));
+        let known = scene.cars.iter().chain(&scene.car_copies);
+        let known = known.filter(|c| !c.2.is_null());
+        let mut cars: Vec<dented::One> = known
+            .map(|(id, _, vehicle)| dented::One {
+                id: *id,
+                vehicle: *vehicle,
+                mine: Some(*id) == scene.ours || scene.host && Some(*id) != scene.theirs,
+                ours: self.did(scene, *id, place(*vehicle), us),
+            })
+            .collect();
+        if let (true, Some(me)) = (scene.host, us[0]) {
+            let street = unsafe { hook::everyone(2) };
+            let street = street.into_iter().filter(|(_, vehicle)| {
+                apart(place(*vehicle), me) < DENTS && !cars.iter().any(|c| c.vehicle == *vehicle)
+            });
+            let street: Vec<_> = street.collect();
+            cars.extend(street.into_iter().map(|(id, vehicle)| dented::One {
+                id,
+                vehicle,
+                mine: true,
+                ours: true,
+            }));
+        }
+        unsafe { self.dented.step(link, &cars) };
+    }
+
     /// Damage to cars that the other side moves: what we did is told, and the
     /// rest is as they say.
     unsafe fn dents(&mut self, link: &Link, scene: &Scene, [me, car]: [*const u8; 2]) {
         let place = |entity: *const u8| place_of(&unsafe { hook::matrix(entity) });
+        let at = |entity: *const u8| (!entity.is_null()).then(|| place(entity));
         let known = |id: u32| {
             let cars = scene.cars.iter().chain(&scene.car_copies);
             cars.copied().find(|c| c.0 == id && !c.2.is_null())
@@ -877,11 +930,7 @@ impl Battle {
         for (_, told, (id, handle, vehicle)) in due.into_iter().take(LOOKS) {
             self.looked.insert(id, Instant::now());
             let there = place(vehicle);
-            // Two players who ram each other: each game sees to its own car.
-            let street = Some(id) != scene.theirs;
-            let ours = self.causes.near(there)
-                || street && !car.is_null() && apart(place(car), there) < RAMS
-                || car.is_null() && !me.is_null() && apart(place(me), there) < KICKS;
+            let ours = self.did(scene, id, there, [me, car].map(at));
             let now = unsafe { hook::car_hurt(handle) };
             let mend = self.dents.look(id, told, now, ours);
             if let Some(to) = mend.set {

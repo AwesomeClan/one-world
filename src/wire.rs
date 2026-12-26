@@ -317,13 +317,13 @@ fn part(mut r: Reader<'_>, street: bool) -> Option<Packet<'_>> {
 
 /// A player as bytes.
 pub fn pack(p: &Player) -> Vec<u8> {
-    let bones = |s: &Source| s.base_bones * 13;
+    let bones = |s: &Source| s.slots.len() * 13;
     let mut out = Vec::with_capacity(256 + bones(&p.body) + p.parts.as_ref().map_or(0, bones));
     for v in p.place.iter().chain([&p.heading]) {
         out.extend(v.to_le_bytes());
     }
     // More bones than this together would not go out in one piece.
-    let fits = |s: &&Source| s.base_bones + p.body.base_bones <= MOST_BONES + MOST_BONES / 2;
+    let fits = |s: &&Source| sent(s) + sent(&p.body) <= MOST_BONES + MOST_BONES / 2;
     let parts = p
         .parts
         .as_ref()
@@ -426,9 +426,20 @@ pub fn pack(p: &Player) -> Vec<u8> {
     out
 }
 
+/// How many bones of it go out: those of clothes and hair only all together.
+fn sent(from: &Source) -> usize {
+    if (from.base_bones..=MOST_BONES).contains(&from.slots.len()) {
+        from.slots.len()
+    } else {
+        from.base_bones.min(MOST_BONES)
+    }
+}
+
 fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
-    let bones = from.base_bones.min(MOST_BONES);
+    let bones = sent(from);
     out.extend((bones as u16).to_le_bytes());
+    out.extend((from.base_bones.min(bones) as u16).to_le_bytes());
+    out.extend(from.more.to_le_bytes());
     let known = |bone: usize| {
         let slot = usize::try_from(*from.slots.get(bone)?).ok()?;
         from.pose.get(slot)
@@ -614,14 +625,16 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
 }
 
 fn unpack_pose(r: &mut Reader, step: f32) -> Option<Source> {
+    let bones = usize::from(u16::from_le_bytes(r.take()?));
     let base_bones = usize::from(u16::from_le_bytes(r.take()?));
-    if !(1..=MOST_BONES).contains(&base_bones) {
+    let more = u32::from_le_bytes(r.take()?);
+    if !(1..=MOST_BONES).contains(&bones) || !(1..=bones).contains(&base_bones) {
         return None;
     }
-    let (mask, rest) = r.0.split_at_checked(base_bones.div_ceil(8))?;
+    let (mask, rest) = r.0.split_at_checked(bones.div_ceil(8))?;
     r.0 = rest;
-    let mut slots = vec![-1i16; base_bones];
-    let mut pose = Vec::with_capacity(base_bones);
+    let mut slots = vec![-1i16; bones];
+    let mut pose = Vec::with_capacity(bones);
     for (bone, slot) in slots.iter_mut().enumerate() {
         if mask[bone / 8] >> (bone % 8) & 1 == 0 {
             continue;
@@ -640,6 +653,7 @@ fn unpack_pose(r: &mut Reader, step: f32) -> Option<Source> {
         pose,
         slots,
         base_bones,
+        more,
     })
 }
 

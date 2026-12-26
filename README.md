@@ -43,16 +43,22 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
-New in 0.8.0:
+New in 0.9.0:
 
-- Fixed a crash during cutscenes while both are connected. 0.5.0 to 0.7.0 have it, so update.
-- Your friend's body stays when the game hangs for a moment, and is no longer thrown away
-  when it comes late on a slow PC. Clothes that didn't load are tried again.
-- Own stars for each player, weapons from missions, and F5.
+- A chat: **T** opens it, **Enter** sends, **Esc** closes. The game gets no input while it is
+  open.
+- Dents in cars, also those that were there before you connected.
+- Hair and loose clothes move as on the other PC.
+- Fixed: the host's mod turned itself off after a while. 0.8.0 has it, so update.
+- Your friend no longer jumps into another pose when a game hangs for a moment.
+- A notice when your friend joins or leaves, a test menu on **F4** with noclip in it, and
+  getting into your friend's car with the game's own key.
 
-It does not connect to 0.7.0 or older, so both of you have to update.
+The chat, dents and hair have not been tried in the real game yet.
 
-Not in it yet: dents in cars. News, adverts and DJ talk on the radio can differ.
+It does not connect to 0.8.0 or older, so both of you have to update.
+
+Known: news, adverts and DJ talk on the radio can differ.
 
 ## Install
 
@@ -94,7 +100,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.8.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.9.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -104,6 +110,8 @@ Give it the link to this page. For the assistant:
 It turns itself on when both are in the game and takes the guest to the host.
 **F6** turns it on or off, **F7** takes you to your friend, **F8** gets you into
 their car. **F5** is for the host only and brings the friend over.
+**F4** opens the test menu, **T** the chat. While the chat is open, and only then, the mod
+reads the keyboard with a Windows hook to keep the keys from the game.
 `one-world.log` in the `mods` folder says what is wrong if it doesn't work. After a
 crash, a line with `TROUBLE` in it says where: the log of the start
 before is kept as `one-world-before.log`.

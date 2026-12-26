@@ -6,6 +6,7 @@ use one_world::battle::{Battle, Scene};
 use one_world::broken::{Broke, Moved};
 use one_world::car::{Car, Lamps, Matrix, moved, place_of};
 use one_world::crowd::{Held, Raw, RawCar, Seen};
+use one_world::dented::Dent;
 use one_world::doors::Order;
 use one_world::fight::{self, Event, Hurt, MINE, Shot, YOURS};
 use one_world::fight::{Blood, Front, Glass};
@@ -246,6 +247,22 @@ extern "system" fn set_clock(call: *const *const u64) {
     let args = unsafe { std::slice::from_raw_parts(*call, 3) };
     CLOCK.store((args[0] * 3600 + args[1] * 60 + args[2]) as u32, SeqCst);
 }
+/// The car the player is on the way into.
+static ENTERS: Mutex<u64> = Mutex::new(0);
+extern "system" fn entering(call: *const *mut u64) {
+    let args = unsafe { std::slice::from_raw_parts(*call, 3) };
+    assert_eq!(args[2], 0);
+    unsafe {
+        (*call.add(1))
+            .cast::<[u64; 2]>()
+            .write([*ENTERS.lock().unwrap(), 0])
+    };
+}
+/// Whether the player is where the last trip went.
+static ARRIVED: AtomicU32 = AtomicU32::new(0);
+extern "system" fn arrived(call: *const *mut u64) {
+    answer(call, ARRIVED.load(SeqCst));
+}
 extern "system" fn teleport(call: *const *const u64) {
     let x = unsafe { (*call).add(1).cast::<f32>().read() };
     TELEPORT.store(x.to_bits(), SeqCst);
@@ -448,6 +465,107 @@ const PLACES: usize = 16;
 const SIZE: usize = 0x200;
 static TAKEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static HELD_BY_SCRIPT: AtomicUsize = AtomicUsize::new(0);
+/// A car that can be dented: what the physics knows of it, and its dents once
+/// it has some.
+struct Dentable {
+    vehicle: usize,
+    body: *mut u8,
+    moving: *mut u8,
+    harm: *mut u8,
+}
+unsafe impl Send for Dentable {}
+static DENTABLE: Mutex<Vec<Dentable>> = Mutex::new(Vec::new());
+const POINTS: usize = 40;
+static DENTED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+extern "system" fn car_body(car: usize) -> *const u8 {
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| d.vehicle == car);
+    one.map_or(std::ptr::null(), |d| d.body)
+}
+extern "system" fn car_harm(id: u32) -> *const u8 {
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| id_of(d.vehicle) == id);
+    one.map_or(std::ptr::null(), |d| d.harm)
+}
+extern "system" fn make_dents(body: usize, how: u8) {
+    assert_eq!(how, 1);
+    DENTED.lock().unwrap().push("made");
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| d.body as usize == body).unwrap();
+    let (dents, model) = (zeroed(0x2B0), zeroed(0x80));
+    let new: Vec<[f32; 3]> = (0..POINTS).map(|i| [i as f32, 1.0, -2.0]).collect();
+    let now: Vec<[f32; 4]> = new.iter().map(|p| [p[0], p[1], p[2], 9.0]).collect();
+    let kinds = DENTS_KIND.load(SeqCst) as *mut u8;
+    unsafe {
+        put(dents, 0, kinds);
+        put(model, 0x40, new.leak().as_ptr());
+        put(dents, 0x78, model);
+        put(dents, 0x12C, 3u32);
+        put(dents, 0x13C, POINTS as u32);
+        put(dents, 0x140, now.clone().leak().as_ptr());
+        put(dents, 0x14C, POINTS as u32);
+        put(dents, 0x150, now.leak().as_ptr());
+        put(one.moving, 0x118, dents);
+    }
+}
+static DENTS_KIND: AtomicUsize = AtomicUsize::new(0);
+extern "system" fn dents_follow(
+    dents: *const u8,
+    body: usize,
+    parts: *const [u32; 8],
+    all: *const [u32; 8],
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+) {
+    let known = DENTABLE.lock().unwrap();
+    assert!(known.iter().any(|k| k.body as usize == body));
+    assert_eq!([a, b, c, d], [1, 0, 0, 0]);
+    assert_eq!(unsafe { *parts }, [7, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(unsafe { *all }, [u32::MAX; 8]);
+    assert_eq!(unsafe { dents.add(0xF4).cast::<u32>().read() }, 1);
+    DENTED.lock().unwrap().push("followed");
+}
+extern "system" fn harm_news(_: usize) {
+    DENTED.lock().unwrap().push("told");
+}
+fn dentable(vehicle: usize) -> *mut u8 {
+    let (body, moving, harm) = (zeroed(0x200), zeroed(0x200), zeroed(0x300));
+    let kinds = zeroed(0x200);
+    unsafe {
+        put(kinds, 0x180, make_dents as *const () as usize);
+        put(body, 0, kinds);
+        put(body, 0x170, moving);
+        put(harm, 0x278, 1u8);
+    }
+    DENTABLE.lock().unwrap().push(Dentable {
+        vehicle,
+        body,
+        moving,
+        harm,
+    });
+    harm
+}
+/// The point of a car as it is now, and as it was after the last crash.
+fn dent_at(vehicle: usize, point: usize) -> Option<[[f32; 4]; 2]> {
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| d.vehicle == vehicle)?;
+    unsafe {
+        let dents = one.moving.add(0x118).cast::<*const u8>().read();
+        (!dents.is_null()).then(|| {
+            [0x140, 0x150].map(|at| {
+                dents
+                    .add(at)
+                    .cast::<*const [f32; 4]>()
+                    .read()
+                    .add(point)
+                    .read()
+            })
+        })
+    }
+}
+
 struct Row8 {
     first: *mut u8,
     marks: *mut u32,
@@ -1182,6 +1300,51 @@ extern "system" fn find_mark(id: u32) -> *mut u8 {
 extern "system" fn zeroed_for(size: usize) -> *mut u8 {
     zeroed(size)
 }
+/// The game's notices: title and words of each.
+static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+extern "system" fn feeds() -> usize {
+    0xFEED
+}
+extern "system" fn feed_base(new: *mut u8, kind: u32, _: *const usize, class: usize) {
+    assert_eq!((kind, class), (0xC, 0));
+    // What the real one leaves unset must not reach the game.
+    unsafe { new.write_bytes(0xCC, 0xC4) };
+    unsafe { new.add(0x30).write_bytes(0, 0x28) };
+}
+extern "system" fn feed_picture(at: *mut u8) {
+    unsafe { at.write_bytes(0, 0x38) };
+}
+extern "system" fn copy_words(text: *const i8, len: i32) -> *const i8 {
+    assert_eq!(len, -1);
+    unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_owned()
+        .into_raw()
+}
+/// The game's list of controls, as many as fit in what is asked of it.
+static PAD: AtomicUsize = AtomicUsize::new(0);
+const CONTROLS: usize = 40;
+extern "system" fn the_pad(_: u32) -> usize {
+    PAD.load(SeqCst)
+}
+
+extern "system" fn post_feed(all: usize, kind: u32, new: *const u8) -> i32 {
+    assert_eq!((all, kind), (0xFEED, 0xC));
+    let game = GAME.load(SeqCst);
+    let number = |at: usize| unsafe { new.add(at).cast::<u32>().read_unaligned() };
+    let long = |at: usize| unsafe { new.add(at).cast::<u64>().read_unaligned() };
+    let words = |at: usize| {
+        let text = unsafe { std::ffi::CStr::from_ptr(long(at) as *const i8) };
+        text.to_str().unwrap().to_string()
+    };
+    assert_eq!(long(0), (game + 0x63A_7C80) as u64);
+    assert_eq!(long(0x10), (game + 0x61C_9A18) as u64);
+    assert_eq!((number(0x48), number(0x4C)), (0xC, 6.0f32.to_bits()));
+    assert_eq!(long(0x58), 0x2B1E_7A73_8B07_F219);
+    assert_eq!([0x90, 0xA0].map(number), [0; 2]);
+    assert!((0xB0..0xC4).step_by(4).all(|at| number(at) == 0));
+    NOTICES.lock().unwrap().push((words(0x98), words(0xA8)));
+    1
+}
 extern "system" fn new_mark(_all: *mut u8, style: u32, at: *mut *mut u8) -> *mut u8 {
     let game = GAME.load(SeqCst);
     unsafe {
@@ -1869,7 +2032,7 @@ fn the_friend_goes_along() {
     }
     // What needs a running game.
     for rva in [
-        0x528_5AB0, 0x528_58A0, 0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910, 0x450_AC70,
+        0x528_5AB0, 0x528_58A0, 0xB1_AE10, 0x4B40, 0x4D9_DAB0, 0x529_F910,
     ] {
         patch(rva, &[0xC3]);
     }
@@ -1927,6 +2090,8 @@ fn the_friend_goes_along() {
         (0x3C1_4370, invincible as *const () as usize),
         (0x4BD_5CB0, calm as *const () as usize),
         (0x450_9330, teleport as *const () as usize),
+        (0x450_AC70, arrived as *const () as usize),
+        (0x4BF_4FC0, entering as *const () as usize),
         (0x3CD_69A0, set_clock as *const () as usize),
         (0x4A_90C0, look_of as *const () as usize),
         (0x4E6_8150, paint_of as *const () as usize),
@@ -2064,6 +2229,14 @@ fn the_friend_goes_along() {
         (0x154_46D0, find_mark as *const () as usize),
         (0xC1_C150, new_mark as *const () as usize),
         (0x4F9_7130, zeroed_for as *const () as usize),
+        (0x139_0610, feeds as *const () as usize),
+        (0x58B_8960, feed_base as *const () as usize),
+        (0x587_B200, feed_picture as *const () as usize),
+        (0x4FB_5BF0, copy_words as *const () as usize),
+        (0x1CA_1CD0, post_feed as *const () as usize),
+        (0xA3_35D0, the_pad as *const () as usize),
+        // Notes down which control changed, in a list of the game's own.
+        (0x509_1E40, nothing as *const () as usize),
         (0x1F_1400, drop_mark as *const () as usize),
         (0x3C0_E2C0, on_fire as *const () as usize),
         (0x3C1_6D70, start_fire as *const () as usize),
@@ -2079,6 +2252,9 @@ fn the_friend_goes_along() {
         (0x4BD_5680, revive as *const () as usize),
         (0x4BD_83B0, can_fall as *const () as usize),
         (0x14F_DAF0, hurt as *const () as usize),
+        (0x4E9_8AF0, car_body as *const () as usize),
+        (0x4DB_7A10, car_harm as *const () as usize),
+        (0x1A4_4210, harm_news as *const () as usize),
         (0x30_2820, hit_bone as *const () as usize),
         (0x3C0_4930, explode as *const () as usize),
         (0x3C0_4BB0, explode_as as *const () as usize),
@@ -2235,6 +2411,8 @@ fn the_friend_goes_along() {
     let step: extern "system" fn() = unsafe { std::mem::transmute(game + 0xB1_AE00) };
     let on: extern "system" fn(u32) =
         unsafe { std::mem::transmute(GetProcAddress(module, c"one_world_on".as_ptr().cast())) };
+    let chat: extern "system" fn(u32) -> u32 =
+        unsafe { std::mem::transmute(GetProcAddress(module, c"one_world_chat".as_ptr().cast())) };
     // The first step waits for the host's save, then never again.
     let start = Instant::now();
     step();
@@ -2288,6 +2466,7 @@ fn the_friend_goes_along() {
             .collect(),
         slots: vec![0, -1, 1],
         base_bones: BASE,
+        more: 0,
     };
     let host = |place: [f32; 3], character: u32, k: f32| Player {
         place,
@@ -2551,6 +2730,15 @@ fn the_friend_goes_along() {
 
     // We ride along, next to them, and the car takes us with it.
     let ride = dll.with_file_name("one-world.txt");
+    // By hand, with the game's own key.
+    *ENTERS.lock().unwrap() = copy as u64;
+    (0..10).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(me.entity), Some((copy as usize, 0)), "by hand");
+    *ENTERS.lock().unwrap() = 0;
+    SEATS.lock().unwrap().retain(|s| s.0 != me.entity as usize);
+    (0..10).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
+    assert_eq!(sits(me.entity), None);
+    // And from the menu.
     std::fs::write(&ride, "ride").unwrap();
     (0..60).for_each(|_| frame(drives(at(118.0, 1.0), wheel)));
     assert_eq!(sits(me.entity), Some((copy as usize, 0)));
@@ -2848,6 +3036,103 @@ fn the_friend_goes_along() {
         GONE_THINGS.lock().unwrap().push(box_id);
         calm();
         log();
+
+        // The test menu: noclip holds us where we are, with nothing to bump
+        // into, until it is turned off.
+        SEATS.lock().unwrap().retain(|s| s.0 != me.entity as usize);
+        stand(me.entity, [100.0, 50.0, 7.0], 0.0);
+        let mine = me.entity as u64;
+        let told = |list: &Mutex<Vec<(u64, u64)>>| -> Vec<u64> {
+            let list = std::mem::take(&mut *list.lock().unwrap());
+            list.iter().filter(|b| b.0 == mine).map(|b| b.1).collect()
+        };
+        let menu = |order: &str| {
+            std::fs::write(&ride, order).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            calm();
+        };
+        drop((told(&NO_BUMPS), told(&FROZEN)));
+        PROTECTED.lock().unwrap().clear();
+        // Not while a trip is under way.
+        menu("fly  ");
+        assert!(told(&NO_BUMPS).is_empty());
+        ARRIVED.store(1, SeqCst);
+        calm();
+        PROTECTED.lock().unwrap().clear();
+        menu("fly");
+        stand(me.entity, [100.0, 50.0, 3.0], 0.0);
+        calm();
+        assert!(close(where_is(me.entity), [100.0, 50.0, 7.0]), "held");
+        assert_eq!(told(&NO_BUMPS).first(), Some(&0));
+        assert_eq!(told(&FROZEN).first(), Some(&1));
+        menu("fly ");
+        assert_eq!(told(&NO_BUMPS).last(), Some(&1));
+        assert_eq!(told(&FROZEN).last(), Some(&0));
+        let safe = |now: u64| {
+            let list = PROTECTED.lock().unwrap();
+            let last = list.iter().rfind(|p| (p.0, p.1) == (0, mine)).map(|p| p.2);
+            assert_eq!(last, Some(now), "{list:?}");
+        };
+        safe(1);
+        // Falls, then stands.
+        stand(me.entity, [100.0, 50.0, 3.0], 0.0);
+        calm();
+        safe(1);
+        (0..6).for_each(|_| calm());
+        safe(0);
+
+        // The game's own notice.
+        NOTICES.lock().unwrap().clear();
+        menu("toast");
+        assert_eq!(
+            *NOTICES.lock().unwrap(),
+            [(
+                "One World".to_string(),
+                "You joined your friend's session".to_string()
+            )]
+        );
+
+        // The chat: no control of the game counts while it is open.
+        let pad = zeroed(0x2C0 + 0x2800);
+        let list = zeroed(CONTROLS * 0x160);
+        let state = |i: usize| unsafe {
+            let at = (list as *const u8).add(i * 0x160 + 0xD0 + 0x45);
+            [at.read(), at.add(1).read()]
+        };
+        unsafe {
+            put(pad, 0x2C0 + 0x44, CONTROLS as u32);
+            put(pad, 0x2C0 + 0x48, list);
+            put(pad, 0x2C0 + 0x2785, 7u8);
+            (0..CONTROLS).for_each(|i| put(list, i * 0x160 + 0x115, 1u8));
+        }
+        PAD.store(pad as usize, SeqCst);
+        calm();
+        assert!((0..CONTROLS).all(|i| state(i) == [1, 0]), "shut");
+        assert_eq!((chat(0), chat(1)), (0, 1));
+        calm();
+        assert!((1..CONTROLS).all(|i| state(i) == [0, 1]), "open");
+        assert_eq!(state(0), [1, 0], "there is no such one");
+        // What the game does in every frame: off for one more, then on.
+        let next: extern "system" fn(usize) = unsafe { std::mem::transmute(game + 0xA0_4CF0) };
+        friend.events();
+        for c in "héy 😀".chars() {
+            chat(c.into());
+        }
+        assert_eq!(chat(13), 0);
+        for want in [[0, 0], [1, 0]] {
+            (1..CONTROLS).for_each(|i| next(list as usize + i * 0x160 + 0xD0));
+            calm();
+            assert!((1..CONTROLS).all(|i| state(i) == want), "{want:?}");
+        }
+        PAD.store(0, SeqCst);
+        assert_eq!(friend.events(), [Event::Say("héy 😀".into())]);
+        NOTICES.lock().unwrap().clear();
+        friend.tell(&Event::Say("on my <way>".into()));
+        calm();
+        assert_eq!(
+            *NOTICES.lock().unwrap(),
+            [("Friend".to_string(), "on my  way ".to_string())]
+        );
     }
     if half == Some("things".into()) {
         return;
@@ -3875,6 +4160,43 @@ fn the_friend_goes_along() {
         ..Hurt::default()
     };
     assert_eq!(friend.events(), [Event::Loss(their_car, loss)]);
+    // Their car is dented: ours is too, as soon as the game lets it.
+    DENTS_KIND.store(game + 0x620_9280, SeqCst);
+    patch(
+        0x620_9298,
+        &(dents_follow as *const () as usize).to_le_bytes(),
+    );
+    let harm = dentable(their_lorry as usize);
+    friend.tell(&Event::Dent(
+        their_car,
+        Dent {
+            points: POINTS as u16,
+            first: 4,
+            step: 0.01,
+            moves: vec![(0, [10, 0, -20]), (30, [0, 5, 0])],
+        },
+    ));
+    still(60);
+    assert_eq!(dent_at(their_lorry as usize, 4), None);
+    unsafe { put(harm, 0x29C, 1u8) };
+    still(60);
+    let dented = |at| dent_at(their_lorry as usize, at).unwrap();
+    for (at, to) in [
+        (4, [4.1, 1.0, -2.2]),
+        (5, [5.0, 1.0, -2.0]),
+        (34, [34.0, 1.05, -2.0]),
+    ] {
+        for point in dented(at) {
+            assert!(
+                (0..3).all(|k| near(point[k], to[k], 1e-4)),
+                "{at} {point:?}"
+            );
+            assert_eq!(point[3], 9.0);
+        }
+    }
+    let done = std::mem::take(&mut *DENTED.lock().unwrap());
+    assert_eq!(done, ["made", "told", "followed"], "once");
+    assert_eq!(friend.events(), []);
     let mut flat = lorry(117.0);
     flat.hurt = Hurt {
         parts: [255, 100, 255],
@@ -4683,6 +5005,45 @@ fn the_friend_goes_along() {
     assert!(!DEAD.lock().unwrap().contains(&id));
     assert_eq!(protected(), [(0, who, 1), (1, who, 1)]);
     assert_eq!(told(), [(0, who), (1, who)]);
+    // The host's car had dents before the friend came: they are told of them.
+    DENTS_KIND.store(game + 0x620_9280, SeqCst);
+    patch(
+        0x620_9298,
+        &(dents_follow as *const () as usize).to_le_bytes(),
+    );
+    unsafe { put(dentable(van.entity as usize), 0x29C, 1u8) };
+    let bent = vec![[0.0, 0.1, 0.0]; POINTS];
+    assert!(unsafe { one_world::hook::set_dents(van.entity, &bent) }.is_some());
+    there.events();
+    let mut fresh = Battle::default();
+    let scene = Scene {
+        things: Vec::new(),
+        host: true,
+        live: false,
+        me: None,
+        body: None,
+        friend: Some((near_me, 255)),
+        burning: false,
+        ours: None,
+        theirs: None,
+        cars: vec![(van_id, [van.entity as u64, 1], van.entity)],
+        copies: Vec::new(),
+        car_copies: Vec::new(),
+        told: Vec::new(),
+    };
+    for _ in 0..40 {
+        unsafe { fresh.step(&here, &scene) };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let told_dents: Vec<Event> = there.events();
+    let told_dents: Vec<_> = told_dents
+        .iter()
+        .filter_map(|e| match e {
+            Event::Dent(car, dent) => Some((*car, dent.moves.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told_dents, [(van_id, POINTS)], "all of it, once");
     // The song of the car we drive is told.
     let (radio, station, about) = (zeroed(0x400), zeroed(0x400), zeroed(0x10));
     unsafe {

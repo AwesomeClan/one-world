@@ -74,6 +74,8 @@ pub struct Garage {
     number: u32,
     looks: Looks,
     moved_seat: Option<Instant>,
+    /// The same for us, when we get into the friend's car by hand.
+    moved_me: Option<Instant>,
     /// Ride along with the friend, asked for by the player.
     pub ride: bool,
 }
@@ -290,6 +292,14 @@ impl Garage {
             out.work.push(Work::GetOut(body.person));
         }
 
+        // Whoever wants into the car the friend sits in by themselves: the game
+        // would send them to the door of the friend's seat, for ever.
+        if let (Some(me), Some((vehicle, ..)), None) = (me, wanted, out.seat)
+            && unsafe { hook::entering(me.handle) } == vehicle
+            && again(&mut self.moved_me)
+        {
+            self.ride = true;
+        }
         if std::mem::take(&mut self.ride) {
             let news = match (me, their_seat, wanted) {
                 (_, None, _) => "the friend is not in a car",

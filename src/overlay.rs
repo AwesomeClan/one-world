@@ -1,0 +1,403 @@
+//! Small windows of our own over the game, for the test menu and the chat. They
+//! take no clicks and no keys, and need nothing of the game.
+
+use std::ffi::c_void;
+use std::sync::{Mutex, PoisonError};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    pub title: String,
+    /// The words, whether it is the chosen one, and whether it can be chosen.
+    pub lines: Vec<(String, bool, bool)>,
+    pub foot: Vec<String>,
+    /// The chat: at the bottom, wider and without a title.
+    pub talk: bool,
+}
+
+type Handle = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct Class {
+    style: u32,
+    call: unsafe extern "system" fn(Handle, u32, usize, isize) -> isize,
+    more: [i32; 2],
+    module: Handle,
+    icon: Handle,
+    cursor: Handle,
+    back: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+
+#[repr(C)]
+struct Paint {
+    dc: Handle,
+    erase: i32,
+    rect: Rect,
+    rest: [u8; 40],
+}
+
+#[repr(C)]
+struct Message {
+    window: Handle,
+    what: u32,
+    a: usize,
+    b: isize,
+    time: u32,
+    at: [i32; 2],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const Class) -> u16;
+    fn CreateWindowExW(
+        more: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        wide: i32,
+        high: i32,
+        parent: Handle,
+        menu: Handle,
+        module: Handle,
+        extra: *const c_void,
+    ) -> Handle;
+    fn DefWindowProcW(window: Handle, what: u32, a: usize, b: isize) -> isize;
+    fn PeekMessageW(to: *mut Message, window: Handle, from: u32, until: u32, take: u32) -> i32;
+    fn DispatchMessageW(message: *const Message) -> isize;
+    fn SetLayeredWindowAttributes(window: Handle, key: u32, alpha: u8, flags: u32) -> i32;
+    fn SetWindowPos(w: Handle, after: Handle, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    fn ShowWindow(window: Handle, how: i32) -> i32;
+    fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
+    fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
+    fn ClientToScreen(window: Handle, at: *mut [i32; 2]) -> i32;
+    fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
+    fn EndPaint(window: Handle, paint: *const Paint) -> i32;
+    fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, how: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateSolidBrush(color: u32) -> Handle;
+    fn DeleteObject(thing: Handle) -> i32;
+    fn SelectObject(dc: Handle, thing: Handle) -> Handle;
+    fn SetTextColor(dc: Handle, color: u32) -> u32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn CreateFontW(
+        high: i32,
+        wide: i32,
+        turn: i32,
+        lean: i32,
+        weight: i32,
+        italic: u32,
+        under: u32,
+        strike: u32,
+        set: u32,
+        out: u32,
+        clip: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> Handle;
+}
+
+/// Pixels at a game window 1080 high.
+const WIDE: i32 = 380;
+const TALK_WIDE: i32 = 520;
+const EDGE: i32 = 14;
+const TITLE: i32 = 40;
+const LINE: i32 = 28;
+const FOOT: i32 = 22;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// How big the window has to be for it.
+pub fn size(view: &View, scale: f32) -> (i32, i32) {
+    let foot = view.foot.len() as i32;
+    let (wide, title) = match view.talk {
+        true => (TALK_WIDE, EDGE / 2),
+        false => (WIDE, TITLE),
+    };
+    let high = title + view.lines.len() as i32 * LINE + foot * FOOT + EDGE;
+    ((wide as f32 * scale) as i32, (high as f32 * scale) as i32)
+}
+
+/// # Safety
+/// `dc` can be drawn on.
+pub unsafe fn paint(dc: Handle, view: &View, scale: f32) {
+    // Blue, green, red from the top byte down.
+    const BACK: u32 = 0x241A16;
+    const HEAD: u32 = 0x9A4FE8;
+    const CHOSEN: u32 = 0x5C3A30;
+    const WHITE: u32 = 0xFFFFFF;
+    const GREY: u32 = 0x808080;
+    const SOFT: u32 = 0xC8BEB4;
+    // Left, in the middle, one line, cut with dots, & as it is.
+    const HOW: u32 = 0x04 | 0x20 | 0x8000 | 0x800;
+    let px = |v: i32| (v as f32 * scale) as i32;
+    let (all, high) = size(view, scale);
+    let fill = |rect: Rect, color: u32| unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+    };
+    let write = |text: &str, top: i32, tall: i32, letters: i32, weight: i32, color: u32| unsafe {
+        let face = wide("Segoe UI");
+        let font = CreateFontW(
+            -px(letters),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        );
+        let before = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        let mut rect = Rect {
+            left: px(EDGE),
+            top: px(top),
+            right: all - px(EDGE),
+            bottom: px(top + tall),
+        };
+        DrawTextW(dc, wide(text).as_ptr(), -1, &mut rect, HOW);
+        SelectObject(dc, before);
+        DeleteObject(font);
+    };
+    let rows = |top: i32, tall: i32| Rect {
+        left: 0,
+        top: px(top),
+        right: all,
+        bottom: px(top + tall),
+    };
+    unsafe { SetBkMode(dc, 1) };
+    fill(
+        Rect {
+            left: 0,
+            top: 0,
+            right: all,
+            bottom: high,
+        },
+        BACK,
+    );
+    let mut top = EDGE / 2;
+    if !view.talk {
+        fill(rows(0, TITLE - 6), HEAD);
+        write(&view.title, 0, TITLE - 6, 18, 700, WHITE);
+        top = TITLE;
+    }
+    for (text, chosen, usable) in &view.lines {
+        if *chosen && !view.talk {
+            fill(rows(top, LINE), CHOSEN);
+        }
+        let color = if *usable { WHITE } else { GREY };
+        write(text, top, LINE, 16, if *chosen { 700 } else { 400 }, color);
+        top += LINE;
+    }
+    top += EDGE / 2;
+    for (i, text) in view.foot.iter().enumerate() {
+        // The last one of the chat says which keys there are.
+        let typed = view.talk && i + 1 < view.foot.len();
+        let (letters, color) = if typed { (16, WHITE) } else { (13, SOFT) };
+        write(text, top, FOOT, letters, 400, color);
+        top += FOOT;
+    }
+}
+
+/// The menu's, and the chat's.
+static SHOWN: [Mutex<Option<(View, f32)>>; 2] = [const { Mutex::new(None) }; 2];
+
+unsafe extern "system" fn asked<const WHICH: usize>(
+    window: Handle,
+    what: u32,
+    a: usize,
+    b: isize,
+) -> isize {
+    const PAINT: u32 = 0x0F;
+    const ERASE: u32 = 0x14;
+    const HIT: u32 = 0x84;
+    const THROUGH: isize = -1;
+    match what {
+        PAINT => {
+            let shown = SHOWN[WHICH]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let mut with = Paint {
+                dc: std::ptr::null_mut(),
+                erase: 0,
+                rect: Rect::default(),
+                rest: [0; 40],
+            };
+            // SAFETY: a window of ours, asked to draw itself.
+            unsafe {
+                let dc = BeginPaint(window, &mut with);
+                if let Some((view, scale)) = shown.filter(|_| !dc.is_null()) {
+                    paint(dc, &view, scale);
+                }
+                EndPaint(window, &with);
+            }
+            0
+        }
+        ERASE => 1,
+        HIT => THROUGH,
+        _ => unsafe { DefWindowProcW(window, what, a, b) },
+    }
+}
+
+/// Belongs to the thread it was made on.
+#[derive(Default)]
+pub struct Overlay {
+    window: Option<Handle>,
+    failed: bool,
+    talk: bool,
+    at: Rect,
+    seen: bool,
+}
+
+impl Overlay {
+    /// The one the chat is in.
+    pub fn for_talk() -> Overlay {
+        Overlay {
+            talk: true,
+            ..Overlay::default()
+        }
+    }
+
+    fn which(&self) -> usize {
+        self.talk.into()
+    }
+
+    /// Shows it at the top left of the game's window, or nothing. Every few
+    /// frames, also without a change: the window lives by it.
+    ///
+    /// # Safety
+    /// `module` is this DLL, and it is always called from the same thread.
+    pub unsafe fn show(&mut self, module: Handle, game: Handle, view: Option<View>) {
+        const HIDE: i32 = 0;
+        const STAY_PUT: u32 = 0x10 | 0x40 | 0x200;
+        const ON_TOP: Handle = -1isize as Handle;
+        // SAFETY: plain window functions, all on this thread.
+        unsafe {
+            if let Some(window) = self.window {
+                let mut message = std::mem::zeroed::<Message>();
+                while PeekMessageW(&mut message, window, 0, 0, 1) != 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+            let Some(view) = view else {
+                if let Some(window) = self.window.filter(|_| self.seen) {
+                    ShowWindow(window, HIDE);
+                    self.seen = false;
+                }
+                return;
+            };
+            let Some(window) = self.window.or_else(|| self.make(module)) else {
+                return;
+            };
+            let (mut inner, mut corner) = (Rect::default(), [0i32; 2]);
+            if GetClientRect(game, &mut inner) == 0 || ClientToScreen(game, &mut corner) == 0 {
+                return;
+            }
+            let scale = (inner.bottom as f32 / 1080.0).clamp(0.6, 3.0);
+            let (wide, high) = size(&view, scale);
+            let edge = (24.0 * scale) as i32;
+            // The map is at the bottom left: the chat goes above it.
+            let down = match self.talk {
+                true => (inner.bottom * 66 / 100 - high).max(edge),
+                false => edge,
+            };
+            let at = Rect {
+                left: corner[0] + edge,
+                top: corner[1] + down,
+                right: wide,
+                bottom: high,
+            };
+            let changed = {
+                let mut shown = SHOWN[self.which()]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let new = Some((view, scale));
+                let changed = *shown != new;
+                *shown = new;
+                changed
+            };
+            if at != self.at || !self.seen {
+                SetWindowPos(window, ON_TOP, at.left, at.top, wide, high, STAY_PUT);
+                self.at = at;
+            }
+            if changed || !self.seen {
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
+            self.seen = true;
+        }
+    }
+
+    unsafe fn make(&mut self, module: Handle) -> Option<Handle> {
+        // On top, see-through, not for clicks, not in the task bar, never in front.
+        const MORE: u32 = 0x8 | 0x8_0000 | 0x20 | 0x80 | 0x0800_0000;
+        const POPUP: u32 = 0x8000_0000;
+        if self.failed {
+            return None;
+        }
+        let none = std::ptr::null_mut();
+        let name = wide(["one-world-menu", "one-world-chat"][self.which()]);
+        let class = Class {
+            style: 0,
+            call: if self.talk { asked::<1> } else { asked::<0> },
+            more: [0; 2],
+            module,
+            icon: none,
+            cursor: none,
+            back: none,
+            menu: std::ptr::null(),
+            name: name.as_ptr(),
+        };
+        let window = unsafe {
+            RegisterClassW(&class);
+            CreateWindowExW(
+                MORE,
+                name.as_ptr(),
+                name.as_ptr(),
+                POPUP,
+                0,
+                0,
+                10,
+                10,
+                none,
+                none,
+                module,
+                std::ptr::null(),
+            )
+        };
+        if window.is_null() {
+            self.failed = true;
+            crate::say("the menu's window could not be made");
+            return None;
+        }
+        unsafe { SetLayeredWindowAttributes(window, 0, 235, 2) };
+        self.window = Some(window);
+        self.window
+    }
+}

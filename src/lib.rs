@@ -9,7 +9,9 @@ pub mod battle;
 pub mod broken;
 pub mod car;
 pub mod cash;
+pub mod chat;
 pub mod crowd;
+pub mod dented;
 pub mod doors;
 pub mod effect;
 pub mod fight;
@@ -20,6 +22,8 @@ pub mod lights;
 pub mod link;
 pub mod map;
 pub mod marks;
+pub mod menu;
+pub mod overlay;
 pub mod playback;
 pub mod props;
 pub mod saves;
@@ -31,6 +35,7 @@ pub mod story;
 pub mod street;
 pub mod talk;
 pub mod trains;
+pub mod typing;
 pub mod wardrobe;
 pub mod wire;
 pub mod world;
@@ -62,7 +67,7 @@ const SMOOTH: f32 = 40.0;
 const DARKEST: Duration = Duration::from_secs(20);
 const FAR: f32 = 20.0;
 /// A player not drawn for this long is somewhere between two places.
-const FRESH: Duration = Duration::from_millis(500);
+const FRESH: Duration = Duration::from_secs(3);
 /// How long a change of characters or a new body may take before asking again.
 const PATIENCE: Duration = Duration::from_secs(8);
 /// Before the friend gets another body.
@@ -237,10 +242,25 @@ fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Something in the mod went wrong. One lost frame is no reason to part the
+/// two, but an error that keeps coming back turns the mod off.
 fn failed() {
-    ON.store(false, Ordering::Relaxed);
-    JOIN.store(2, Ordering::Relaxed);
+    const MOST: usize = 5;
+    const WITHIN: Duration = Duration::from_secs(60);
+    static LATELY: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
     state().get_or_insert_default().counts.errors += 1;
+    let mut lately = LATELY.lock().unwrap_or_else(PoisonError::into_inner);
+    lately.retain(|t| t.elapsed() < WITHIN);
+    lately.push(Instant::now());
+    if lately.len() < MOST {
+        return;
+    }
+    lately.clear();
+    if ON.swap(false, Ordering::Relaxed) {
+        JOIN.store(2, Ordering::Relaxed);
+        trials::GAVE_UP.store(true, Ordering::Relaxed);
+        say("too many errors, off now. F6 turns it on again");
+    }
 }
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -381,6 +401,7 @@ unsafe fn source_of(skel: &Skeleton) -> Source {
         pose: unsafe { skel.pose() },
         slots: unsafe { skel.slots() },
         base_bones: skel.base_bones,
+        more: skeleton::added(&unsafe { skel.parents() }, skel.base_bones),
     }
 }
 
@@ -1429,6 +1450,21 @@ pub enum Order {
     Friend,
     /// Into the friend's car.
     Ride,
+    /// The rest is for the test menu.
+    Toggle,
+    Fly,
+    /// The host brings the friend over.
+    Bring,
+    /// To the marker on the map.
+    Marker,
+    GetCar,
+    Repair,
+    Heal,
+    Star,
+    NoStars,
+    Later,
+    Weather,
+    Toast,
 }
 
 pub fn read_order(line: &str) -> Option<Order> {
@@ -1449,6 +1485,18 @@ pub fn read_order(line: &str) -> Option<Order> {
         }
         "friend" => Order::Friend,
         "ride" => Order::Ride,
+        "toggle" => Order::Toggle,
+        "fly" => Order::Fly,
+        "bring" => Order::Bring,
+        "marker" => Order::Marker,
+        "car" => Order::GetCar,
+        "repair" => Order::Repair,
+        "heal" => Order::Heal,
+        "star" => Order::Star,
+        "nostars" => Order::NoStars,
+        "later" => Order::Later,
+        "weather" => Order::Weather,
+        "toast" => Order::Toast,
         _ => return None,
     };
     words.next().is_none().then_some(order)
@@ -1463,6 +1511,8 @@ fn travel(to: [f32; 3]) {
         .unwrap_or_else(PoisonError::into_inner)
         .push(Order::Go(to));
 }
+
+mod trials;
 
 /// Since when the player is on the way to another place.
 static TRAVEL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1495,8 +1545,23 @@ unsafe fn orders() {
                 }
                 None => say("nothing comes from the friend, can't go there"),
             },
+            Order::Toggle => one_world_on((!ON.load(Ordering::Relaxed)).into()),
+            Order::Bring => CALLED.store(true, Ordering::Relaxed),
+            Order::Marker => match unsafe { hook::marker() } {
+                Some(to) => {
+                    unsafe { hook::start_teleport(to) };
+                    *travel = Some(Instant::now());
+                }
+                None => say("there is no marker on the map"),
+            },
+            Order::Fly if travel.is_some() => say("noclip: wait until you have arrived"),
+            _ => unsafe { trials::order(order) },
         }
     }
+    let trip = travel.is_some();
+    drop(travel);
+    unsafe { trials::frame(trip) };
+    let mut travel = TRAVEL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(since) = *travel {
         let there = unsafe { hook::teleported() };
         if there || since.elapsed() > Duration::from_secs(60) {
@@ -1798,6 +1863,61 @@ fn connect() -> Result<(Link, bool), String> {
         .map_err(|e| e.to_string())
 }
 
+static CHAT: Mutex<chat::Chat> = Mutex::new(chat::Chat::new());
+
+fn with_chat<T>(work: impl FnOnce(&mut chat::Chat) -> T) -> T {
+    work(&mut CHAT.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Somebody is typing: the game gets no keys and no mouse.
+pub fn talk_open() -> bool {
+    with_chat(|c| c.is_open())
+}
+
+fn talk_begin() {
+    with_chat(|c| c.open());
+}
+
+/// A key of the open chat.
+pub fn talk_key(key: chat::Typed) {
+    let Some(text) = with_chat(|c| c.press(key)) else {
+        return;
+    };
+    let link = LINK.get().filter(|l| l.friend().is_some());
+    if let Some(link) = link {
+        link.tell(&fight::Event::Say(text.clone()));
+    }
+    let now = Instant::now();
+    with_chat(|c| {
+        c.add(chat::Who::Us, &text, now);
+        if link.is_none() {
+            c.add(
+                chat::Who::Note,
+                "Not sent: your friend is not in the game",
+                now,
+            );
+        }
+    });
+}
+
+/// The friend wrote something.
+pub fn talk_heard(text: &str) {
+    let open = with_chat(|c| {
+        c.add(chat::Who::Friend, text, Instant::now());
+        c.is_open()
+    });
+    if open {
+        return;
+    }
+    // In the game's own way too: that is seen whatever the screen is set to.
+    // The game reads some signs as orders of how to write.
+    let plain: String = text
+        .chars()
+        .map(|c| if matches!(c, '~' | '<' | '>') { ' ' } else { c })
+        .collect();
+    unsafe { hook::toast("Friend", &plain, 6.0) };
+}
+
 fn game_in_front() -> bool {
     let mut process = 0u32;
     // SAFETY: plain queries.
@@ -1808,6 +1928,12 @@ fn game_in_front() -> bool {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
+    // Only errors of this DLL come here. Without it the log says nothing.
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |what| {
+        say(&format!("ERROR in the mod: {what}").replace('\n', " "));
+        before(what);
+    }));
     say(concat!(
         "one world ",
         env!("CARGO_PKG_VERSION"),
@@ -1855,13 +1981,35 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     };
     say(&format!(
         "ready, {role}. F6 = on or off, F7 = to the friend, F8 = into their car, \
-         F5 = the host brings the friend over"
+         F5 = the host brings the friend over, F4 = the test menu, T = the chat"
     ));
 
     const F6: i32 = 0x75;
     const F7: i32 = 0x76;
     const F8: i32 = 0x77;
     const F5: i32 = 0x74;
+    const F4: i32 = 0x73;
+    const ALT: i32 = 0x12;
+    use menu::Key;
+    // Of the number pad, and above the arrows for those who have none.
+    const KEYS: [(i32, Key); 9] = [
+        (F4, Key::Open),
+        (0x68, Key::Up),
+        (0x21, Key::Up),
+        (0x62, Key::Down),
+        (0x22, Key::Down),
+        (0x65, Key::Choose),
+        (0x23, Key::Choose),
+        (0x60, Key::Back),
+        (0x24, Key::Back),
+    ];
+    let mut held = [false; 9];
+    let mut the_menu = menu::Menu::default();
+    let mut screen = overlay::Overlay::default();
+    let mut talk_screen = overlay::Overlay::for_talk();
+    const T: i32 = 0x54;
+    let mut talk_held = false;
+    let mut foot = (Instant::now(), Vec::new());
     let mut down = [false; 4];
     let mut connected = false;
     let mut last = Instant::now();
@@ -1893,6 +2041,46 @@ extern "system" fn run(_: *mut c_void) -> u32 {
                     .push(order);
             }
         }
+        let front = game_in_front();
+        let state_now = menu::Now {
+            host: HOST.load(Ordering::Relaxed),
+            on: ON.load(Ordering::Relaxed),
+            flying: trials::flying(),
+        };
+        for (i, (code, key)) in KEYS.into_iter().enumerate() {
+            // SAFETY: plain queries.
+            let now = unsafe { GetAsyncKeyState(code) } != 0;
+            let new = menu::newly(&mut held[i], now);
+            let closes_game = key == Key::Open && unsafe { GetAsyncKeyState(ALT) } < 0;
+            if new && front && !closes_game {
+                let chosen = the_menu.press(key, state_now);
+                (ORDERS.lock().unwrap_or_else(PoisonError::into_inner)).extend(chosen);
+            }
+        }
+        let showing = front && (the_menu.open || state_now.flying);
+        if showing && (foot.1.is_empty() || foot.0.elapsed() > Duration::from_secs(1)) {
+            foot = (Instant::now(), trials::status(link));
+        }
+        let view = showing.then(|| trials::view(&the_menu, state_now, &foot.1));
+        // SAFETY: this DLL, always from here.
+        unsafe {
+            let module = MODULE.load(Ordering::Relaxed) as _;
+            screen.show(module, GetForegroundWindow(), view);
+            let new = menu::newly(&mut talk_held, GetAsyncKeyState(T) < 0);
+            let with = [0x11, ALT, 0x5B].map(|key| GetAsyncKeyState(key) < 0);
+            if new && front && state_now.on && with == [false; 3] && !talk_open() {
+                talk_begin();
+                if !typing::start(MODULE.load(Ordering::Relaxed)) {
+                    with_chat(|c| c.close());
+                    say("the chat can't have the keys");
+                }
+            }
+            if !state_now.on && talk_open() {
+                with_chat(|c| c.close());
+            }
+            let words = with_chat(|c| c.view(Instant::now())).filter(|_| front);
+            talk_screen.show(module, GetForegroundWindow(), words);
+        }
         if link.connected() != connected {
             connected = !connected;
             say(if connected {
@@ -1911,6 +2099,23 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             }
         }
     }
+}
+
+/// The chat for other programs of the same process, and for the tests: 1 opens
+/// it, 8, 13 and 27 are the keys, the rest are letters. Says if it is open.
+#[unsafe(no_mangle)]
+pub extern "system" fn one_world_chat(key: u32) -> u32 {
+    match key {
+        0 => {}
+        1 => talk_begin(),
+        8 => talk_key(chat::Typed::Back),
+        13 => talk_key(chat::Typed::Send),
+        27 => talk_key(chat::Typed::Close),
+        _ => char::from_u32(key)
+            .into_iter()
+            .for_each(|c| talk_key(chat::Typed::Letter(c))),
+    }
+    talk_open().into()
 }
 
 #[unsafe(no_mangle)]
