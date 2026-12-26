@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 const MAGIC: [u8; 4] = *b"1WLD";
 /// Other versions are refused, so both sides always mean the same.
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 /// Magic, version, kind, session, number.
 const HEAD: usize = 30;
 const TAG: usize = 16;

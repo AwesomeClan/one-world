@@ -8,7 +8,7 @@ use one_world::playback::Playback;
 use one_world::seal::{self, Key, Opened, Refused, Seal};
 use one_world::setup;
 use one_world::skeleton::Source;
-use one_world::wire::{self, Actor, Assembler, Clothes, Film, Packet, Player, Thing};
+use one_world::wire::{self, Actor, Assembler, Clothes, Film, Packet, Player, Ride, Thing};
 use one_world::world::{Act, Follow, Weather, World};
 use one_world::{Order, clock_apart, read_order};
 use std::net::UdpSocket;
@@ -70,6 +70,7 @@ fn walker(seconds: f64) -> Player {
         world: None,
         shot: None,
         dark: false,
+        ride: None,
     }
 }
 
@@ -121,8 +122,18 @@ fn everything_arrives_as_it_was() {
             model: 0x1234_5678_9ABC,
             place: [id as f32, 2.0, 3.0],
             turn: [0.0, 0.0, 0.0, 1.0],
+            carry: 0x55AC_3519,
+            turns: 3,
+            yours: true,
+            away: false,
         })
         .collect();
+    p.ride = Some(Ride {
+        train: 0x4_0060,
+        carriage: 3,
+        place: [1.0, -9.5, 0.5],
+        turn: [0.0, 0.0, 0.0, 1.0],
+    });
     p.world = Some(World {
         weather: Some(weather(0.25)),
         pace: 0.5,
@@ -322,6 +333,10 @@ fn things_go_along() {
             model: 1,
             place: [x + 0.4, y, z + 1.0],
             turn: [0.0, 0.0, 0.0, 1.0],
+            carry: 0x55AC_3519,
+            turns: 3,
+            yours: true,
+            away: false,
         }];
         p
     };

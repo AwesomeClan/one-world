@@ -6,9 +6,10 @@ use crate::car::{Lamps, place_of};
 use crate::cash::Cash;
 use crate::crowd::{is_car, is_person};
 use crate::doors;
-use crate::fight::{Causes, Dents, Event, Front, Glass, Hurt, MINE, One, Shot, YOURS};
+use crate::fight::{Causes, Dents, Event, Front, Glass, Hurt, MINE, One, Shot, Song, YOURS};
 use crate::garage::Someone;
 use crate::hook::{self, Handle};
+use crate::lights::Lights;
 use crate::link::Link;
 use crate::map;
 use crate::marks;
@@ -129,8 +130,10 @@ pub struct Battle {
     told_marked: HashMap<u32, ([u8; 5], Instant)>,
     trains: trains::Told,
     their_trains: trains::Shown,
+    /// The host's traffic lights, as told or as heard.
+    lights: Lights,
     /// The song that was moved last, and how often in a row.
-    moved_song: (u32, f32, u8),
+    moved_song: (u32, u32, u8),
     map: map::Told,
     their_map: map::Waits,
     said: talk::Heard,
@@ -162,12 +165,11 @@ const MARKED_MORE: u8 = 5;
 const MARKED_AGAIN: Duration = Duration::from_secs(10);
 /// As near as this the friend's horn counts as ours, in metres.
 const TOGETHER: f32 = 25.0;
-/// How often the host says where its songs are, what is close enough, and
-/// lengths of the same song, all in seconds.
-const SONGS: Duration = Duration::from_secs(5);
+/// How often the host says where its songs are, and what is close enough, in
+/// seconds.
+const SONGS: Duration = Duration::from_secs(2);
 const IN_TUNE: f32 = 0.7;
-const SAME_SONG: f32 = 0.05;
-const SONG_TRIES: u8 = 3;
+const SONG_TRIES: u8 = 5;
 
 impl Battle {
     /// Nothing is shared any more.
@@ -259,10 +261,14 @@ impl Battle {
                 let mut players: Vec<_> = players.map(|p| place_of(&hook::matrix(p))).collect();
                 players.push(friend);
                 self.trains.tell(link, &players);
+                self.lights.tell(link);
             } else if scene.live {
-                self.their_trains.step();
+                self.their_trains.step(me);
             } else {
                 self.their_trains.clear();
+            }
+            if !scene.host {
+                self.lights.step();
             }
             if !me.is_null() {
                 self.broken
@@ -477,28 +483,43 @@ impl Battle {
         }
     }
 
-    /// Only within the same song: which one comes next is up to each game.
-    unsafe fn sing(&mut self, station: u32, [at, long]: [f32; 2]) {
-        let Some([own, own_long]) = (unsafe { hook::song(station) }) else {
+    /// Our station plays what the host's does: it goes on with the same songs,
+    /// and one that is somewhere else in its programme jumps there.
+    unsafe fn sing(&mut self, station: u32, told: Song) {
+        unsafe { hook::plan_song(station, told) };
+        let Some(own) = (unsafe { hook::song(station) }) else {
             return;
         };
-        if (own_long - long).abs() > SAME_SONG || at >= own_long {
+        let same = own.now[1] == told.now[1];
+        if same && (own.at - told.at).abs() < IN_TUNE {
+            self.moved_song = (0, 0, 0);
             return;
         }
-        if (own - at).abs() < IN_TUNE {
-            self.moved_song = (0, 0.0, 0);
-            return;
-        }
-        let (which, length, times) = self.moved_song;
-        let times = match which == station && length == long {
+        let (which, track, times) = self.moved_song;
+        let times = match which == station && track == told.now[1] {
             true => times,
             false => 0,
         };
         // One that will not move is left alone, it would only stutter.
-        if times < SONG_TRIES {
-            self.moved_song = (station, long, times + 1);
-            unsafe { hook::move_song(station, at) };
+        if times >= SONG_TRIES {
+            return;
         }
+        let rest = (own.long - own.at).max(0.0);
+        if same {
+            if told.at >= own.long {
+                return;
+            }
+            unsafe { hook::move_song(station, told.at) };
+        } else {
+            // The one after this is the right one, or has to go first: what is
+            // chosen after that comes from the plan.
+            let Some(next) = own.next else {
+                return;
+            };
+            let into = if next[1] == told.now[1] { told.at } else { 0.5 };
+            unsafe { hook::skip_song(station, rest + into) };
+        }
+        self.moved_song = (station, told.now[1], times + 1);
     }
 
     /// The music of the host's mission. One that says the same again within a
@@ -660,9 +681,10 @@ impl Battle {
                 Event::Mark(id, mark) if !scene.host => unsafe { self.copies.show(id, mark) },
                 Event::NoMark(id) if !scene.host => unsafe { self.copies.hide(id) },
                 Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
-                Event::Cash(amounts) if !scene.host => self.cash.heard(amounts),
+                Event::Cash(told) => self.cash.heard(told, scene.host),
                 Event::Music(which) if !scene.host => unsafe { hook::play_music(which) },
                 Event::Train(train) if !scene.host => self.their_trains.heard(train),
+                Event::Light(light) if !scene.host => self.lights.heard(light, Instant::now()),
                 Event::Song(station, song) if !scene.host => unsafe { self.sing(station, song) },
                 Event::Talk(talk) if !scene.host => self.said.talk(talk, Instant::now()),
                 Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
@@ -698,9 +720,9 @@ impl Battle {
                 Event::Mark(..)
                 | Event::NoMark(_)
                 | Event::Door(..)
-                | Event::Cash(_)
                 | Event::Music(_)
                 | Event::Song(..)
+                | Event::Light(_)
                 | Event::Train(_)
                 | Event::Talk(_)
                 | Event::Map(_)

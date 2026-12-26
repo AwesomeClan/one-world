@@ -99,12 +99,25 @@ pub struct Player {
     pub clothes: Clothes,
     /// What they hold, carry or have dropped.
     pub things: Vec<Thing>,
+    /// The train they are on.
+    pub ride: Option<Ride>,
     /// Only the host says what the world is like.
     pub world: Option<World>,
     /// The same.
     pub shot: Option<Film>,
     /// The host's story has the screen black.
     pub dark: bool,
+}
+
+/// Where somebody stands or sits on a train, seen from the carriage: the
+/// trains of the two games are never in quite the same place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ride {
+    /// The host's number of the train.
+    pub train: u32,
+    pub carriage: u8,
+    pub place: [f32; 3],
+    pub turn: [f32; 4],
 }
 
 /// A cutscene of the story: what its camera sees.
@@ -134,6 +147,14 @@ pub struct Thing {
     pub model: u64,
     pub place: [f32; 3],
     pub turn: [f32; 4],
+    /// How it is carried when somebody may pick it up now, 0 if not.
+    pub carry: u32,
+    /// How often it went from one to the other: the newest word counts.
+    pub turns: u16,
+    /// The number is from the one who gets this: their thing, which we have.
+    pub yours: bool,
+    /// The other one has it; this only repeats where.
+    pub away: bool,
 }
 
 /// What someone wears, in the game's own numbers.
@@ -354,6 +375,17 @@ pub fn pack(p: &Player) -> Vec<u8> {
         for v in t.place.iter().chain(&t.turn) {
             out.extend(v.to_le_bytes());
         }
+        out.extend(t.carry.to_le_bytes());
+        out.extend(t.turns.to_le_bytes());
+        out.push(u8::from(t.yours) | u8::from(t.away) << 1);
+    }
+    out.push(u8::from(p.ride.is_some()));
+    if let Some(ride) = &p.ride {
+        out.extend(ride.train.to_le_bytes());
+        out.push(ride.carriage);
+        for v in ride.place.iter().chain(&ride.turn) {
+            out.extend(v.to_le_bytes());
+        }
     }
     if let Some(world) = &p.world {
         out.push(world.weather.is_some().into());
@@ -458,6 +490,11 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
     let things = (0..things)
         .map(|_| unpack_thing(&mut r))
         .collect::<Option<_>>()?;
+    let ride = match r.byte()? {
+        0 => None,
+        1 => Some(unpack_ride(&mut r)?),
+        _ => return None,
+    };
     let world = if has & 8 != 0 {
         Some(unpack_world(&mut r)?)
     } else {
@@ -492,6 +529,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         world,
         shot,
         dark: has & 128 != 0,
+        ride,
     })
 }
 
@@ -549,13 +587,29 @@ fn unpack_world(r: &mut Reader) -> Option<World> {
     })
 }
 
+fn unpack_ride(r: &mut Reader) -> Option<Ride> {
+    Some(Ride {
+        train: u32::from_le_bytes(r.take()?),
+        carriage: r.byte()?,
+        // No carriage is longer.
+        place: [r.float(60.0)?, r.float(60.0)?, r.float(60.0)?],
+        turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
+    })
+}
+
 fn unpack_thing(r: &mut Reader) -> Option<Thing> {
-    let thing = Thing {
+    let mut thing = Thing {
         id: u32::from_le_bytes(r.take()?),
         model: u64::from_le_bytes(r.take()?),
         place: [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?],
         turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
+        carry: u32::from_le_bytes(r.take()?),
+        turns: u16::from_le_bytes(r.take()?),
+        yours: false,
+        away: false,
     };
+    let what = r.byte()?;
+    (thing.yours, thing.away) = (what & 1 != 0, what & 2 != 0);
     (thing.id != 0 && thing.model != 0).then_some(thing)
 }
 

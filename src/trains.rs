@@ -3,13 +3,16 @@
 //! is too far off.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::car::place_of;
+use crate::car::{place_of, turn_of};
 use crate::fight::Event;
 use crate::hook::{self, Handle};
 use crate::link::Link;
-use crate::skeleton::apart;
+use crate::skeleton::{apart, put_to, seen_from};
+use crate::street::stance;
+use crate::wire::{Player, Ride};
 
 /// A whole train, by its first carriage.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +36,13 @@ const GONE: Duration = Duration::from_secs(3);
 /// Further off than this it is put right, but not all the time.
 const OFF: f32 = 5.0;
 const PUTS: Duration = Duration::from_secs(2);
+/// The same with our player on it: that would throw them off.
+const OFF_RIDDEN: f32 = 60.0;
+/// It comes nearer to where it should be by running a little faster or slower.
+const CLOSE: f32 = 0.5;
+const HASTE: f32 = 3.0;
+/// What somebody on a train has in their hands is no further away.
+const ARM: f32 = 2.5;
 /// Until one that could not be made, or went away, is asked for again.
 const AGAIN: Duration = Duration::from_secs(5);
 /// Nothing on rails is faster.
@@ -40,6 +50,71 @@ pub const FASTEST: f32 = 120.0;
 
 fn ahead(heading: f32) -> [f32; 2] {
     [-heading.sin(), heading.cos()]
+}
+
+/// The host's trains in the guest's game, by the host's numbers.
+static THEIRS: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
+
+/// Where on which train our player is.
+///
+/// # Safety
+/// `person` is a living person of this frame. See `hook::set_clock`.
+pub unsafe fn ride(person: *const u8, host: bool, place: [f32; 3], turn: [f32; 4]) -> Option<Ride> {
+    unsafe {
+        let below = hook::carriage_under(person)?;
+        let (mut train, first, carriage) = hook::train_of(below)?;
+        if !host {
+            let theirs = THEIRS.lock().unwrap_or_else(PoisonError::into_inner);
+            train = theirs.iter().find(|t| hook::vehicle(t.1) == first)?.0;
+        }
+        let whose = hook::matrix(below);
+        let (place, turn) = seen_from((place_of(&whose), turn_of(&whose)), place, turn);
+        Some(Ride {
+            train,
+            carriage,
+            place,
+            turn,
+        })
+    }
+}
+
+/// Puts the friend where they are on that train here, with what they hold.
+///
+/// # Safety
+/// See `hook::set_clock`.
+pub unsafe fn along(friend: &mut Player, host: bool) {
+    let Some(ride) = friend.ride else {
+        return;
+    };
+    let first = if host {
+        unsafe { hook::train_by(ride.train) }
+    } else {
+        let theirs = THEIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        let handle = theirs.iter().find(|t| t.0 == ride.train);
+        handle
+            .map(|t| unsafe { hook::vehicle(t.1) })
+            .filter(|v| !v.is_null())
+    };
+    let Some(whose) = first
+        .and_then(|first| unsafe { hook::further(first, ride.carriage) })
+        .map(|one| unsafe { hook::matrix(one) })
+    else {
+        return;
+    };
+    let was = stance(friend.place, friend.heading, friend.lean);
+    let is = put_to((place_of(&whose), turn_of(&whose)), ride.place, ride.turn);
+    for thing in &mut friend.things {
+        if thing.carry == 0 && apart(thing.place, was.0) < ARM {
+            let (place, turn) = seen_from(was, thing.place, thing.turn);
+            (thing.place, thing.turn) = put_to(is, place, turn);
+        }
+    }
+    friend.place = is.0;
+    let [x, y, z, w] = is.1;
+    friend.heading = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+    if friend.lean.is_some() {
+        friend.lean = Some(is.1);
+    }
 }
 
 #[derive(Default)]
@@ -132,12 +207,22 @@ impl Shown {
         for (_, copy) in self.all.drain() {
             unsafe { gone(copy.handle) };
         }
+        THEIRS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
+    /// `me` is our player, or null.
+    ///
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn step(&mut self) {
+    pub unsafe fn step(&mut self, me: *const u8) {
         let now = Instant::now();
+        let ridden = (!me.is_null())
+            .then(|| unsafe { hook::train_of(hook::carriage_under(me)?) })
+            .flatten()
+            .map(|train| train.1);
         for (order, handle) in hook::made_trains() {
             match self.all.values_mut().find(|c| c.order == Some(order)) {
                 Some(copy) => (copy.order, copy.handle) = (None, Some(handle)),
@@ -164,9 +249,20 @@ impl Shown {
             let first = copy.handle.map(|h| unsafe { hook::vehicle(h) });
             match (copy.handle, first) {
                 (Some(handle), Some(first)) if !first.is_null() => unsafe {
-                    hook::run_train(handle, told.speed);
                     let is = place_of(&hook::matrix(first));
-                    if apart(is, place) > OFF && copy.put.is_none_or(|at| now - at > PUTS) {
+                    let ahead = (place[0] - is[0]) * x + (place[1] - is[1]) * y;
+                    let haste = if ahead.abs() > CLOSE {
+                        (ahead * 0.4).clamp(-HASTE, HASTE)
+                    } else {
+                        0.0
+                    };
+                    hook::run_train(handle, told.speed + haste);
+                    let most = if ridden == Some(first) {
+                        OFF_RIDDEN
+                    } else {
+                        OFF
+                    };
+                    if apart(is, place) > most && copy.put.is_none_or(|at| now - at > PUTS) {
                         copy.put = Some(now);
                         hook::put_train(handle, place, told.heading);
                     }
@@ -180,6 +276,9 @@ impl Shown {
                 _ => {}
             }
         }
+        let all = self.all.iter();
+        *THEIRS.lock().unwrap_or_else(PoisonError::into_inner) =
+            all.filter_map(|(id, c)| Some((*id, c.handle?))).collect();
     }
 }
 

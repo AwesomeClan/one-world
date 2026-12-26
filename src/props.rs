@@ -13,6 +13,13 @@ const LATE: Duration = Duration::from_secs(10);
 /// What was let go is followed this long and this far.
 const LEFT: Duration = Duration::from_secs(300);
 const FAR: f32 = 60.0;
+/// So long it has to lie still, within this, before somebody else can have it.
+const STILL: Duration = Duration::from_millis(800);
+const MOVED: f32 = 0.03;
+/// Pushed away here while it still lies there in the other game: put back.
+const STRAY: f32 = 1.0;
+/// The friend has one of ours and says no more about it.
+const SILENT: Duration = Duration::from_secs(3);
 
 const fn name(text: &str) -> u32 {
     let (text, mut hash, mut i) = (text.as_bytes(), 0u32, 0);
@@ -52,11 +59,68 @@ struct Mine {
     handle: Handle,
     /// Since when it is out of their hands.
     left: Option<Instant>,
+    turns: u16,
+    /// When the friend last said that they have it.
+    away: Option<Instant>,
+    lying: Lying,
 }
 
 struct Copy {
     id: u32,
     handle: Handle,
+    turns: u16,
+    /// We picked it up: the friend's game shows it where ours has it.
+    ours: bool,
+    left: Option<Instant>,
+    lying: Lying,
+}
+
+/// Something that the other game moves. Once it lies still it is a thing like
+/// any other here, so that our player can pick it up.
+#[derive(Default)]
+struct Lying {
+    at: Option<([f32; 3], Instant)>,
+    asked: bool,
+    free: bool,
+}
+
+impl Lying {
+    /// # Safety
+    /// `object` is what `handle` stands for in this frame.
+    unsafe fn follow(&mut self, handle: Handle, object: *const u8, to: &Thing) {
+        let now = Instant::now();
+        let strayed =
+            self.free && apart(place_of(&unsafe { hook::matrix(object) }), to.place) > STRAY;
+        let same = self
+            .at
+            .filter(|at| !strayed && apart(at.0, to.place) < MOVED);
+        let (_, since) = *self.at.insert(same.unwrap_or((to.place, now)));
+        let ready = to.carry != 0 && since.elapsed() >= STILL;
+        if self.free {
+            if ready {
+                return;
+            }
+            self.free = false;
+            unsafe { hook::hold_still(handle) };
+        }
+        unsafe { hook::move_object(object, to.place, to.turn) };
+        if !ready {
+            return;
+        }
+        unsafe {
+            if hook::carry_way(object) == 0 {
+                if !self.asked {
+                    self.asked = true;
+                    hook::ask_carry(handle, to.carry);
+                }
+                if !hook::make_carriable(handle, to.carry) {
+                    return;
+                }
+            }
+            hook::loosen(handle);
+        }
+        self.free = true;
+    }
 }
 
 #[derive(Default)]
@@ -67,6 +131,11 @@ pub struct Props {
     ordered: Vec<(u32, Instant)>,
     /// Models this game would not make.
     refused: Vec<u64>,
+}
+
+/// Whether the first count is the newer one.
+fn newer(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) > 0
 }
 
 fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -101,13 +170,42 @@ impl Props {
         };
         for thing in &mut self.mine {
             thing.left.get_or_insert_with(Instant::now);
+            if thing.away.is_some_and(|t| t.elapsed() >= SILENT) {
+                thing.away = None;
+                thing.turns = thing.turns.wrapping_add(1);
+                unsafe { hook::loosen(thing.handle) };
+            }
+        }
+        for copy in &mut self.copies {
+            copy.left.get_or_insert_with(Instant::now);
         }
         let spots = SPOTS.map(|spot| unsafe { hook::held(me.handle, spot) });
         let guns = [0, 1].map(|hand| unsafe { hook::gun(me.handle, hand) });
         let here = place_of(&unsafe { hook::matrix(me.person) });
-        let hands: Vec<_> = spots.into_iter().chain(guns).collect();
+        // Large things are carried without being in a hand; people are not things.
+        let carried = Some(unsafe { hook::carried(me.handle) })
+            .filter(|c| c[0] != 0 && unsafe { !hook::object(*c).is_null() });
+        let hands: Vec<_> = spots.into_iter().chain(guns).chain(carried).collect();
         // What is screwed onto a gun is a thing of its own.
         let parts = unsafe { hook::fastened(&hands, here) };
+        for held in &hands {
+            // Something of the friend's that our player picked up.
+            if let Some(copy) = self.copies.iter_mut().find(|c| c.handle == *held) {
+                copy.left = None;
+                if !copy.ours {
+                    copy.ours = true;
+                    copy.turns = copy.turns.wrapping_add(1);
+                    unsafe { hook::loosen(copy.handle) };
+                }
+            }
+            // And one of ours that the friend had.
+            if let Some(mine) = self.mine.iter_mut().find(|m| m.handle == *held)
+                && mine.away.take().is_some()
+            {
+                mine.turns = mine.turns.wrapping_add(1);
+                unsafe { hook::loosen(mine.handle) };
+            }
+        }
         for held in hands.into_iter().chain(parts).chain(scene) {
             // Not what only shows something of the friend's.
             if held[0] == 0 || self.copies.iter().any(|c| c.handle == held) {
@@ -121,6 +219,9 @@ impl Props {
                     id: self.number,
                     handle: held,
                     left: None,
+                    turns: 0,
+                    away: None,
+                    lying: Lying::default(),
                 });
             }
         }
@@ -133,10 +234,8 @@ impl Props {
             }
             let matrix = unsafe { hook::matrix(object) };
             let place = place_of(&matrix);
-            if thing
-                .left
-                .is_some_and(|t| t.elapsed() >= LEFT || apart(place, here) >= FAR)
-            {
+            let gone = |t: Instant| t.elapsed() >= LEFT || apart(place, here) >= FAR;
+            if thing.away.is_none() && thing.left.is_some_and(gone) {
                 return false;
             }
             // Something put away stays in the world, unseen.
@@ -148,19 +247,42 @@ impl Props {
                         model,
                         place,
                         turn: turn_of(&matrix),
+                        carry: thing.left.map_or(0, |_| unsafe { hook::carry_way(object) }),
+                        turns: thing.turns,
+                        yours: false,
+                        away: thing.away.is_some(),
                     });
                 }
             }
             true
         });
+        for copy in self.copies.iter().filter(|c| c.ours) {
+            let object = unsafe { hook::object(copy.handle) };
+            if object.is_null() {
+                continue;
+            }
+            let matrix = unsafe { hook::matrix(object) };
+            out.push(Thing {
+                id: copy.id,
+                model: unsafe { hook::model(copy.handle) }.max(1),
+                place: place_of(&matrix),
+                turn: turn_of(&matrix),
+                carry: copy.left.map_or(0, |_| unsafe { hook::carry_way(object) }),
+                turns: copy.turns,
+                yours: true,
+                away: false,
+            });
+        }
         // The oldest go first, those in hand are the newest or still used.
         while out.len() > MOST_THINGS {
             let old = out
                 .iter()
-                .position(|t| self.mine.iter().any(|m| m.id == t.id && m.left.is_some()))
+                .position(|t| {
+                    !t.yours && self.mine.iter().any(|m| m.id == t.id && m.left.is_some())
+                })
                 .unwrap_or(0);
-            let id = out.remove(old).id;
-            self.mine.retain(|m| m.id != id);
+            let old = out.remove(old);
+            self.mine.retain(|m| old.yours || m.id != old.id);
         }
         out
     }
@@ -169,7 +291,32 @@ impl Props {
     ///
     /// # Safety
     /// In place of the game's scripts step.
-    pub unsafe fn show(&mut self, theirs: &[Thing]) {
+    pub unsafe fn show(&mut self, things: &[Thing]) {
+        let (had, theirs): (Vec<Thing>, Vec<Thing>) = things.iter().partition(|t| t.yours);
+        let theirs = &theirs[..];
+        for thing in &had {
+            let Some(mine) = self.mine.iter_mut().find(|m| m.id == thing.id) else {
+                continue;
+            };
+            let object = unsafe { hook::object(mine.handle) };
+            if object.is_null() {
+                continue;
+            }
+            if newer(thing.turns, mine.turns) {
+                // They picked it up, maybe while we were about to.
+                mine.turns = thing.turns;
+                mine.away = Some(Instant::now());
+                mine.lying = Lying::default();
+                unsafe {
+                    hook::let_go(mine.handle);
+                    hook::hold_still(mine.handle);
+                }
+            }
+            if mine.away.is_some() && mine.turns == thing.turns {
+                mine.away = Some(Instant::now());
+                unsafe { mine.lying.follow(mine.handle, object, thing) };
+            }
+        }
         for (id, handle) in hook::made_objects() {
             let awaited = self.ordered.iter().position(|o| o.0 == id);
             if awaited.is_some_and(|at| {
@@ -177,19 +324,39 @@ impl Props {
                 theirs.iter().any(|t| t.id == id)
             }) {
                 unsafe { hook::hold_still(handle) };
-                self.copies.push(Copy { id, handle });
+                self.copies.push(Copy {
+                    id,
+                    handle,
+                    turns: 0,
+                    ours: false,
+                    left: None,
+                    lying: Lying::default(),
+                });
             } else {
                 unsafe { hook::delete_object(handle) };
             }
         }
         self.ordered
             .retain(|o| o.1.elapsed() < LATE && theirs.iter().any(|t| t.id == o.0));
-        self.copies.retain(|copy| {
+        self.copies.retain_mut(|copy| {
             let wanted = theirs.iter().find(|t| t.id == copy.id);
             let object = unsafe { hook::object(copy.handle) };
             match wanted {
                 Some(thing) if !object.is_null() => {
-                    unsafe { hook::move_object(object, thing.place, thing.turn) };
+                    if copy.ours {
+                        // They have it again; of two at once the owner gets it.
+                        if thing.away || newer(copy.turns, thing.turns) {
+                            return true;
+                        }
+                        copy.ours = false;
+                        copy.lying = Lying::default();
+                        unsafe {
+                            hook::let_go(copy.handle);
+                            hook::hold_still(copy.handle);
+                        }
+                    }
+                    copy.turns = thing.turns;
+                    unsafe { copy.lying.follow(copy.handle, object, thing) };
                     true
                 }
                 None if !object.is_null() => {

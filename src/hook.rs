@@ -3,11 +3,12 @@
 //! of a frame that runs the scripts.
 
 use crate::car::{self, Car, Lamps, Look, Matrix, PRESET};
-use crate::cash::{Change, Stack};
+use crate::cash::{Account, Change, Stack};
 use crate::doors::{MOST as MOST_DOORS, Order};
 use crate::effect::View;
-use crate::fight::{Blast, Blood, Front, Glass, Hit, Hurt, NOBODY, Shot, Verdict};
+use crate::fight::{Blast, Blood, Front, Glass, Hit, Hurt, NOBODY, Shot, Song, Track, Verdict};
 use crate::garage::Someone;
+use crate::lights::{Held, Light};
 use crate::map;
 use crate::marks::{MOST_CHANGES, Mark};
 use crate::skeleton::{apart, metres};
@@ -193,6 +194,17 @@ const OBJECT_BY: usize = 0x133_BBD0;
 const OBJECT_ORDER: usize = 0x86_E840;
 const OBJECT_SEND: usize = 0x127_6FA0;
 const OBJECT_ROOM: usize = 0x509_CE30;
+/// `fn(thing) -> task` of one that somebody can pick up; the task has a pointer
+/// to the way it is carried, which has its name.
+const CARRY_TASK: usize = 0xB0_7760;
+const CARRY_WAY: usize = 0x150;
+/// Script functions: get a way to carry (`way, thing`), whether it is there,
+/// make something fit to be picked up, let go of it, and what someone carries.
+const CARRY_ASK: usize = 0x44C_22E0;
+const CARRY_READY: usize = 0x44B_F900;
+const CARRIABLE: usize = 0x44C_45B0;
+const LET_GO: usize = 0x4BC_9330;
+const CARRIED: usize = 0x4BC_AD20;
 /// Script functions for objects.
 const COLLISION: usize = 0x3C1_34D0;
 /// Makes a list ready to be worn, and puts it on someone.
@@ -293,6 +305,9 @@ const PUT_HEADING: usize = 0x3C1_3640;
 const PUT_HEADING_EXACT: usize = 0x3C1_35B0;
 const PUT: usize = 0x3C1_3760;
 const PUT_EXACT: usize = 0x3C1_36D0;
+/// Scripts ask here whether one hurt the other: a person, by whom, in which
+/// ways, one yes or no.
+const HURT_BY: usize = 0x3C0_81B0;
 /// The last thing the story does when a mission fails, and when that is
 /// cleared away. Both change the screen; nobody else calls them.
 const FAILED: usize = 0x446_4300;
@@ -365,9 +380,60 @@ const PLAYS: usize = 0x7_4630;
 const SONG_AT: usize = 0x51D_3B90;
 const SONG_LONG: usize = 0x4FC_4550;
 const MOVE_SONG: usize = 0x4BF_97B0;
+/// The junctions that are there now: a table by their node in the road map,
+/// in groups of 16 with a byte for each place in front.
+const JUNCTIONS: usize = 0xA1E_78C0;
+/// Milliseconds the junctions go by.
+const LIGHT_CLOCK: usize = 0xA95_5174;
+/// In a junction: its node, how long its round is, how far that is moved,
+/// what it is held to (how, which ways, for how long, since when), and
+/// whether it is in use.
+const JUNCTION_NODE: usize = 0xBE0;
+const JUNCTION_ROUND: usize = 0xBE4;
+const JUNCTION_MOVED: usize = 0xBE8;
+const JUNCTION_HELD: usize = 0xC30;
+const JUNCTION_WAYS: usize = 0xC34;
+const JUNCTION_HOLDS: usize = 0xC38;
+const JUNCTION_SINCE: usize = 0xC3C;
+const JUNCTION_USED: usize = 0xC64;
+/// `fn(node) -> junction`, null when it is not in use.
+const JUNCTION_BY: usize = 0x154_5C40;
+/// `fn(round, moved) -> where in the round`: here for its clock.
+const JUNCTION_AT: usize = 0x51E_BB90;
+/// `fn(station, seconds)`: ahead, also into the next song.
+const SKIP_SONG: usize = 0x243_D2D0;
+/// `fn(station, request)` decides what comes next and writes it down, and
+/// `fn(station) -> bool` whether that is needed now.
+const PICK_SONG: usize = 0x245_DDB0;
+const NEED_SONG: usize = 0x51C_C9A0;
+/// `fn(2) -> where data is found`, `fn(that, name, type) -> data`.
+const DATA_FROM: usize = 0x4DD_B100;
+const DATA_BY: usize = 0x4E7_E0F0;
+const KIND_TYPE: u32 = 0x1C;
+const TRACK_TYPE: u32 = 0xF;
+/// In a station: how much is lined up, where, and the lock for it.
+const LINED_UP: usize = 0x14;
+const LINE: usize = 0x18;
+const LINE_LOCK: usize = 0x158;
+/// In what is lined up: how it is doing (6 is over), what for, and its data.
+const TRACK_STATE: usize = 0x54;
+const TRACK_FOR: usize = 0x90;
+const TRACK_KIND: usize = 0x2F0;
 /// `fn(number) -> the part of a carriage`: its kind of train at +0x18, which
 /// carriage it is at +0x19. The kinds are 0x48 bytes each, their names first.
 const CARRIAGE: usize = 0x5E_F460;
+/// `fn(vehicle) -> vehicle` for the first carriage of its train, and
+/// `fn(first, how many further) -> vehicle`.
+const FIRST_CARRIAGE: usize = 0x58D_AB70;
+const NEXT_CARRIAGE: usize = 0x383_2900;
+/// `fn(person's number) -> part` that knows what they stand on, `fn(u32) ->
+/// entity` for the short handle in it, and `fn(entity) -> entity` for the last
+/// one that something is fastened to, itself if to none.
+const GROUND_PART: usize = 0x4E6_3D10;
+const STANDS: usize = 0xB79;
+const STANDS_ON: usize = 0x688;
+const BY_SHORT: usize = 0x500_21B0;
+const FASTENED_TO: usize = 0x4F5_15E0;
 const TRAIN_KINDS: usize = 0xA4A_03D0;
 const TRAIN_KINDS_COUNT: usize = 0xA4A_03D8;
 /// Is there room for one, how fast it runs, and where it is.
@@ -511,7 +577,140 @@ const THIS_THREAD: usize = 0x117_12A0;
 const THREAD_LIVES: usize = 0x446_9A40;
 
 /// The start of each function, so that another build is left alone.
-const EXPECTED: [(usize, &[u8]); 256] = [
+const EXPECTED: [(usize, &[u8]); 275] = [
+    (
+        JUNCTION_BY,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x66, 0x83, 0xf9, 0xff, 0x0f, 0x84, 0xf6, 0x00,
+            0x00, 0x00,
+        ],
+    ),
+    (
+        JUNCTION_AT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x89, 0xcf, 0xe8, 0x21, 0x98, 0xde,
+            0xff, 0x01,
+        ],
+    ),
+    (
+        SKIP_SONG,
+        &[
+            0x8a, 0x81, 0x50, 0x06, 0x00, 0x00, 0x84, 0xc0, 0x75, 0x10, 0xc5, 0xf3, 0x58, 0x81,
+            0xa8, 0x03,
+        ],
+    ),
+    (
+        PICK_SONG,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00, 0x48, 0x8b,
+            0x05, 0x35,
+        ],
+    ),
+    (
+        NEED_SONG,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0xb1, 0x58,
+            0x01, 0x00,
+        ],
+    ),
+    (
+        DATA_FROM,
+        &[
+            0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0x96, 0x32, 0x87, 0x02, 0x48, 0x8b, 0x04, 0xc2,
+            0xc3, 0xcc,
+        ],
+    ),
+    (
+        DATA_BY,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45, 0x31, 0xc9, 0x44, 0x89, 0xc7, 0x48,
+            0x89, 0xcb,
+        ],
+    ),
+    (
+        GROUND_PART,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        BY_SHORT,
+        &[
+            0x48, 0x8b, 0x15, 0x91, 0xd1, 0xbb, 0x05, 0x0f, 0xb7, 0xc1, 0x41, 0x89, 0xc8, 0x41,
+            0xc1, 0xe8,
+        ],
+    ),
+    (
+        FASTENED_TO,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00,
+            0xe8, 0x5d,
+        ],
+    ),
+    (
+        FIRST_CARRIAGE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00,
+            0xe8, 0x9d,
+        ],
+    ),
+    (
+        NEXT_CARRIAGE,
+        &[
+            0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xc8, 0x84, 0xd2, 0x74, 0x1e, 0x89, 0xd3,
+            0x8b, 0x88,
+        ],
+    ),
+    (
+        CARRY_TASK,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x63, 0xeb, 0x45, 0x04, 0x84,
+            0xc0, 0x75,
+        ],
+    ),
+    (
+        CARRY_ASK,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        CARRY_READY,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3f, 0x48,
+        ],
+    ),
+    (
+        CARRIABLE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x58, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x51, 0x48,
+        ],
+    ),
+    (
+        LET_GO,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        CARRIED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x61, 0x48,
+        ],
+    ),
+    (
+        HURT_BY,
+        &[
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89,
+            0xce, 0x0f,
+        ],
+    ),
     (
         SKIN,
         &[
@@ -3427,6 +3626,76 @@ pub unsafe fn hold_still([a, b]: Handle) {
     unsafe { bump([a, b], false) };
 }
 
+/// It lies in the world like any other thing.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn loosen([a, b]: Handle) {
+    unsafe {
+        call(FREEZE, &mut [a, b, 0]);
+        bump([a, b], true);
+    }
+}
+
+/// How this is carried when it can be picked up, else 0.
+///
+/// # Safety
+/// `object` is a living object of this frame. See `set_clock`.
+pub unsafe fn carry_way(object: *const u8) -> u32 {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let task = game::<unsafe extern "system" fn(*const u8) -> *const u8>(CARRY_TASK)(object);
+        if task.is_null() {
+            return 0;
+        }
+        let way = task.add(CARRY_WAY).cast::<*const u8>().read();
+        if way.is_null() {
+            0
+        } else {
+            way.add(8).cast::<u32>().read()
+        }
+    }
+}
+
+/// Gets what the game needs to carry this in that way.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn ask_carry([a, b]: Handle, way: u32) {
+    unsafe { call(CARRY_ASK, &mut [way.into(), a, b]) };
+}
+
+/// Makes it fit to be picked up; `false` as long as the game is not ready.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn make_carriable([a, b]: Handle, way: u32) -> bool {
+    unsafe {
+        if call(CARRY_READY, &mut [way.into(), a, b]) as u8 == 0 {
+            return false;
+        }
+        call(CARRIABLE, &mut [a, b, way.into(), 0, 0, 0, 0]);
+    }
+    true
+}
+
+/// Out of the hands of whoever has it.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn let_go([a, b]: Handle) {
+    unsafe { call(LET_GO, &mut [a, b, 0, 0]) };
+}
+
+/// The first thing (or person) that someone carries.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn carried([a, b]: Handle) -> Handle {
+    let back = unsafe { call_wide(CARRIED, &mut [a, b]) };
+    [back[0], back[1]]
+}
+
 /// Whether anybody can touch it.
 ///
 /// # Safety
@@ -4042,6 +4311,74 @@ pub unsafe fn trains() -> Vec<(u32, u32, [f32; 3], f32)> {
     .collect()
 }
 
+/// The carriage that someone stands or sits on, or is held by.
+///
+/// # Safety
+/// `person` is a living person of this frame. See `set_clock`.
+pub unsafe fn carriage_under(person: *const u8) -> Option<*const u8> {
+    type Of = unsafe extern "system" fn(*const u8) -> *const u8;
+    let below = unsafe {
+        let _lock = ScriptLock::take();
+        let number = person.add(0x9C).cast::<u32>().read();
+        let part = game::<unsafe extern "system" fn(u32) -> *const u8>(GROUND_PART)(number);
+        let mut below = std::ptr::null();
+        if !part.is_null() && part.add(STANDS).read() & 8 != 0 {
+            let short = part.add(STANDS_ON).cast::<u64>().read();
+            below = game::<unsafe extern "system" fn(u64) -> *const u8>(BY_SHORT)(short);
+        }
+        if below.is_null() {
+            below = person;
+        }
+        game::<Of>(FASTENED_TO)(below)
+    };
+    let vehicle = !below.is_null() && unsafe { below.add(0x30).read() } == 2;
+    (vehicle && unsafe { carriage_part(below) }.is_some()).then_some(below)
+}
+
+/// The number and the first carriage of the train this is a part of, and its
+/// place in it.
+///
+/// # Safety
+/// `carriage` is a living one of this frame. See `set_clock`.
+pub unsafe fn train_of(carriage: *const u8) -> Option<(u32, *const u8, u8)> {
+    let at = unsafe { carriage_part(carriage)?.add(0x19).read() };
+    let first = unsafe {
+        let _lock = ScriptLock::take();
+        game::<unsafe extern "system" fn(*const u8) -> *const u8>(FIRST_CARRIAGE)(carriage)
+    };
+    if first.is_null() {
+        return None;
+    }
+    Some((unsafe { train_number(first)? }, first, at))
+}
+
+unsafe fn train_number(first: *const u8) -> Option<u32> {
+    const VEHICLES: usize = 2;
+    let all = unsafe { everyone(VEHICLES) };
+    all.into_iter().find(|v| v.1 == first).map(|v| v.0)
+}
+
+/// The first carriage of the train with this number here.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn train_by(number: u32) -> Option<*const u8> {
+    const VEHICLES: usize = 2;
+    let all = unsafe { everyone(VEHICLES) };
+    let first = all.into_iter().find(|v| v.0 == number)?.1;
+    unsafe { carriage_part(first) }.map(|_| first)
+}
+
+/// # Safety
+/// `first` is the living first carriage of a train. See `set_clock`.
+pub unsafe fn further(first: *const u8, at: u8) -> Option<*const u8> {
+    let one = unsafe {
+        let _lock = ScriptLock::take();
+        game::<unsafe extern "system" fn(*const u8, u8) -> *const u8>(NEXT_CARRIAGE)(first, at)
+    };
+    (!one.is_null()).then_some(one)
+}
+
 static MADE_TRAINS: Mutex<Vec<(i32, Handle)>> = Mutex::new(Vec::new());
 /// The first carriages of those the mod has here.
 static OUR_TRAINS: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
@@ -4203,7 +4540,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 41;
+const HOOKS: usize = 44;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -4262,7 +4599,20 @@ fn fights() -> [Fight; HOOKS] {
             mapping::<8> as *const () as usize,
             &OWN_MAPPING[8],
         ),
+        (HURT_BY, 8, hurt_by as *const () as usize, &OWN_HURT_BY),
         (GLASS, 6, glass_hit as *const () as usize, &OWN_GLASS),
+        (
+            PICK_SONG,
+            5,
+            pick_song as *const () as usize,
+            &OWN_PICK_SONG,
+        ),
+        (
+            NEED_SONG,
+            5,
+            need_song as *const () as usize,
+            &OWN_NEED_SONG,
+        ),
         (BLEED, 6, bled as *const () as usize, &OWN_BLEED),
         (WASH, 7, washed as *const () as usize, &OWN_WASH),
         (MUSIC, 6, music as *const () as usize, &OWN_MUSIC),
@@ -5072,6 +5422,30 @@ fn missions() -> MutexGuard<'static, Vec<(u32, bool)>> {
 unsafe fn this_thread() -> u32 {
     let _lock = unsafe { ScriptLock::take() };
     unsafe { game::<unsafe extern "system" fn() -> u32>(THIS_THREAD)() }
+}
+
+static OWN_HURT_BY: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `HURT_BY`: the two players do not hurt each other, so no
+/// mission may fail for it, also when the game noted a hit we refused.
+unsafe extern "system" fn hurt_by(asked: *mut Call) {
+    let own = OWN_HURT_BY.load(Ordering::Acquire);
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked) };
+    let partner = PARTNER.load(Ordering::Relaxed);
+    if partner == 0 || unsafe { (*asked).kind } < 0 {
+        return;
+    }
+    unsafe {
+        let args = (*asked).args;
+        let who = |at: usize| person([args.add(at).read(), args.add(at + 1).read()]);
+        let (victim, by) = (who(0), who(2));
+        if victim as usize == partner
+            && !by.is_null()
+            && is_player(by.add(0x9C).cast::<u32>().read())
+        {
+            (*asked).back.write(0);
+        }
+    }
 }
 
 /// In place of the script functions the story moves people with.
@@ -6341,31 +6715,298 @@ unsafe fn dirt(number: u32) -> [u8; 2] {
     })
 }
 
-/// Where the song of a station is and how long it is, in seconds.
+/// The game's lock for what a station has lined up.
+struct LineLock(usize);
+
+impl LineLock {
+    /// # Safety
+    /// `station` is one of the game's.
+    unsafe fn take(station: *const u8) -> LineLock {
+        let at = station as usize + LINE_LOCK;
+        unsafe { game::<unsafe extern "system" fn(usize)>(LOCK)(at) };
+        LineLock(at)
+    }
+}
+
+impl Drop for LineLock {
+    fn drop(&mut self) {
+        // SAFETY: taken in `take`.
+        unsafe { game::<unsafe extern "system" fn(usize)>(UNLOCK)(self.0) };
+    }
+}
+
+/// Every junction with traffic lights.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn song(station: u32) -> Option<[f32; 2]> {
-    type By = unsafe extern "system" fn(*const u8, u32) -> *const u8;
-    type Plays = unsafe extern "system" fn(*const u8) -> *const u8;
-    type Of = unsafe extern "system" fn(*const u8) -> f64;
+pub unsafe fn lights() -> Vec<Light> {
+    const GROUP: usize = 0x110;
+    const MOST_GROUPS: u32 = 4096;
+    unsafe {
+        let base = BASE.load(Ordering::Acquire);
+        let groups = ((base + JUNCTIONS) as *const u32).read();
+        let table = ((base + JUNCTIONS + 8) as *const *const u8).read();
+        if groups == 0 || groups > MOST_GROUPS || table.is_null() {
+            return Vec::new();
+        }
+        let groups = (0..groups as usize).map(|at| table.add(at * GROUP));
+        let used = groups.flat_map(|group| {
+            let places = (0..16).filter(move |at| group.add(*at).read() & 0x80 == 0);
+            places.map(move |at| group.add(0x10 + at * 16))
+        });
+        let all = used.map(|place| place.add(8).cast::<*const u8>().read());
+        all.filter_map(|junction| light(junction)).collect()
+    }
+}
+
+unsafe fn light(junction: *const u8) -> Option<Light> {
+    unsafe {
+        if junction.is_null() || junction.add(JUNCTION_USED).read() & 1 == 0 {
+            return None;
+        }
+        let read = |at| junction.add(at).cast::<u32>().read();
+        let (node, round) = (read(JUNCTION_NODE), read(JUNCTION_ROUND));
+        if node as u16 == u16::MAX || !(1..=crate::lights::LONGEST).contains(&round) {
+            return None;
+        }
+        let base = BASE.load(Ordering::Acquire);
+        let clock = ((base + LIGHT_CLOCK) as *const u32).read();
+        let time = ((base + GAME_TIME) as *const u32).read();
+        let (holds, passed) = (
+            read(JUNCTION_HOLDS),
+            time.wrapping_sub(read(JUNCTION_SINCE)),
+        );
+        let how = read(JUNCTION_HELD).to_le_bytes();
+        let holds_now = how[0] == 1 && (holds == 0 || passed < holds);
+        Some(Light {
+            node,
+            round,
+            at: clock.wrapping_add(read(JUNCTION_MOVED)) % round,
+            held: holds_now.then(|| Held {
+                how,
+                ways: junction.add(JUNCTION_WAYS).cast::<u16>().read(),
+                left: if holds == 0 { 0 } else { holds - passed },
+            }),
+        })
+    }
+}
+
+/// Our junction goes on from where the host's is.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn set_light(to: &Light) {
     unsafe {
         let _lock = ScriptLock::take();
+        let junction = game::<unsafe extern "system" fn(u32) -> *mut u8>(JUNCTION_BY)(to.node);
+        if junction.is_null() {
+            return;
+        }
+        let Some(own) = light(junction).filter(|own| own.round == to.round) else {
+            return;
+        };
+        let base = BASE.load(Ordering::Acquire);
+        let clock = ((base + LIGHT_CLOCK) as *const u32).read() % to.round;
+        let write = |at, v: u32| junction.add(at).cast::<u32>().write(v);
+        // The clock may wrap before the round does: what counts is where this
+        // comes to with the game's own way to add them.
+        let moved = (to.at + to.round - clock) % to.round;
+        let now = ((base + LIGHT_CLOCK) as *const u32).read();
+        if now.checked_add(to.round).is_some() {
+            write(JUNCTION_MOVED, moved);
+        }
+        if own.held.is_none() && to.held.is_none() {
+            return;
+        }
+        let held = to.held.unwrap_or(Held {
+            how: [0; 4],
+            ways: 0,
+            left: 0,
+        });
+        write(JUNCTION_HOLDS, held.left);
+        write(JUNCTION_SINCE, ((base + GAME_TIME) as *const u32).read());
+        junction.add(JUNCTION_WAYS).cast::<u16>().write(held.ways);
+        write(JUNCTION_HELD, u32::from_le_bytes(held.how));
+    }
+}
+
+/// What a station plays now and what comes next.
+///
+/// # Safety
+/// `station` is one of the game's.
+unsafe fn tracks(station: *const u8) -> (Option<Track>, Option<Track>) {
+    unsafe {
+        let _lock = LineLock::take(station);
+        let count = station.add(LINED_UP).cast::<u32>().read().min(64) as usize;
+        let line = station.add(LINE).cast::<*const *const u8>().read();
+        if line.is_null() {
+            return (None, None);
+        }
+        let mut songs = (0..count).filter_map(|at| {
+            let one = line.add(at).read();
+            if one.is_null()
+                || one.add(TRACK_STATE).cast::<u32>().read() == 6
+                || one.add(TRACK_FOR).cast::<u32>().read() != SONGS_OF_LINE
+            {
+                return None;
+            }
+            let data = one.add(TRACK_KIND).cast::<[*const u8; 2]>().read();
+            let name = |d: *const u8| (!d.is_null()).then(|| d.add(8).cast::<u32>().read());
+            Some([name(data[0]).unwrap_or(0), name(data[1])?])
+        });
+        (songs.next(), songs.next())
+    }
+}
+/// The others are what is said in between.
+const SONGS_OF_LINE: u32 = 1;
+
+unsafe fn station(name: u32) -> Option<*const u8> {
+    type By = unsafe extern "system" fn(*const u8, u32) -> *const u8;
+    unsafe {
         let all = (BASE.load(Ordering::Acquire) + STATIONS) as *const *const u8;
         let all = all.read();
         if all.is_null() {
             return None;
         }
-        let station = game::<By>(STATION_BY)(all, station);
-        if station.is_null() {
-            return None;
-        }
+        let station = game::<By>(STATION_BY)(all, name);
+        (!station.is_null()).then_some(station)
+    }
+}
+
+/// What a station plays, and where it is in that.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn song(name: u32) -> Option<Song> {
+    type Plays = unsafe extern "system" fn(*const u8) -> *const u8;
+    type Of = unsafe extern "system" fn(*const u8) -> f64;
+    unsafe {
+        let _lock = ScriptLock::take();
+        let station = station(name)?;
         let song = game::<Plays>(PLAYS)(station);
         if song.is_null() {
             return None;
         }
-        let song = [SONG_AT, SONG_LONG].map(|of| game::<Of>(of)(song) as f32);
-        (song[0].is_finite() && song[0] >= 0.0 && song[1] > 0.0).then_some(song)
+        let [at, long] = [SONG_AT, SONG_LONG].map(|of| game::<Of>(of)(song) as f32);
+        let (now, next) = tracks(station);
+        (at.is_finite() && at >= 0.0 && long > 0.0 && long.is_finite()).then_some(Song {
+            at,
+            long,
+            now: now?,
+            next,
+        })
+    }
+}
+
+/// What the host's stations play, and when they said so.
+static PLANS: Mutex<Vec<(usize, Song, Instant)>> = Mutex::new(Vec::new());
+/// Not heard of for longer: the station goes on by itself.
+const PLAN_LASTS: Duration = Duration::from_secs(12);
+
+/// Our station goes on like the host's.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn plan_song(name: u32, song: Song) {
+    let Some(station) = (unsafe { station(name) }) else {
+        return;
+    };
+    let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+    plans.retain(|p| p.0 != station as usize && p.2.elapsed() < PLAN_LASTS);
+    plans.push((station as usize, song, Instant::now()));
+}
+
+fn plan(station: *const u8) -> Option<Song> {
+    let plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan = plans.iter().find(|p| p.0 == station as usize)?;
+    (plan.2.elapsed() < PLAN_LASTS).then_some(plan.1)
+}
+
+static OWN_PICK_SONG: AtomicUsize = AtomicUsize::new(0);
+static OWN_NEED_SONG: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `NEED_SONG`: the next one is chosen only once the host's is
+/// known, unless ours is about to end.
+unsafe extern "system" fn need_song(station: *const u8) -> u8 {
+    const LATE: f64 = 8.0;
+    type Own = unsafe extern "system" fn(*const u8) -> u8;
+    type On = unsafe extern "system" fn(*const u8) -> *const u8;
+    type Of = unsafe extern "system" fn(*const u8) -> f64;
+    unsafe {
+        let own = OWN_NEED_SONG.load(Ordering::Acquire);
+        let needs = std::mem::transmute::<usize, Own>(own)(station);
+        if needs == 0 {
+            return 0;
+        }
+        let Some(plan) = plan(station).filter(|p| p.next.is_none()) else {
+            return needs;
+        };
+        if tracks(station).0.map(|t| t[1]) != Some(plan.now[1]) {
+            return needs;
+        }
+        let song = game::<On>(PLAYS)(station);
+        let waits =
+            !song.is_null() && game::<Of>(SONG_LONG)(song) - game::<Of>(SONG_AT)(song) > LATE;
+        if waits { 0 } else { needs }
+    }
+}
+
+/// In place of `PICK_SONG`.
+unsafe extern "system" fn pick_song(station: *const u8, request: *mut u8) {
+    /// What the game writes here: kind, track, words before it, and how.
+    const CHOICE: usize = 0x10;
+    const HOW: usize = 0x44 - CHOICE;
+    type Choice = [u8; 0x3A];
+    /// This kind comes with words that have to fit it.
+    const WITH_WORDS: u32 = 0x68DC_F72C;
+    type Own = unsafe extern "system" fn(*const u8, *mut u8);
+    type From = unsafe extern "system" fn(i32) -> *const u8;
+    type By = unsafe extern "system" fn(*const u8, u32, u32) -> *const u8;
+    unsafe {
+        let choice = request.add(CHOICE).cast::<Choice>();
+        let mut before = choice.read_unaligned();
+        let own = OWN_PICK_SONG.load(Ordering::Acquire);
+        std::mem::transmute::<usize, Own>(own)(station, request);
+        let Some(plan) = plan(station) else {
+            return;
+        };
+        let now = tracks(station).0.map(|t| t[1]);
+        let wanted = match now == Some(plan.now[1]) {
+            true => plan.next,
+            false => Some(plan.now),
+        };
+        let Some([kind, track]) = wanted else {
+            return;
+        };
+        let data = |name, of| game::<By>(DATA_BY)(game::<From>(DATA_FROM)(2), name, of);
+        let to = [data(kind, KIND_TYPE), data(track, TRACK_TYPE)];
+        if to.iter().any(|d| d.is_null()) {
+            return;
+        }
+        let into = choice.cast::<[*const u8; 2]>();
+        let chosen = into.read_unaligned()[0];
+        if chosen == to[0] {
+            into.write_unaligned(to);
+            return;
+        }
+        if kind == WITH_WORDS {
+            return;
+        }
+        if to[0].add(0x18).read() & 1 != 0 {
+            before[HOW..HOW + 2].copy_from_slice(&[1, 1]);
+        }
+        choice.write_unaligned(before);
+        into.write_unaligned(to);
+    }
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn skip_song(name: u32, seconds: f32) {
+    unsafe {
+        if let Some(station) = station(name) {
+            game::<unsafe extern "system" fn(*const u8, f64)>(SKIP_SONG)(station, seconds.into());
+        }
     }
 }
 
@@ -6530,6 +7171,9 @@ pub unsafe fn set_lamps([a, b]: Handle, vehicle: *const u8, to: &Lamps) {
 }
 
 const CASH: u32 = 0x7C40_7083;
+/// Money lies in one of these: this is the bank, as the payment app on the
+/// phone and the cash machines have it. What they carry is in `0x33D9_3B8C`.
+const BANK: u32 = 0x3CC1_25DE;
 /// Groups of 16 in the list of what somebody owns, each behind 16 marks.
 const OWNED_GROUP: usize = 400;
 const OWNED_SIZE: usize = 0x18;
@@ -6539,11 +7183,11 @@ unsafe fn owned_number(who: u32) -> i32 {
     unsafe { game::<unsafe extern "system" fn(u32) -> i32>(OWNS_NUMBER)(who) }
 }
 
-/// The money of one of the two, or `None` when the game has no list for them.
+/// What one of the two has in the bank, or `None` without one.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn cash(who: u32) -> Option<Vec<Stack>> {
+pub unsafe fn bank(who: u32) -> Option<Account> {
     const MOST_GROUPS: usize = 4096;
     type By = unsafe extern "system" fn(*const u8, i32) -> *const u8;
     type List = unsafe extern "system" fn(*const u8, u32) -> *const u8;
@@ -6572,7 +7216,16 @@ pub unsafe fn cash(who: u32) -> Option<Vec<Stack>> {
         if first.is_null() || groups > MOST_GROUPS {
             return None;
         }
-        let mut out = Vec::new();
+        let what = |one: *const u8| {
+            let what = one.add(0x38).cast::<*const u8>().read();
+            (!what.is_null()).then(|| what.add(8).cast::<u32>().read())
+        };
+        // Scripts have the halves the other way round.
+        let id = |one: *const u8| {
+            let [a, b] = one.add(0x20).cast::<[u64; 2]>().read();
+            [(a >> 32) as u32, a as u32, (b >> 32) as u32, b as u32]
+        };
+        let (mut bank, mut slot, mut stacks) = (None, None, Vec::new());
         for at in 0..groups * 16 {
             let group = first.add(at / 16 * OWNED_GROUP);
             if group.add(at % 16).read() == NOTHING_HERE {
@@ -6583,18 +7236,31 @@ pub unsafe fn cash(who: u32) -> Option<Vec<Stack>> {
             if one.is_null() {
                 continue;
             }
-            let what = one.add(0x38).cast::<*const u8>().read();
-            if what.is_null() || what.add(8).cast::<u32>().read() != CASH {
-                continue;
+            match what(one) {
+                Some(BANK) => bank = Some(id(one)),
+                Some(CASH) => {
+                    let inside = one.add(0x30).cast::<*const u8>().read();
+                    let banked = !inside.is_null() && what(inside) == Some(BANK);
+                    let its = one.add(0x40).cast::<u32>().read();
+                    if banked {
+                        slot = Some(its);
+                        stacks.push(Stack {
+                            id: id(one),
+                            amount: one.add(0x18).cast::<i64>().read(),
+                        });
+                    } else {
+                        // Cash has the same kind of slot everywhere.
+                        slot.get_or_insert(its);
+                    }
+                }
+                _ => {}
             }
-            let [a, b] = one.add(0x20).cast::<[u64; 2]>().read();
-            out.push(Stack {
-                // Scripts have the halves the other way round.
-                id: [(a >> 32) as u32, a as u32, (b >> 32) as u32, b as u32],
-                amount: one.add(0x18).cast::<i64>().read(),
-            });
         }
-        Some(out)
+        Some(Account {
+            id: bank?,
+            slot: slot?,
+            stacks,
+        })
     }
 }
 
@@ -6605,7 +7271,6 @@ pub unsafe fn cash(who: u32) -> Option<Vec<Stack>> {
 pub unsafe fn change_cash(who: u32, change: Change) {
     /// Why: "awards".
     const REASON: u32 = 0x43B7_248B;
-    const DEFAULT: u64 = 0xE4DF_46D5;
     let number = unsafe {
         let _lock = ScriptLock::take();
         owned_number(who)
@@ -6615,15 +7280,14 @@ pub unsafe fn change_cash(who: u32, change: Change) {
     let mut asks = [0u32; 32];
     asks[2] = REASON;
     let native = match change {
-        Change::Give(amount) => {
+        Change::Give(amount, bank, slot) => {
             kind[2] = 0xD21B_3990_DF02_7728;
             asks[9] = CASH;
             asks[10] = amount as u32;
-            let level = unsafe { call(OWNS_LEVEL, &mut [CASH.into(), DEFAULT, 0]) } as u32 as i32;
-            if level <= 0 {
-                return;
-            }
-            asks[16] = level as u32;
+            asks[11..15].copy_from_slice(&bank);
+            asks[15] = slot;
+            // As scripts have it for one that goes into a certain place.
+            asks[16] = u32::MAX;
             OWNS_ADD
         }
         Change::Use(id, amount) => {

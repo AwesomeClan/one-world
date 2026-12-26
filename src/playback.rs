@@ -129,7 +129,11 @@ impl Playback {
                     shown.place[i] += step * part as f32;
                 }
                 for thing in &mut shown.things {
-                    let was = before.player.things.iter().find(|t| t.id == thing.id);
+                    let was = before
+                        .player
+                        .things
+                        .iter()
+                        .find(|t| (t.id, t.yours) == (thing.id, thing.yours));
                     if let Some(was) = was.filter(|w| flat(w.place, thing.place) < CAR_JUMP) {
                         for i in 0..3 {
                             thing.place[i] += (thing.place[i] - was.place[i]) * part as f32;
@@ -191,13 +195,24 @@ fn between(a: &Player, b: &Player, part: f32) -> Player {
             blend(&mut parts.pose, &to.pose, part);
         }
     }
+    if let (Some(ride), Some(to)) = (out.ride.as_mut(), b.ride)
+        && (ride.train, ride.carriage) == (to.train, to.carriage)
+    {
+        for i in 0..3 {
+            ride.place[i] += (to.place[i] - ride.place[i]) * part;
+        }
+        ride.turn = car::turn_between(ride.turn, to.turn, part);
+    }
     if let (Some(lean), Some(to)) = (out.lean.as_mut(), b.lean) {
         *lean = car::turn_between(*lean, to, part);
     }
     out.heading += ((b.heading - a.heading + PI).rem_euclid(TAU) - PI) * part;
     blend(&mut out.body.pose, &b.body.pose, part);
     for thing in &mut out.things {
-        let to = b.things.iter().find(|t| t.id == thing.id);
+        let to = b
+            .things
+            .iter()
+            .find(|t| (t.id, t.yours) == (thing.id, thing.yours));
         if let Some(to) = to.filter(|t| flat(t.place, thing.place) < CAR_JUMP) {
             for i in 0..3 {
                 thing.place[i] += (to.place[i] - thing.place[i]) * part;

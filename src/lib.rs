@@ -14,6 +14,7 @@ pub mod effect;
 pub mod fight;
 pub mod garage;
 pub mod hook;
+pub mod lights;
 pub mod link;
 pub mod map;
 pub mod marks;
@@ -756,6 +757,10 @@ fn gun_of(who: &crowd::Shown) -> Option<Thing> {
         model: held.model,
         place,
         turn,
+        carry: 0,
+        turns: 0,
+        yours: false,
+        away: false,
     })
 }
 
@@ -1024,6 +1029,9 @@ unsafe fn next_steps() -> Vec<Step> {
     let real =
         unsafe { someone(facts.person as *const u8) }.filter(|b| !unsafe { hook::is_player(b.id) });
     let host = HOST.load(Ordering::Relaxed);
+    if let Some(friend) = &mut friend {
+        unsafe { trains::along(friend, host) };
+    }
     let mission = host && unsafe { hook::mission_runs() };
     let us = me.map(|m| unsafe {
         story::Us {
@@ -1168,6 +1176,10 @@ unsafe fn next_steps() -> Vec<Step> {
     if let Some((place, heading, body)) = st.drawn.take()
         && let Some(link) = LINK.get()
     {
+        let ride = me.and_then(|m| unsafe {
+            let turn = street::stance(place, heading, car::lean_of(&hook::matrix(m.person))).1;
+            trains::ride(m.person, host, place, turn)
+        });
         let (lean, health, burning) = me.map_or((None, 255, false), |m| unsafe {
             let lean = car::lean_of(&hook::matrix(m.person));
             let lean = lean.filter(|_| st.seat.is_none());
@@ -1190,6 +1202,7 @@ unsafe fn next_steps() -> Vec<Step> {
             world,
             shot,
             dark: black,
+            ride,
         });
     }
     st.counts.steps += 1;
@@ -1270,7 +1283,8 @@ unsafe fn next_steps() -> Vec<Step> {
         steps.extend(unsafe { release(t) });
     }
     // Also those of a friend who is not shown: a dropped thing stays.
-    let near = |t: &&Thing| here.is_some_and(|h| flat(t.place, h) <= IN_SIGHT);
+    // One of ours goes with them wherever they carry it.
+    let near = |t: &&Thing| t.yours || here.is_some_and(|h| flat(t.place, h) <= IN_SIGHT);
     let things = theirs.iter().chain(&guns).filter(near).copied().collect();
     steps.push(Step::Things(things));
     let dressed = shown

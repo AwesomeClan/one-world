@@ -16,24 +16,29 @@ once while doing so and shared cars are barely tried. Make a manual save first.
 - Shows the car your friend drives, with its colours, wheels, steering and doors,
   and you can ride along in it.
 - Shows what your friend wears, also after they change.
-- Shows what your friend holds, carries or drops. You can look at it, not pick it up.
+- Shows what your friend holds, carries or drops. Either of you can pick up what the
+  other one put down.
 - When the story keeps a character to itself, your friend gets a body of their own
   until that character is free. Changing plays the game's own effect.
 
 - Same people, traffic and police for both: the host's game decides about them, the
   guest sees the same ones, with clothes, cars, doors, lights, horns and radio.
+- The same traffic lights, and the same song on the same station.
 - Hits, shots, explosions, fire, blood, breaking glass, wrecked cars and flat tyres.
   You can't hurt each other.
+- You can ride a train together.
 - Weather, slow motion, stars, trains, and things that break or get pushed around.
 - Story missions of the host: goals, markers, doors, music, talk with subtitles and
   cutscenes show on the guest's side too. The host's game runs the mission.
-- What Jason and Lucia own in money is shown as the host has it.
+- Bank money (BucketMe) is shared: what the guest earns or spends there counts for the
+  host too. Cash in the pocket is each player's own.
 
-**Nearly everything since 0.4.0 is new in 0.5.0 and was only checked without the game
-running.** Expect crashes. Try it outside a mission first.
+**Nearly everything since 0.4.0 was only checked without the game running.** Expect
+crashes. Try it outside a mission first. New in 0.6.0: picking up each other's things,
+trains, traffic lights, songs, and the shared bank account. It does not connect to 0.5.0,
+so both of you have to update.
 
-Not in it yet: dents in cars, traffic lights, picking up each other's things, the
-same song when the two radios play different ones.
+Not in it yet: dents in cars. News, adverts and DJ talk on the radio can differ.
 
 ## Install
 

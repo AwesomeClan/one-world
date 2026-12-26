@@ -35,6 +35,7 @@ fn friend(x: f32) -> Player {
         world: None,
         shot: None,
         dark: false,
+        ride: None,
     }
 }
 

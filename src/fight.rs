@@ -4,6 +4,7 @@
 
 use crate::broken::{Broke, Moved};
 use crate::doors::Order;
+use crate::lights::{self, Held, Light};
 use crate::map::Change;
 use crate::marks::{MOST_CHANGES, Mark};
 use crate::skeleton::apart;
@@ -147,8 +148,8 @@ pub enum Event {
     Door(u32, Order),
     /// How far one of us has pushed a door open, in hundredths.
     Swing(u64, i8),
-    /// The money of Jason and of Lucia in the host's game.
-    Cash([i64; 2]),
+    /// What Jason and Lucia have in the bank.
+    Cash(crate::cash::Told),
     /// What a mission of the host does with its music.
     Music(u32),
     /// Something that is said in the host's game, and one that is over.
@@ -158,8 +159,10 @@ pub enum Event {
     Map(Change),
     /// Somebody said something, outside of conversations.
     Words(u32, u32),
-    /// A station of the host's: where its song is, and how long that is.
-    Song(u32, [f32; 2]),
+    /// A junction of the host's, and what its traffic lights do.
+    Light(Light),
+    /// What a station of the host's plays.
+    Song(u32, Song),
     /// A train of the host's.
     Train(Train),
     /// Blood on somebody.
@@ -176,6 +179,19 @@ pub enum Event {
 
 /// In seconds; some stations play one mix for hours.
 const LONGEST_SONG: f32 = 86_400.0;
+
+/// A song (or the news, or an advert) by its kind and its own name.
+pub type Track = [u32; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Song {
+    /// Where it is and how long, in seconds.
+    pub at: f32,
+    pub long: f32,
+    pub now: Track,
+    /// What comes after it, once that is known.
+    pub next: Option<Track>,
+}
 
 fn number(r: &mut Reader) -> Option<u32> {
     r.take().map(u32::from_le_bytes)
@@ -287,10 +303,25 @@ impl Event {
                 floats(out, &train.place);
                 floats(out, &[train.heading, train.speed]);
             }
+            Event::Light(light) => {
+                out.push(24);
+                for v in [light.node, light.round, light.at] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.push(u8::from(light.held.is_some()));
+                if let Some(held) = light.held {
+                    out.extend(held.how);
+                    out.extend(held.ways.to_le_bytes());
+                    out.extend(held.left.to_le_bytes());
+                }
+            }
             Event::Song(station, song) => {
                 out.push(19);
                 out.extend(station.to_le_bytes());
-                floats(out, song);
+                floats(out, &[song.at, song.long]);
+                let all = song.now.iter().chain(song.next.iter().flatten());
+                out.push(u8::from(song.next.is_some()));
+                all.for_each(|v| out.extend(v.to_le_bytes()));
             }
             Event::Words(who, words) => {
                 out.push(17);
@@ -329,9 +360,12 @@ impl Event {
                 out.push(12);
                 out.extend(which.to_le_bytes());
             }
-            Event::Cash(amounts) => {
+            Event::Cash(told) => {
                 out.push(11);
-                amounts.iter().for_each(|a| out.extend(a.to_le_bytes()));
+                let now = told.now.map(|now| now.unwrap_or(-1));
+                let all = now.iter().chain(&told.sums);
+                all.for_each(|a| out.extend(a.to_le_bytes()));
+                out.extend(told.start.to_le_bytes());
             }
             Event::Swing(door, open) => {
                 out.push(10);
@@ -477,10 +511,44 @@ impl Event {
                 };
                 (train.kind != 0).then_some(Event::Train(train))
             }
-            19 => Some(Event::Song(
-                number(r)?,
-                [r.float(LONGEST_SONG)?, r.float(LONGEST_SONG)?],
-            )),
+            24 => {
+                let [node, round, at] = [number(r)?, number(r)?, number(r)?];
+                let held = match r.byte()? != 0 {
+                    true => Some(Held {
+                        how: r.take()?,
+                        ways: u16::from_le_bytes(r.take()?),
+                        left: number(r)?,
+                    }),
+                    false => None,
+                };
+                let light = Light {
+                    node,
+                    round,
+                    at,
+                    held,
+                };
+                let fits = (1..=lights::LONGEST).contains(&round) && at < round;
+                fits.then_some(Event::Light(light))
+            }
+            19 => {
+                let station = number(r)?;
+                let (at, long) = (r.float(LONGEST_SONG)?, r.float(LONGEST_SONG)?);
+                let more = r.byte()? != 0;
+                let now = [number(r)?, number(r)?];
+                let next = match more {
+                    true => Some([number(r)?, number(r)?]),
+                    false => None,
+                };
+                Some(Event::Song(
+                    station,
+                    Song {
+                        at,
+                        long,
+                        now,
+                        next,
+                    },
+                ))
+            }
             17 => Some(Event::Words(number(r)?, number(r)?)),
             18 => {
                 let moved = Moved {
@@ -513,9 +581,19 @@ impl Event {
             }
             12 => Some(Event::Music(u32::from_le_bytes(r.take()?))),
             11 => {
-                let amounts = [i64::from_le_bytes(r.take()?), i64::from_le_bytes(r.take()?)];
-                let good = amounts.iter().all(|a| (0..crate::cash::MOST).contains(a));
-                good.then_some(Event::Cash(amounts))
+                let mut all = [0i64; 4];
+                for amount in &mut all {
+                    *amount = i64::from_le_bytes(r.take()?);
+                }
+                let [a, b, sums @ ..] = all;
+                let good = [a, b].iter().all(|a| (-1..MOST_MONEY).contains(a))
+                    && sums.iter().all(|a| a.abs() < MOST_MONEY);
+                let start = u32::from_le_bytes(r.take()?);
+                good.then_some(Event::Cash(crate::cash::Told {
+                    now: [a, b].map(|a| (a >= 0).then_some(a)),
+                    start,
+                    sums,
+                }))
             }
             10 => {
                 let door = u64::from_le_bytes(r.take()?);
@@ -527,6 +605,7 @@ impl Event {
     }
 }
 
+const MOST_MONEY: i64 = crate::cash::MOST;
 const SHOT_BYTES: usize = 32;
 /// Shots in one message.
 pub const MOST_SHOTS: usize = crate::wire::PART / SHOT_BYTES;
