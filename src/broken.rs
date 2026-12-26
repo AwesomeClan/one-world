@@ -100,6 +100,10 @@ struct Known {
     piece: bool,
     flies: Option<Flies>,
     still: u8,
+    remote_launch: Option<Instant>,
+    // Fixed props keep the original base as their shared identifier.
+    fixed: bool,
+    local_fall: bool,
     /// What the other side said: not told back when it shows.
     theirs: u64,
     their_worn: u64,
@@ -117,6 +121,9 @@ impl Known {
             piece: thing.piece,
             flies: None,
             still: 0,
+            remote_launch: None,
+            fixed: thing.rooted && !thing.piece,
+            local_fall: false,
             theirs: 0,
             their_worn: 0,
         }
@@ -248,9 +255,14 @@ impl Broken {
             };
             if known.flies.is_none() && (uprooted || !rests && thing.active && nudged()) {
                 known.flies = Some(Flies::Ours);
+                known.local_fall = false;
                 events.push(Event::Knocked(Knocked {
                     model: model(thing),
-                    from: known.told.map_or(known.first, |m| place_of(&m)),
+                    from: if known.fixed {
+                        known.first
+                    } else {
+                        known.told.map_or(known.first, |m| place_of(&m))
+                    },
                     place,
                     turn: turn_of(&thing.matrix),
                     push: limited(push(thing), MOST_PUSH),
@@ -266,18 +278,41 @@ impl Broken {
             } else {
                 0
             };
+            // Physics may pause after a remote impulse. Wait for the
+            // sender's final pose, with a timeout if it never arrives.
+            if known.flies == Some(Flies::Theirs)
+                && known.remote_launch.is_some_and(|t| t.elapsed() < FRESH)
+            {
+                continue;
+            }
             if !rests || known.flies.is_some() && known.still < STILL {
                 continue;
             }
             let flew = known.flies.take();
+            // A collision can occur before the second sample. Keep the
+            // original base as the address for the final resting pose.
+            let first_landing = known.told.is_none();
             let told = *known.told.get_or_insert(thing.matrix);
+            if flew == Some(Flies::Ours) && first_landing && apart(known.first, place) > PUSHED {
+                events.push(Event::Moved(Moved {
+                    model: model(thing),
+                    from: known.first,
+                    place,
+                    turn: turn_of(&thing.matrix),
+                }));
+                continue;
+            }
             if flew == Some(Flies::Theirs) {
                 known.told = Some(thing.matrix);
             } else if differs(&told, &thing.matrix, PUSHED) {
                 if flew.is_some() || (place[2] - place_of(&told)[2]).abs() < LIFTED {
                     events.push(Event::Moved(Moved {
                         model: model(thing),
-                        from: place_of(&told),
+                        from: if known.fixed {
+                            known.first
+                        } else {
+                            place_of(&told)
+                        },
                         place,
                         turn: turn_of(&thing.matrix),
                     }));
@@ -351,12 +386,48 @@ impl Broken {
             let ours = host && thing.flies == Some(Flies::Ours);
             match event {
                 Event::Moved(moved) if !ours => {
+                    if thing.local_fall {
+                        // Let a fresh local simulation run before deciding it failed.
+                        // A late-loaded object gets the fallback immediately.
+                        if thing.still < STILL
+                            && thing.remote_launch.is_some_and(|t| t.elapsed() < FRESH)
+                        {
+                            return true;
+                        }
+                        thing.local_fall = false;
+                        thing.remote_launch = None;
+                        let up = |q: [f32; 4]| 1. - 2. * (q[0] * q[0] + q[1] * q[1]);
+                        let tipped = up(moved.turn) < 0.7;
+                        let simulated = if tipped {
+                            thing.now[2][2] < 0.7
+                        } else {
+                            apart(place_of(&thing.now), thing.first) > PUSHED
+                        };
+                        if !thing.rooted && simulated {
+                            // Never teleport a successful local landing to the sender.
+                            if thing.still >= STILL {
+                                thing.told = Some(thing.now);
+                                thing.flies = None;
+                            }
+                            return false;
+                        }
+                    }
                     thing.flies = Some(Flies::Theirs);
+                    thing.remote_launch = None;
+                    thing.still = 0;
                     out.push(Do::Move(*id, moved.place, moved.turn));
                 }
                 Event::Knocked(knocked) if !ours => {
                     thing.flies = Some(Flies::Theirs);
+                    thing.remote_launch = Some(Instant::now());
+                    thing.still = 0;
+                    thing.local_fall = thing.fixed && since.elapsed() <= FRESH;
                     let mut knocked = *knocked;
+                    if thing.local_fall && !thing.rooted && thing.told.is_some() {
+                        // A second impulse starts where this PC left the pole.
+                        knocked.place = place_of(&thing.now);
+                        knocked.turn = turn_of(&thing.now);
+                    }
                     if since.elapsed() > FRESH {
                         // It has long come to rest over there.
                         (knocked.push, knocked.spin) = ([0.0; 3], [0.0; 3]);
@@ -388,7 +459,14 @@ impl Broken {
     ///
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn step(&mut self, link: &Link, host: bool, me: [f32; 3], shown: &[*const u8]) {
+    pub unsafe fn step(
+        &mut self,
+        link: &Link,
+        host: bool,
+        me: [f32; 3],
+        friend: [f32; 3],
+        shown: &[*const u8],
+    ) {
         if self.looked.is_some_and(|t| t.elapsed() < LOOK) {
             return;
         }
@@ -396,7 +474,8 @@ impl Broken {
         let seconds = last.map_or(LOOK, |t| t.elapsed()).as_secs_f32();
         let mut near = unsafe { hook::loose_things(me, FAR) };
         near.retain(|thing| {
-            let close = apart(place_of(&thing.matrix), me) < NEAR;
+            let pos = place_of(&thing.matrix);
+            let close = apart(pos, me) < NEAR || apart(pos, friend) < NEAR;
             (close || self.flies(thing.id)) && !shown.contains(&thing.at)
         });
         let model = |thing: &Loose| unsafe {

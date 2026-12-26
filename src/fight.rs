@@ -128,6 +128,8 @@ impl Hurt {
 /// What must arrive, once and in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// Native focus starts (zero) or the targeted NPC speaks.
+    Contact(u32, u32),
     Hit(Hit),
     Blast(Blast),
     /// Something of ours made a car of theirs worse by this much.
@@ -235,6 +237,11 @@ fn spot(r: &mut Reader) -> Option<[f32; 3]> {
 impl Event {
     pub fn pack(&self, out: &mut Vec<u8>) {
         match self {
+            Event::Contact(id, words) => {
+                out.push(35);
+                out.extend(id.to_le_bytes());
+                out.extend(words.to_le_bytes());
+            }
             Event::Hit(h) => {
                 out.push(0);
                 for v in [h.victim, h.attacker, h.weapon, h.bone] {
@@ -470,6 +477,10 @@ impl Event {
 
     pub(crate) fn read(r: &mut Reader) -> Option<Event> {
         match r.byte()? {
+            35 => {
+                let [id, words] = r.words()?;
+                crate::crowd::is_person(id).then_some(Event::Contact(id, words))
+            }
             0 => {
                 let [victim, attacker, weapon, bone] = r.words()?;
                 let amount = r.float(MOST_HARM)?;

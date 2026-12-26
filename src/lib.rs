@@ -510,7 +510,7 @@ unsafe fn pose_as(
         pieces: &layout.pieces,
         follows: &layout.follows,
     };
-    let Some(new) = to.and_then(|to| skeleton::transfer(&body, to)) else {
+    let Some(new) = to.and_then(|to| skeleton::render_pose(&body, to)) else {
         unsafe { skel.write(&own) };
         return to.map(|_| false);
     };
@@ -691,7 +691,8 @@ impl Step {
                         hook::lay(person, to, lean);
                     }
                 }
-                Step::Protect(who, on) => hook::protect(who, on),
+                Step::Protect(who, true) => hook::mirror_body(who),
+                Step::Protect(who, false) => hook::protect(who, false),
                 Step::StandStill(who) => hook::stand_still(who),
                 Step::OwnLife(who) => {
                     hook::own_life(who);
@@ -1398,6 +1399,8 @@ unsafe fn next_steps() -> Vec<Step> {
             health,
             burning,
             car: st.car,
+            trailer: cars.trailer,
+            aim: cars.aim,
             seat: st.seat,
             character: st.played,
             clock: st.clock,

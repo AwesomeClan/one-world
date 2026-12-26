@@ -91,6 +91,8 @@ pub struct Player {
     pub burning: bool,
     /// The car they drive or drove last.
     pub car: Option<Car>,
+    pub trailer: Option<Car>,
+    pub aim: Option<u32>,
     pub seat: Option<Seat>,
     /// Who they play, as the game's number for the name.
     pub character: u32,
@@ -436,6 +438,18 @@ pub fn pack(p: &Player) -> Vec<u8> {
             pack_pose(&mut out, &you.body, STEP);
         }
     }
+    if let Some(id) = p.aim {
+        out.push(0x41);
+        out.extend(id.to_le_bytes());
+    }
+    if let Some(c) = p.trailer {
+        out.push(0x54);
+        out.extend(c.id.to_le_bytes());
+        out.extend(c.model.to_le_bytes());
+        for v in c.place.iter().chain(&c.turn) {
+            out.extend(v.to_le_bytes());
+        }
+    }
     out
 }
 
@@ -548,7 +562,35 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
     } else {
         None
     };
+    let aim = if r.0.first() == Some(&0x41) {
+        r.byte()?;
+        let id = u32::from_le_bytes(r.take()?);
+        Some(crate::crowd::is_person(id).then_some(id)?)
+    } else {
+        None
+    };
+    let trailer = if r.0.is_empty() {
+        None
+    } else {
+        (r.byte()? == 0x54).then_some(())?;
+        let truck = car?;
+        let t = Car {
+            id: u32::from_le_bytes(r.take()?),
+            model: u64::from_le_bytes(r.take()?),
+            place: [r.float(30000.)?, r.float(30000.)?, r.float(30000.)?],
+            turn: unpack_lean(&mut r)?,
+            ..truck
+        };
+        (t.id != 0 && t.model != 0).then_some(())?;
+        (seat == Some((truck.id, car::WHEEL))
+            && t.id != truck.id
+            && crate::skeleton::apart(t.place, truck.place) < 35.)
+            .then_some(t)?
+            .into()
+    };
     r.0.is_empty().then_some(Player {
+        trailer,
+        aim,
         place,
         heading,
         lean,

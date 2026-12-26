@@ -44,6 +44,8 @@ fn walker(seconds: f64) -> Player {
         })
         .collect();
     Player {
+        trailer: None,
+        aim: None,
         place: [
             (-1300.0 + 5.0 * round.cos()) as f32,
             (1500.0 + 5.0 * round.sin()) as f32,
@@ -1346,4 +1348,33 @@ fn hits_arrive_once_and_in_order() {
         shots.len() == 3
     });
     assert_eq!(shots, [shot; 3]);
+}
+
+#[test]
+fn trailer_requires_a_distinct_nearby_vehicle_and_driver() {
+    let mut p = walker(1.);
+    let truck = car(9, [1., 2., 3.], [0., 0., 0., 1.]);
+    p.car = Some(truck);
+    p.trailer = Some(Car { id: 10, ..truck });
+    let read = |p: &Player| wire::unpack(&wire::pack(p));
+    assert!(read(&p).is_none());
+    p.seat = Some((9, -1));
+    assert_eq!(read(&p).unwrap().trailer.unwrap().id, 10);
+    p.trailer = Some(truck);
+    assert!(read(&p).is_none());
+    p.trailer = Some(Car {
+        id: 10,
+        place: [1., 2., 100.],
+        ..truck
+    });
+    assert!(read(&p).is_none());
+}
+
+#[test]
+fn aim_only_names_people() {
+    let mut p = walker(1.);
+    p.aim = Some(0x60001);
+    assert_eq!(wire::unpack(&wire::pack(&p)).unwrap().aim, p.aim);
+    p.aim = Some(0x40001);
+    assert!(wire::unpack(&wire::pack(&p)).is_none());
 }

@@ -96,6 +96,7 @@ const IN: usize = 1;
 
 #[derive(Default)]
 pub struct Battle {
+    contact: Option<(u32, Instant)>,
     causes: Causes,
     dents: Dents,
     dented: Dented,
@@ -282,8 +283,13 @@ impl Battle {
                 self.lights.step();
             }
             if !me.is_null() {
-                self.broken
-                    .step(link, scene.host, place_of(&hook::matrix(me)), &scene.things);
+                self.broken.step(
+                    link,
+                    scene.host,
+                    place_of(&hook::matrix(me)),
+                    friend,
+                    &scene.things,
+                );
                 let held = self.held(scene.host);
                 self.swings.tell(link, place_of(&hook::matrix(me)), &held);
                 self.cash.step(link, scene.host, false);
@@ -649,6 +655,46 @@ impl Battle {
         };
         for event in link.events() {
             match event {
+                Event::Contact(id, words) => {
+                    if scene.host
+                        && is_person(id)
+                        && !their.is_null()
+                        && let Some(source) = body
+                        && id != source.id
+                        && scene.me.is_some_and(|m| m.id != id)
+                    {
+                        unsafe {
+                            let p = hook::by_number(id);
+                            if p.is_null()
+                                || hook::is_player(id)
+                                || hook::dead(p)
+                                || !hook::vehicle_of(id).is_null()
+                                || apart(place_of(&hook::matrix(p)), place_of(&hook::matrix(their)))
+                                    > 20.
+                                || hook::mission_runs()
+                            {
+                                continue;
+                            }
+                            let h = hook::handle(p);
+                            if !hook::can_notice(h, source.handle) {
+                                continue;
+                            }
+                            if words == 0 {
+                                self.contact = Some((id, Instant::now()));
+                                if !hook::surrendered(h)
+                                    && link.friend().is_some_and(|f| f.aim != Some(id))
+                                {
+                                    hook::face_guest(h, source.handle);
+                                }
+                            } else if self.contact.is_some_and(|c| {
+                                c.0 == id && c.1.elapsed() < Duration::from_secs(45)
+                            }) {
+                                hook::say_words(h, words);
+                                self.words.insert(id, words);
+                            }
+                        }
+                    }
+                }
                 Event::Hit(hit) => {
                     let (victim, attacker) = if scene.host {
                         let known = is_person(hit.victim);
@@ -810,7 +856,7 @@ impl Battle {
         self.health = Some((body.id, health, Instant::now()));
         unsafe {
             if hook::set_health(person, body.handle, health) {
-                hook::protect(body.handle, true);
+                hook::mirror_body(body.handle);
                 hook::stand_still(body.handle);
             }
         }

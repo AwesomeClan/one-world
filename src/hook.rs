@@ -3482,9 +3482,21 @@ pub unsafe fn spare_handle(thing: *const u8) -> Option<Handle> {
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn protect([a, b]: Handle, on: bool) {
+pub unsafe fn protect(who: Handle, on: bool) {
+    unsafe { guard(who, on, on) }
+}
+
+/// Leave damage reporting active. Front::judge suppresses local damage
+/// after forwarding player impacts to the owner of the victim.
+/// # Safety
+/// Same as protect. Only for mirrored bodies while the hit hook is active.
+pub unsafe fn mirror_body(who: Handle) {
+    unsafe { guard(who, true, false) }
+}
+
+unsafe fn guard([a, b]: Handle, on: bool, invincible: bool) {
     unsafe {
-        call(SET_INVINCIBLE, &mut [a, b, on.into(), 0]);
+        call(SET_INVINCIBLE, &mut [a, b, invincible.into(), 0]);
         call(SET_CALM, &mut [a, b, on.into(), 0]);
         // They fall where the other game says so, not by themselves.
         call(CAN_FALL, &mut [a, b, (!on).into()]);
@@ -3682,6 +3694,82 @@ pub unsafe fn entering([a, b]: Handle) -> *const u8 {
         let back = call_wide(ENTERING, &mut [a, b, 0]);
         vehicle([back[0], back[1]])
     }
+}
+
+/// # Safety
+/// In the script step. Single-player index is zero.
+pub unsafe fn aimed_person() -> *const u8 {
+    let mut out = [0u64; 4];
+    unsafe {
+        if call(0x44FF1E0, &mut [0, out.as_mut_ptr() as u64]) != 0 {
+            return person([out[0], out[1]]);
+        }
+    }
+    std::ptr::null()
+}
+
+/// # Safety
+/// Non-mission pedestrians only. Check sight from the NPC towards the guest.
+pub(crate) unsafe fn can_notice([a, b]: Handle, [x, y]: Handle) -> bool {
+    unsafe { call(0x3C0D820, &mut [a, b]) == 0 && call(0x3C0D2C0, &mut [a, b, x, y, 17, 0]) != 0 }
+}
+pub(crate) unsafe fn face_guest([a, b]: Handle, [x, y]: Handle) {
+    unsafe {
+        call(0x44C87F0, &mut [a, b, x, y, 1600, 0, 0]);
+    }
+}
+pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
+    unsafe { call(0x4BD0D20, &mut [a, b]) != 0 }
+}
+/// The game selects the target with its own input bindings and interaction UI.
+/// # Safety
+/// In the script step.
+pub(crate) unsafe fn focused_person() -> *const u8 {
+    let mut target = [0u64; 4];
+    unsafe {
+        if call(0x4501370, &mut [0, target.as_mut_ptr() as u64, 0, 0]) != 0 {
+            return person([target[0], target[1]]);
+        }
+    }
+    std::ptr::null()
+}
+
+/// End only the standing task that the mod assigned, on focus acquisition.
+pub(crate) unsafe fn release_copy([a, b]: Handle) {
+    unsafe {
+        protect([a, b], false);
+        call(CLEAR_TASKS, &mut [a, b, 0, 0]);
+    }
+}
+
+/// Only for live street copies during the script step.
+pub(crate) unsafe fn available([a, b]: Handle) {
+    unsafe {
+        call(SET_CALM, &mut [a, b, 0, 0]);
+        call(0x4BDB1A0, &mut [a, b, 0, 0]);
+    }
+}
+
+/// # Safety
+/// Two different live people during the script step.
+pub unsafe fn intimidate([a, b]: Handle, [x, y]: Handle) {
+    unsafe {
+        if can_notice([a, b], [x, y]) && !surrendered([a, b]) {
+            call(0x44C6CE0, &mut [a, b, x, y, 5, 0, 0, 0, 1, 0]);
+        }
+    }
+}
+
+/// # Safety
+/// Live towing vehicle during the script step.
+pub unsafe fn trailer([a, b]: Handle) -> *const u8 {
+    let mut out = [0u64; 4];
+    unsafe {
+        if call(0x4A87240, &mut [a, b, out.as_mut_ptr() as u64]) != 0 {
+            return vehicle([out[0], out[1]]);
+        }
+    }
+    std::ptr::null()
 }
 
 /// Nothing but the mod moves it, or the game does again.

@@ -38,6 +38,7 @@ struct Dressed {
 #[derive(Default)]
 pub struct Wardrobe {
     mine: Clothes,
+    wearer: Option<(u32, Handle)>,
     looked: Option<Instant>,
     body: Option<Dressed>,
     job: Option<Job>,
@@ -63,6 +64,15 @@ impl Wardrobe {
         me: Option<Someone>,
         friend: Option<(Someone, bool, &Clothes)>,
     ) -> Clothes {
+        let wearer = me.map(|m| (m.id, m.handle));
+        if wearer != self.wearer {
+            self.mine = Clothes::default();
+            self.looked = None;
+            self.wearer = wearer;
+        }
+        unsafe {
+            self.whose(friend.map(|f| (f.0, f.1)));
+        }
         if let Some(me) = me
             && self.looked.is_none_or(|t| t.elapsed() >= LOOK)
         {
@@ -75,7 +85,6 @@ impl Wardrobe {
             }
         }
         unsafe {
-            self.whose(friend.map(|f| (f.0, f.1)));
             self.go_on();
             if self.job.is_none() {
                 self.next(friend.map(|f| f.2));
@@ -90,9 +99,16 @@ impl Wardrobe {
 
     /// Another body for the friend, or none.
     unsafe fn whose(&mut self, friend: Option<(Someone, bool)>) {
-        if self.body.as_ref().map(|b| b.id) == friend.map(|f| f.0.id) {
+        if self.body.as_ref().map(|b| (b.id, b.handle)) == friend.map(|f| (f.0.id, f.0.handle)) {
             return;
         }
+        if let Some(old) = &self.body {
+            let h = old.handle;
+            if old.before.is_none() {
+                self.drop_job(h);
+            }
+        }
+        self.refused = None;
         if let Some(Dressed {
             handle,
             before: Some(before),

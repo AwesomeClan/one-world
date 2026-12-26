@@ -195,6 +195,8 @@ pub struct Garage {
     /// Ride along with the friend, asked for by the player.
     pub ride: bool,
     press: Press,
+    threatened: Option<(u32, Instant)>,
+    jack: Option<(u32, Instant)>,
     /// Take the friend's car, asked for by the player.
     pub take: bool,
     /// The one we take, until the friend is out of it.
@@ -215,6 +217,8 @@ unsafe impl Send for Garage {}
 #[derive(Default)]
 pub struct Shared {
     pub car: Option<Car>,
+    pub trailer: Option<Car>,
+    pub aim: Option<u32>,
     pub seat: Option<Seat>,
     /// `car` in this game, and the one the friend moves; null for none.
     pub ours: usize,
@@ -312,6 +316,40 @@ impl Garage {
         let mut out = Shared::default();
         unsafe { street.refresh() };
         let theirs = friend.and_then(|f| f.car);
+        if !host && me.is_some() && friend.is_some() {
+            out.aim = street.aim_id(unsafe { hook::aimed_person() });
+        }
+        if host
+            && let Some(id) = friend.and_then(|f| f.aim)
+            && let Some(source) = body
+            && crate::crowd::is_person(id)
+            && id != source.id
+            && me.is_some_and(|m| m.id != id)
+            && self.threatened.is_none_or(|(last, time)| {
+                time.elapsed()
+                    >= if last == id {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(350)
+                    }
+            })
+        {
+            self.threatened = Some((id, Instant::now()));
+            unsafe {
+                let target = hook::by_number(id);
+                if !target.is_null()
+                    && !hook::is_player(id)
+                    && !hook::dead(target)
+                    && crate::skeleton::apart(
+                        place_of(&hook::matrix(target)),
+                        place_of(&hook::matrix(source.person)),
+                    ) < 18.
+                    && !hook::mission_runs()
+                {
+                    hook::intimidate(hook::handle(target), source.handle);
+                }
+            }
+        }
         for (id, handle) in hook::made() {
             self.ordered.take_if(|o| o.0 == id);
             if theirs.is_some_and(|c| c.id == id) && self.by_id(id).is_none() {
@@ -366,8 +404,51 @@ impl Garage {
                 self.drove = Some(id);
             }
         }
+        // A mirrored driver cannot finish the normal AI exit task.
+        // Reserve only the targeted street driver's seat during entry.
+        let target = me
+            .filter(|_| !host && friend.is_some() && mine.is_none() && hook::enter_held())
+            .and_then(|m| unsafe {
+                let v = hook::entering(m.handle);
+                if v.is_null() {
+                    return None;
+                }
+                let id = street.id_of(false, v)?;
+                (apart(
+                    place_of(&hook::matrix(m.person)),
+                    place_of(&hook::matrix(v)),
+                ) < WALKS)
+                    .then_some((id, v, m.handle))
+            });
+        if let Some((id, v, who)) = target {
+            if self.jack.is_none_or(|j| j.0 != id) {
+                self.jack = Some((id, Instant::now()));
+            }
+            if self.jack.is_some_and(|j| j.1.elapsed() >= LONG) {
+                if street.reserved != Some(id) {
+                    for rider in unsafe { street.riders(false, v) } {
+                        if unsafe { hook::seat_of(rider) } == i32::from(WHEEL) {
+                            out.work.push(Work::GetOut(rider));
+                        }
+                    }
+                    street.reserved = Some(id);
+                }
+                if self.jack.is_some_and(|j| j.1.elapsed() >= AGAIN) && again(&mut self.moved_me) {
+                    out.work
+                        .push(Work::Sit(who, unsafe { hook::handle(v) }, WHEEL));
+                }
+            } else {
+                street.reserved = None;
+            }
+        } else {
+            self.jack = None;
+            street.reserved = None;
+        }
         let at_wheel = out.seat.filter(|s| s.1 == WHEEL).map(|s| s.0);
         let their_seat = friend.and_then(|f| f.seat);
+        // Player and crowd snapshots arrive independently. Never let a
+        // stale street pose reclaim the other player's seat.
+        street.remote_seat = their_seat;
         if let Some((id, WHEEL)) = their_seat
             && at_wheel != Some(id)
         {
@@ -424,7 +505,7 @@ impl Garage {
                         out.work.extend(
                             riders
                                 .into_iter()
-                                .filter(|r| host && *r != body.person)
+                                .filter(|r| *r != body.person)
                                 .filter(|r| me.is_none_or(|m| m.person != *r))
                                 .filter(|r| unsafe { hook::seat_of(*r) } == i32::from(seat))
                                 .map(Work::GetOut),
@@ -611,6 +692,43 @@ impl Garage {
         });
         // Without the car the other side could do nothing with a seat in it.
         out.car.take_if(|c| c.model == 0);
+        street.towed = None;
+        if !host
+            && let Some(truck) = out.car.filter(|c| Some(c.id) == at_wheel)
+            && let Some(k) = self.by_id(truck.id)
+        {
+            let v = unsafe { hook::trailer(k.handle) };
+            if !v.is_null()
+                && let Some(id) = unsafe { street.id_of(false, v) }
+                && id != truck.id
+            {
+                let matrix = unsafe { hook::matrix(v) };
+                let model = unsafe { hook::model(hook::handle(v)) };
+                if model != 0 && apart(truck.place, place_of(&matrix)) < 35. {
+                    street.towed = Some(id);
+                    out.trailer = Some(Car {
+                        id,
+                        model,
+                        place: place_of(&matrix),
+                        turn: turn_of(&matrix),
+                        ..truck
+                    });
+                }
+            }
+        }
+        if host
+            && let Some(t) = friend.and_then(|p| p.trailer)
+            && let Some(truck) =
+                theirs.filter(|c| their_seat == Some((c.id, WHEEL)) && out.theirs != 0)
+            && t.id != truck.id
+            && self.by_id(t.id).is_none()
+            && let Some((h, v)) = unsafe { street.find(true, t.id) }
+            && unsafe { hook::model(h) } == t.model
+            && apart(place_of(&unsafe { hook::matrix(v) }), t.place) < 15.
+            && unsafe { street.riders(true, v) }.is_empty()
+        {
+            out.work.push(Work::Drive(v, t, Vec::new()));
+        }
         out
     }
 

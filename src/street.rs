@@ -60,6 +60,9 @@ struct PersonCopy {
     own: u32,
     model: u64,
     ready: bool,
+    available: bool,
+    local_until: Option<Instant>,
+    said: u32,
     put: Option<([f32; 3], f32, Option<[f32; 4]>)>,
     /// Nobody can bump into the dead.
     dead: bool,
@@ -106,6 +109,9 @@ pub struct Scene {
 
 #[derive(Default)]
 pub struct Street {
+    pub(crate) reserved: Option<u32>,
+    pub(crate) remote_seat: Option<Seat>,
+    pub(crate) towed: Option<u32>,
     told: Option<Instant>,
     dressed: HashMap<u32, Dressed>,
     looks: Looks,
@@ -272,6 +278,13 @@ impl Street {
         people
             .chain(self.cars.iter().map(|c| (c.vehicle, c.id)))
             .collect()
+    }
+
+    pub(crate) fn aim_id(&self, person: *const u8) -> Option<u32> {
+        self.people
+            .iter()
+            .find(|p| !p.dead && p.person == person && !person.is_null())
+            .map(|p| p.id)
     }
 
     pub fn car_copies(&self) -> Vec<(u32, Handle, *const u8)> {
@@ -469,10 +482,14 @@ impl Street {
                 let joints = shown.and_then(|s| s.joints.clone());
                 (part_number(c.vehicle), joints)
             });
-            let bodies = self.people.iter().map(|p| {
-                let shown = people.iter().find(|s| s.id == p.id);
-                (p.own, shown.and_then(|s| s.joints.clone()))
-            });
+            let bodies = self
+                .people
+                .iter()
+                .filter(|p| p.local_until.is_none())
+                .map(|p| {
+                    let shown = people.iter().find(|s| s.id == p.id);
+                    (p.own, shown.and_then(|s| s.joints.clone()))
+                });
             parts.chain(bodies).collect()
         }
     }
@@ -520,6 +537,9 @@ impl Street {
                             own: unsafe { part_number(person) },
                             model: o.model,
                             ready: false,
+                            available: false,
+                            local_until: None,
+                            said: 0,
                             put: None,
                             dead: false,
                             fire: None,
@@ -550,7 +570,8 @@ impl Street {
         });
         self.cars.retain(|c| {
             // Not from under anyone: their turn comes when it is empty.
-            let stays = used.contains(&c.vehicle)
+            let stays = self.towed == Some(c.id)
+                || used.contains(&c.vehicle)
                 || cars.iter().any(|s| s.id == c.id && s.model == c.model);
             if !stays {
                 unsafe { hook::delete_car(c.handle) };
@@ -625,6 +646,13 @@ impl Street {
             .collect();
         riders.retain(|r| !r.0.is_null());
         for copy in &mut self.cars {
+            if self.towed == Some(copy.id) {
+                if std::mem::take(&mut copy.frozen) {
+                    unsafe { hook::freeze(copy.handle, false) }
+                }
+                copy.put = None;
+                continue;
+            }
             let Some(to) = cars.iter().find(|c| c.id == copy.id) else {
                 continue;
             };
@@ -645,6 +673,11 @@ impl Street {
     }
 
     unsafe fn move_people(&mut self, people: &[&Shown], scene: &Scene) {
+        let (focus, aim) = if scene.live && scene.me.is_some() && !self.people.is_empty() {
+            unsafe { (hook::focused_person(), hook::aimed_person()) }
+        } else {
+            (std::ptr::null(), std::ptr::null())
+        };
         let cars = &self.cars;
         let car = |id: u32| {
             let own = cars.iter().map(|c| (c.id, c.handle, c.vehicle));
@@ -654,11 +687,50 @@ impl Street {
             let Some(to) = people.iter().find(|p| p.id == copy.id) else {
                 continue;
             };
+            let near = scene
+                .here
+                .is_some_and(|pos| crate::skeleton::apart(pos, to.place) < 18.);
+            let available =
+                scene.live && near && to.seat.is_none() && !to.dead && scene.me.is_some();
+            let target = available && (focus == copy.person || aim == copy.person);
+            let was_local = copy.local_until.is_some();
+            if target && copy.ready {
+                copy.local_until = Some(Instant::now() + Duration::from_secs(3));
+            } else if !available || copy.local_until.is_some_and(|end| Instant::now() >= end) {
+                copy.local_until = None;
+            }
+            if (was_local && copy.local_until.is_none()) || (copy.available && !available) {
+                copy.ready = false;
+                copy.put = None;
+            }
             if !std::mem::replace(&mut copy.ready, true) {
                 unsafe {
-                    hook::protect(copy.handle, true);
+                    hook::mirror_body(copy.handle);
                     hook::stand_still(copy.handle);
                 }
+            }
+            if available && (!copy.available || copy.put.is_none() && !was_local && !target) {
+                unsafe { hook::available(copy.handle) };
+            }
+            copy.available = available;
+            if copy.local_until.is_some() {
+                // Release the standing task once. Never clear a conversation
+                // every frame or replace the animation with the host's pose.
+                if !was_local {
+                    unsafe { hook::release_copy(copy.handle) };
+                    crate::say(&format!("street: local interaction with {}", copy.id));
+                }
+                let words = unsafe { hook::last_words(copy.handle) };
+                if let Some(link) = crate::LINK.get() {
+                    if !was_local {
+                        link.tell(&crate::fight::Event::Contact(copy.id, 0));
+                    } else if words != 0 && words != copy.said {
+                        link.tell(&crate::fight::Event::Contact(copy.id, words));
+                    }
+                }
+                copy.said = words;
+                copy.put = None;
+                continue;
             }
             if copy.fire.is_none_or(|t| t.elapsed() >= FIRE) {
                 copy.fire = Some(Instant::now());
@@ -676,6 +748,16 @@ impl Street {
                 to.seat.and_then(|(id, seat): Seat| Some((seat, car(id)?)))
             {
                 copy.put = None;
+                if self.remote_seat == to.seat
+                    || seat == crate::car::WHEEL
+                        && (self.reserved == to.seat.map(|s| s.0)
+                            || scene.me.is_some_and(|m| unsafe {
+                                hook::vehicle_of(m.id) == vehicle
+                                    && hook::seat_of(m.person) == i32::from(seat)
+                            }))
+                {
+                    continue;
+                }
                 let sits = inside == vehicle && unsafe { self::seat(copy.person) } == Some(seat);
                 if !sits && again(&mut copy.asked_seat) {
                     unsafe { hook::sit(copy.handle, handle, seat) };

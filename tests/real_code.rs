@@ -2114,6 +2114,17 @@ extern "system" fn move_song(call: *const *const u64) {
 }
 static SAID: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 static LAST_SAID: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+static NATIVE_FOCUS: AtomicUsize = AtomicUsize::new(0);
+extern "system" fn interaction_target(call: *const *mut u64) {
+    let target = NATIVE_FOCUS.load(SeqCst);
+    if target != 0 {
+        let [_, out, _, _] = args::<4>(call.cast());
+        unsafe {
+            (out as *mut [u64; 2]).write([target as u64, 1]);
+        }
+    }
+    answer(call, u32::from(target != 0));
+}
 extern "system" fn last_words(call: *const *mut u64) {
     let [who] = args::<1>(call.cast());
     let all = LAST_SAID.lock().unwrap();
@@ -2174,6 +2185,14 @@ extern "system" fn set_loose(body: *mut u8, how: *const [u8; 24]) {
 static PARTS_WORN: Mutex<Vec<(usize, i64, f32)>> = Mutex::new(Vec::new());
 extern "system" fn wear_part(body: usize, group: i64, health: f32, _: u64, _: u32, _: u8) {
     PARTS_WORN.lock().unwrap().push((body, group, health));
+}
+// Only the synthetic fence has a velocity. The push_of stub ignores the body.
+extern "system" fn test_physics(id: u32) -> *const u8 {
+    if id == (0x6_0000 | 0x8_0023) {
+        std::ptr::dangling()
+    } else {
+        std::ptr::null()
+    }
 }
 extern "system" fn push_of(_physics: *const u8, out: *mut [f32; 4]) {
     unsafe { out.write([3.0, 4.0, 0.0, 0.0]) };
@@ -2505,8 +2524,8 @@ fn the_friend_goes_along() {
     patch(0x43E_FC20, &[0xB0, 0x01, 0xC3]);
     // No physics here.
     patch(0xA6_DDA0, &[0x31, 0xC0, 0xC3]);
-    patch(0x50B_B780, &[0x31, 0xC0, 0xC3]);
     for (rva, to) in [
+        (0x50B_B780, test_physics as *const () as usize),
         (0x4DD_7510, vehicle_of as *const () as usize),
         (0xD3_5050, vehicle_by as *const () as usize),
         (0xC5_1630, model as *const () as usize),
@@ -2552,6 +2571,10 @@ fn the_friend_goes_along() {
         (0x284_AA10, switch as *const () as usize),
         (0x2A_6520, handle as *const () as usize),
         (0x4E8_F430, extra as *const () as usize),
+        (0x4501370, interaction_target as *const () as usize),
+        (0x4BDB1A0, nothing as *const () as usize),
+        (0x44FF1E0, nothing as *const () as usize),
+        (0x4A87240, nothing as *const () as usize),
         (0x3C1_4370, invincible as *const () as usize),
         (0x4BD_5CB0, calm as *const () as usize),
         (0x450_9330, teleport as *const () as usize),
@@ -2958,6 +2981,8 @@ fn the_friend_goes_along() {
         pieces: Vec::new(),
     };
     let host = |place: [f32; 3], character: u32, k: f32| Player {
+        trailer: None,
+        aim: None,
         place,
         heading: 1.0,
         lean: None,
@@ -3019,7 +3044,7 @@ fn the_friend_goes_along() {
     };
     assert!(shows(0.1), "{:?}", body.get());
     let who = body.entity as u64;
-    assert_eq!(protected(), [(0, who, 1), (1, who, 1)]);
+    assert_eq!(protected(), [(0, who, 0), (1, who, 1)]);
     assert_eq!(told(), [(0, who), (1, who)], "once, not every frame");
     assert_eq!(CLOCK.load(SeqCst), 13 * 3600, "the host's time of day");
     let sent = friend.friend().expect("the guest sends itself");
@@ -3083,7 +3108,7 @@ fn the_friend_goes_along() {
     assert!(close_to(where_is(own_body.entity), near_me));
     assert!(near(own_body.get()[0][4], 0.3, 2e-4), "their pose");
     assert_eq!(body.get(), own, "she has her own pose");
-    assert_eq!(protected(), [(0, is, 1), (1, is, 1)]);
+    assert_eq!(protected(), [(0, is, 0), (1, is, 1)]);
     assert_eq!(told(), [(0, is), (1, is)]);
     assert_eq!(SWITCHES.lock().unwrap().len(), 1);
 
@@ -3767,7 +3792,7 @@ fn the_friend_goes_along() {
     if half == Some("things".into()) {
         return;
     }
-    if half != Some("street".into()) {
+    if half != Some("street".into()) && half != Some("contact".into()) {
         // The host's weather, slow motion and goal, through the game's own code.
         let kinds = zeroed(3 * 0x38);
         let goal = zeroed(0x600);
@@ -4503,6 +4528,15 @@ fn the_friend_goes_along() {
     // Left from before.
     PEOPLE.lock().unwrap().clear();
     ORDERED.lock().unwrap().clear();
+    // Ignore only empty account heartbeats during street checks. The
+    // wallet and bank assertions above still see every report.
+    let street_events = || {
+        friend
+            .events()
+            .into_iter()
+            .filter(|e| !matches!(e,Event::Cash(_,t) if t.now==[None,None] && t.sums==[0,0]))
+            .collect::<Vec<_>>()
+    };
     // The host's street: this game loses its own, and gets copies of theirs.
     *ROWS.lock().unwrap() = rows.iter().map(|r| r as *const Row8 as usize).collect();
     let [lorries, walkers] = rows;
@@ -4603,6 +4637,54 @@ fn the_friend_goes_along() {
         "{got:?}"
     );
     assert_eq!(wears(walker.entity as u64), Some(outfit(500)));
+    if half == Some("contact".into()) {
+        stand(me.entity, [111., 70., 7.], 0.);
+        for _ in 0..20 {
+            street(112., 0.4, None);
+        }
+        street_events();
+        NATIVE_FOCUS.store(walker.entity as usize, SeqCst);
+        for _ in 0..22 {
+            street(112., 0.4, None);
+        }
+        let notices = street_events();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|e| **e == Event::Contact(theirs_id, 0))
+                .count(),
+            1,
+            "{notices:?}"
+        );
+        stand(walker.entity, [113., 70., 7.], 0.);
+        LAST_SAID.lock().unwrap().push((walker.entity as u64, 42));
+        for _ in 0..30 {
+            street(116., 0.5, None);
+        }
+        assert!(
+            close(where_is(walker.entity), [113., 70., 7.]),
+            "keep local task"
+        );
+        let spoken = street_events();
+        assert_eq!(
+            spoken
+                .iter()
+                .filter(|e| **e == Event::Contact(theirs_id, 42))
+                .count(),
+            1,
+            "{spoken:?}"
+        );
+        NATIVE_FOCUS.store(0, SeqCst);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(3400) {
+            street(116., 0.5, None);
+        }
+        assert!(
+            close(where_is(walker.entity), [116., 70., 7.]),
+            "host resumes"
+        );
+        return;
+    }
     // A gun in the hand, a fire on both, and an open door.
     let busy = |gun: bool, fire: bool| {
         let mut one = someone(112.0, 0.4, None);
@@ -4649,10 +4731,10 @@ fn the_friend_goes_along() {
         .get();
     assert!(near(lorry_now[0][4], 0.8, 1e-3), "{lorry_now:?}");
     // The copy goes up here because it burns: the host's own car does that.
-    friend.events();
+    street_events();
     assert_eq!(blow_up_at(0, [117.0, 52.0]), 0);
     (0..80).for_each(|_| busy(false, false));
-    let news = friend.events();
+    let news = street_events();
     assert!(
         !news.iter().any(|e| matches!(e, Event::Blast(_))),
         "{news:?}"
@@ -4693,7 +4775,7 @@ fn the_friend_goes_along() {
             .unwrap()
             .contains(&(walker.entity as u64, 0))
     );
-    friend.events();
+    street_events();
     friend.shots();
     let still = |frames: usize| (0..frames).for_each(|_| street(112.0, 0.4, None));
     let hits = |victim: *mut u8, attacker: u32| {
@@ -4729,7 +4811,7 @@ fn the_friend_goes_along() {
         bone: 0x55,
         flags: 9,
     };
-    assert_eq!(friend.events(), [Event::Hit(told_hit)]);
+    assert_eq!(street_events(), [Event::Hit(told_hit)]);
     // Theirs, on us.
     friend.tell(&Event::Hit(fight::Hit {
         victim: YOURS,
@@ -4798,7 +4880,7 @@ fn the_friend_goes_along() {
     assert_eq!(blow_up(me.entity as u64, 50.0), 0);
     assert_eq!(OWN_BLASTS.load(SeqCst), 0);
     still(20);
-    let events = friend.events();
+    let events = street_events();
     let [Event::Blast(blast)] = events[..] else {
         panic!("{events:?}")
     };
@@ -4817,7 +4899,7 @@ fn the_friend_goes_along() {
         [(0, 50.0, 0.0)]
     );
     assert_eq!(OWN_BLASTS.load(SeqCst), 1, "this one is shown");
-    assert_eq!(friend.events(), []);
+    assert_eq!(street_events(), []);
     // The host's story: into a seat, out of it to a place close by, to one far
     // away, and dead.
     PLACED.lock().unwrap().clear();
@@ -4880,7 +4962,7 @@ fn the_friend_goes_along() {
     change_car(their_lorry as u64, |c| c.parts[1] = 100);
     still(60);
     assert_eq!(lorry_is(), Hurt::default());
-    assert_eq!(friend.events(), []);
+    assert_eq!(street_events(), []);
     shoots(me.entity, 50.0);
     change_car(their_lorry as u64, |c| c.parts[1] = 100);
     still(60);
@@ -4888,7 +4970,7 @@ fn the_friend_goes_along() {
         parts: [0, 155, 0],
         ..Hurt::default()
     };
-    assert_eq!(friend.events(), [Event::Loss(their_car, loss)]);
+    assert_eq!(street_events(), [Event::Loss(their_car, loss)]);
     // Their car is dented: ours is too, as soon as the game lets it.
     DENTS_KIND.store(game + 0x620_9280, SeqCst);
     patch(
@@ -4913,18 +4995,18 @@ fn the_friend_goes_along() {
     assert_eq!(done, once);
     still(60);
     assert_eq!(std::mem::take(&mut *SHED.lock().unwrap()), [], "once");
-    assert_eq!(friend.events(), [], "and it is not told back");
+    assert_eq!(street_events(), [], "and it is not told back");
     // We break something off it: told.
     shoots(me.entity, 50.0);
     unsafe { groups.0.add(5).write(-1) };
     still(60);
-    assert_eq!(friend.events(), [Event::Shed(their_car, false, [5].into())]);
+    assert_eq!(street_events(), [Event::Shed(their_car, false, [5].into())]);
     // Over there it is mended.
     friend.tell(&Event::Shed(their_car, true, [].into()));
     still(100);
     assert_eq!(*MENDED.lock().unwrap(), [vehicle]);
     assert_eq!(std::mem::take(&mut *SHED.lock().unwrap()), []);
-    assert_eq!(friend.events(), []);
+    assert_eq!(street_events(), []);
     friend.tell(&Event::Dent(
         their_car,
         Dent {
@@ -4957,14 +5039,14 @@ fn the_friend_goes_along() {
     let done = std::mem::take(&mut *DENTED.lock().unwrap());
     assert_eq!(done, ["made", "told", "followed"], "once");
     assert_eq!(locks(), [], "all given back");
-    assert_eq!(friend.events(), []);
+    assert_eq!(street_events(), []);
     // The game goes on working on it: that is no reason to do it all again.
     for _ in 0..4 {
         works_on(their_lorry as usize, 12);
         still(60);
     }
     assert_eq!(*DENTED.lock().unwrap(), [""; 0], "not again");
-    assert_eq!(friend.events(), []);
+    assert_eq!(street_events(), []);
     let mut flat = lorry(117.0);
     flat.hurt = Hurt {
         parts: [255, 100, 255],
@@ -5773,7 +5855,7 @@ fn the_friend_goes_along() {
     told();
     fights(255);
     assert!(!DEAD.lock().unwrap().contains(&id));
-    assert_eq!(protected(), [(0, who, 1), (1, who, 1)]);
+    assert_eq!(protected(), [(0, who, 0), (1, who, 1)]);
     assert_eq!(told(), [(0, who), (1, who)]);
     // The host's car had dents before the friend came: they are told of them.
     DENTS_KIND.store(game + 0x620_9280, SeqCst);

@@ -485,6 +485,14 @@ pub unsafe fn as_drawn(from: &Skeleton, pose: &mut [Bone], drawn: &Skeleton) {
 
 /// `own` in the pose of `from`, `None` when the bodies do not match.
 pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
+    transfer_with_limit(own, from, false)
+}
+
+pub fn render_pose(own: &Body, from: &Source) -> Option<Transferred> {
+    transfer_with_limit(own, from, true)
+}
+
+fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<Transferred> {
     if own.base_bones != from.base_bones {
         return None;
     }
@@ -515,7 +523,32 @@ pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
         let Some(to) = slot(own.slots, bone, own.pose.len()) else {
             continue;
         };
-        if let Some(src) = source(bone) {
+        // Cloth physics can lag behind a moving torso. Compare against
+        // the same garment carried with its local anchor before accepting it.
+        let plausible = |src: &usize| {
+            if !guard_cloth {
+                return true;
+            }
+            let Some(extra) = bone.checked_sub(own.base_bones) else {
+                return true;
+            };
+            let Some(up) = own
+                .follows
+                .get(extra)
+                .and_then(|&x| usize::try_from(x).ok())
+            else {
+                return true;
+            };
+            let (Some(old), Some(new)) = (slot(own.slots, up, own.pose.len()), source(up)) else {
+                return true;
+            };
+            let expected = carried(&own.pose[to], &own.pose[old], &from.pose[new]);
+            (4..7)
+                .map(|i| (expected[i] - from.pose[*src][i]).powi(2))
+                .sum::<f32>()
+                <= 0.45 * 0.45
+        };
+        if let Some(src) = source(bone).filter(plausible) {
             // The size of a bone stays the person's own.
             out.pose[to][..7].copy_from_slice(&from.pose[src][..7]);
             out.taken += 1;

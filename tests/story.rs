@@ -15,6 +15,8 @@ fn us(x: f32) -> Us {
 
 fn friend(x: f32) -> Player {
     Player {
+        trailer: None,
+        aim: None,
         place: [x, 0.0, 10.0],
         health: 255,
         burning: false,

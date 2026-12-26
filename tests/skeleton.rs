@@ -105,6 +105,11 @@ fn a_shirt_moves_as_over_there() {
     let same = transfer(&body, &from(vec![shirt])).unwrap();
     assert_eq!((same.taken, same.worn, same.along), (3, 2, 0));
     assert_eq!([1, 2].map(|i| same.pose[i][4]), [1.7, 1.95]);
+    let mut stretched = from(vec![shirt]);
+    stretched.pose[1][4] = 4.;
+    let fixed = one_world::skeleton::render_pose(&body, &stretched).unwrap();
+    assert_eq!(fixed.pose[1][4], 1.5);
+    assert_eq!(fixed.pose[2][4], 1.95);
     let coat = Piece { kind: 6, bones: 2 };
     let other = transfer(&body, &from(vec![coat])).unwrap();
     assert_eq!((other.taken, other.worn, other.along), (1, 0, 2));

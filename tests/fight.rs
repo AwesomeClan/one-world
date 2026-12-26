@@ -155,6 +155,9 @@ fn nonsense_is_refused() {
         let mut inbox = Inbox::default();
         inbox.add(0, 1, &bytes).is_some() && inbox.take() == [event]
     };
+    assert!(read(Event::Contact(0x60001, 0)));
+    assert!(read(Event::Contact(0x60001, 42)));
+    assert!(!read(Event::Contact(0x40001, 1)));
     let blast = Blast {
         kind: 4,
         place: [1.0, 2.0, 3.0],
@@ -703,6 +706,13 @@ fn a_sign_falls_in_both_games() {
         panic!("{acts:?}")
     };
     assert_eq!(now, k);
+    // Sender still owns an impulse even if local physics stalls.
+    theirs.matrix = ours.matrix;
+    theirs.rooted = false;
+    theirs.active = true;
+    for _ in 0..8 {
+        assert!(sees(&mut there, &[theirs, sign(8, 14.)]).is_empty());
+    }
     // It flies and falls: once told here, never told back there.
     let lying = [0.0, 0.707, 0.0, 0.707];
     let mut back = Vec::new();
@@ -727,20 +737,20 @@ fn a_sign_falls_in_both_games() {
         ([10.0, 0.0, 5.0], [16.0, 0.0, 5.0])
     );
     let acts = does(&mut there, false, more);
-    assert!(
-        matches!(acts[..], [Do::Move(9, [16.0, 0.0, 5.0], _)]),
-        "{acts:?}"
-    );
-    theirs.matrix = ours.matrix;
+    assert!(acts.is_empty(), "keep the local landing: {acts:?}");
+    assert_eq!(car::place_of(&theirs.matrix)[0], 17.);
     for _ in 0..5 {
         assert_eq!(sees(&mut there, &[theirs, sign(8, 14.0)]), []);
     }
-    // Later they push the same one: found by where it lies now.
+    // Later they push the same one: identified by its original base.
     theirs.active = true;
-    theirs.matrix = car::moved(&theirs.matrix, [16.5, 0.0, 5.0], lying);
+    theirs.matrix = car::moved(&theirs.matrix, [18.5, 0.0, 5.0], lying);
     let told = sees(&mut there, &[theirs, sign(8, 14.0)]);
     let acts = does(&mut here, true, told);
-    assert!(matches!(acts[..], [Do::Knock(1, _)]), "{acts:?}");
+    assert!(
+        matches!(acts[..], [Do::Knock(1, k)] if k.place[0]==16.),
+        "{acts:?}"
+    );
 }
 
 #[test]
@@ -848,4 +858,54 @@ fn a_car_that_cant_be_looked_at_is_not_damaged() {
     assert_eq!(looks.at(1, now, || Some(hurt)), hurt);
     assert_eq!(looks.at(1, now, || None), hurt, "as it was");
     assert_eq!(looks.last(1), Some(hurt));
+}
+
+#[test]
+fn sign_hit_immediately_after_streaming_has_a_final_position() {
+    let mut world = Broken::default();
+    let mut s = sign(42, 10.);
+    sees(&mut world, &[s]);
+    s.active = true;
+    s.rooted = false;
+    s.matrix = car::moved(&s.matrix, [16., 0., 5.], [0., 0., 0., 1.]);
+    assert!(matches!(sees(&mut world, &[s])[..], [Event::Knocked(_)]));
+    let events: Vec<_> = (0..6).flat_map(|_| sees(&mut world, &[s])).collect();
+    assert!(matches!(events[..],[Event::Moved(m)] if m.from[0]==10. && m.place[0]==16.));
+}
+
+#[test]
+fn upright_sign_gets_fallback_if_local_physics_did_not_start() {
+    let mut g = Broken::default();
+    let s = sign(1, 10.);
+    for _ in 0..3 {
+        sees(&mut g, &[s]);
+    }
+    let from = car::place_of(&s.matrix);
+    let impulse = Knocked {
+        model: 7,
+        from,
+        place: from,
+        turn: [0., 0., 0., 1.],
+        push: [5., 0., 0.],
+        spin: [0., 2., 0.],
+        piece: None,
+    };
+    assert!(matches!(
+        does(&mut g, false, vec![Event::Knocked(impulse)])[..],
+        [Do::Knock(1, _)]
+    ));
+    let end = one_world::broken::Moved {
+        model: 7,
+        from,
+        place: [15., 0., 5.],
+        turn: [0., 0.707, 0., 0.707],
+    };
+    assert!(does(&mut g, false, vec![Event::Moved(end)]).is_empty());
+    for _ in 0..4 {
+        sees(&mut g, &[s]);
+    }
+    assert!(matches!(
+        does(&mut g, false, vec![])[..],
+        [Do::Move(1, _, _)]
+    ));
 }
