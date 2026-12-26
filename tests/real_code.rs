@@ -511,19 +511,31 @@ extern "system" fn car_harm(id: u32) -> *const u8 {
     let one = all.iter().find(|d| id_of(d.vehicle) == id);
     one.map_or(std::ptr::null(), |d| d.harm)
 }
-/// How often the lock around the shapes is held.
-static SHAPES: AtomicUsize = AtomicUsize::new(0);
-static SHAPES_AT: AtomicUsize = AtomicUsize::new(0);
+/// The locks of the physics that are held, in the order they were taken.
+static LOCKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+const PARTS: usize = 0xAAD_4568;
+const SHAPES: usize = 0xA95_DE00;
+fn locks() -> Vec<usize> {
+    LOCKS.lock().unwrap().clone()
+}
 extern "system" fn shapes_take(lock: usize) {
-    assert_eq!(SHAPES.fetch_add(1, SeqCst), 0);
-    SHAPES_AT.store(lock, SeqCst);
+    let lock = lock - GAME.load(SeqCst);
+    let mut held = LOCKS.lock().unwrap();
+    // The other way round two threads could wait for each other.
+    let good = match lock {
+        PARTS => held.is_empty(),
+        SHAPES => !held.contains(&SHAPES),
+        _ => false,
+    };
+    assert!(good, "{lock:x} after {held:x?}");
+    held.push(lock);
 }
 extern "system" fn shapes_free(lock: *const usize) {
-    assert_eq!(SHAPES.fetch_sub(1, SeqCst), 1);
-    assert_eq!(unsafe { *lock }, SHAPES_AT.load(SeqCst));
+    let lock = unsafe { *lock } - GAME.load(SeqCst);
+    assert_eq!(LOCKS.lock().unwrap().pop(), Some(lock));
 }
 extern "system" fn make_dents(body: usize, how: u8) {
-    assert_eq!(SHAPES.load(SeqCst), 1);
+    assert_eq!(locks(), [PARTS, SHAPES]);
     assert_eq!(how, 1);
     DENTED.lock().unwrap().push("made");
     let all = DENTABLE.lock().unwrap();
@@ -555,10 +567,10 @@ extern "system" fn dents_follow(
     c: u8,
     d: u8,
 ) {
-    assert_eq!(SHAPES.load(SeqCst), 1);
+    assert_eq!(locks(), [PARTS, SHAPES]);
     let known = DENTABLE.lock().unwrap();
     assert!(known.iter().any(|k| k.body as usize == body));
-    assert_eq!([a, b, c, d], [1, 0, 0, 0]);
+    assert_eq!([a, b, c, d], [1, 0, 0, 1]);
     assert_eq!(unsafe { *parts }, [7, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(unsafe { *all }, [u32::MAX; 8]);
     assert_eq!(unsafe { dents.add(0xF4).cast::<u32>().read() }, 1);
@@ -575,7 +587,10 @@ static CAR_DOORS: AtomicUsize = AtomicUsize::new(0);
 static WHEELS: AtomicUsize = AtomicUsize::new(0);
 const SHED_GROUPS: usize = 6;
 fn sheds(how: &'static str, of: u64, which: u64, group: Option<usize>) {
-    assert_eq!(SHAPES.load(SeqCst), 0);
+    // The physics must not be at the parts while one falls off. The others
+    // take the lock themselves or leave it to the physics.
+    let held = if how == "falls" { vec![PARTS] } else { vec![] };
+    assert_eq!(locks(), held, "{how}");
     SHED.lock().unwrap().push((how, of, which));
     if let Some(group) = group {
         let off = GROUPS.load(SeqCst) as *mut i16;
@@ -689,6 +704,18 @@ fn dentable(vehicle: usize) -> *mut u8 {
     });
     harm
 }
+/// What the game does to dents of its own: a point goes on a little, and it
+/// counts as one more change.
+fn works_on(vehicle: usize, point: usize) {
+    let all = DENTABLE.lock().unwrap();
+    let one = all.iter().find(|d| d.vehicle == vehicle).unwrap();
+    unsafe {
+        let dents = one.moving.add(0x118).cast::<*mut u8>().read();
+        let points = dents.add(0x140).cast::<*mut [f32; 4]>().read();
+        (*points.add(point))[1] += 0.01;
+        *dents.add(0xFC).cast::<u32>() += 1;
+    }
+}
 /// The point of a car as it is now, and as it was after the last crash.
 fn dent_at(vehicle: usize, point: usize) -> Option<[[f32; 4]; 2]> {
     let all = DENTABLE.lock().unwrap();
@@ -706,6 +733,13 @@ fn dent_at(vehicle: usize, point: usize) -> Option<[[f32; 4]; 2]> {
             })
         })
     }
+}
+
+/// How the game notes the model of a thing.
+fn listed() -> *mut u8 {
+    let kind = zeroed(0x80);
+    unsafe { put(kind, 0x5C, 0xCAFEu32) };
+    kind
 }
 
 struct Row8 {
@@ -778,7 +812,14 @@ extern "system" fn script_part(part: usize, _: u32) -> usize {
 }
 extern "system" fn model_known(number: u32) -> *const u8 {
     let info = zeroed(0x80);
-    unsafe { put(info, 0x60, u64::from(number) | 0x5_0000) };
+    let model = u64::from(number);
+    // The one a script hears of everything.
+    let model = if model == 0xCAFE {
+        model
+    } else {
+        model | 0x5_0000
+    };
+    unsafe { put(info, 0x60, model) };
     info
 }
 extern "system" fn skeleton_way(entity: *const u8) -> *const u8 {
@@ -2187,6 +2228,63 @@ extern "system" fn wheel_sounds(_: usize, _: usize, _: usize, wheel: *const u8, 
     SMOKED.lock().unwrap().push(seen);
 }
 
+/// What reached the game's own function that fits shapes.
+static FITTED: Mutex<Vec<(usize, u32, usize)>> = Mutex::new(Vec::new());
+extern "system" fn fits_shape(body: usize, how: u32, which: usize) {
+    FITTED.lock().unwrap().push((body, how, which));
+}
+
+/// A car that is being taken apart: the game would take 512 MB of stack for one
+/// without parts, and read past the end for a part that is not there.
+fn car_in_pieces(mut patch: impl FnMut(usize, &[u8])) {
+    use one_world::hook::{in_place_of, unfit};
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend((fits_shape as *const () as usize).to_le_bytes());
+    patch(0x2_EB40, &jump);
+    let fit: extern "system" fn(*const u8, u32, usize) =
+        unsafe { std::mem::transmute(in_place_of(0x2_EB40).unwrap()) };
+    let [body, moving, other, list] = [0x200, 0x600, 0x600, 0x100].map(zeroed);
+    let reached = |which: usize| {
+        fit(body, 1, which);
+        let seen = std::mem::take(&mut *FITTED.lock().unwrap());
+        let through = seen == [(body as usize, 1, which)];
+        assert!(through || seen.is_empty());
+        assert_eq!(unfit(), u32::from(!through));
+        through
+    };
+    unfit();
+    assert!(reached(0), "nothing that moves: the game's own matter");
+    unsafe { put(body, 0x170, moving) };
+    assert!(!reached(0), "no parts");
+    assert!(!reached(0x1000), "nor when asked for some");
+    // Two parts in the list, of three there are.
+    let entry = |i: usize, from: u16, to: u16, part: u16| unsafe {
+        put(list, i * 0x18 + 0xA, [from, to]);
+        put(list, i * 0x18 + 0x12, part);
+    };
+    unsafe {
+        put(moving, 0x1D4, 3u16);
+        put(moving, 0x154, 2u32);
+    }
+    assert!(!reached(0), "no list");
+    unsafe { put(moving, 0x158, list) };
+    entry(0, 0, 4, 0);
+    entry(1, 4, 9, 2);
+    assert!(reached(0), "whole");
+    entry(1, 4, 9, 3);
+    assert!(!reached(0), "a part that is not there");
+    assert!(reached(0x1000), "which it may not be asked for");
+    entry(1, 4, 4, 0xFFFF);
+    assert!(reached(0), "an empty one is passed over");
+    // The parts may be those of another body.
+    unsafe { put(moving, 0x4A0, other) };
+    assert!(!reached(0), "that one has none");
+    unsafe { put(other, 0x1D4, 1u16) };
+    assert!(reached(0));
+    unsafe { put(moving, 0x154, u32::MAX) };
+    assert!(!reached(0), "no list is this long");
+}
+
 /// A burnout: the wheel of our car is read, and the friend's game shows it.
 fn tyres_smoke(mut patch: impl FnMut(usize, &[u8])) {
     use one_world::hook::{in_place_of, show_slips, slips};
@@ -2858,7 +2956,7 @@ fn the_friend_goes_along() {
             .collect(),
         slots: vec![0, -1, 1],
         base_bones: BASE,
-        more: 0,
+        pieces: Vec::new(),
     };
     let host = |place: [f32; 3], character: u32, k: f32| Player {
         place,
@@ -3848,6 +3946,7 @@ fn the_friend_goes_along() {
             let around = Row8::new(game, 4);
             let fence = |at: usize, x: f32| {
                 let one = around.fill(at, 0x8_0020 + at as u32, 0);
+                unsafe { put(one.entity, 0x20, listed()) };
                 let (whole, kind, parts) = (zeroed(0x200), zeroed(0x200), zeroed(0x200));
                 let (cache, left) = (zeroed(0x200), zeroed(0x20));
                 unsafe {
@@ -3979,6 +4078,7 @@ fn the_friend_goes_along() {
                 let one = around.fill(at, 0x8_0030 + at as u32, 0).entity;
                 unsafe {
                     put(one, 0, ways);
+                    put(one, 0x20, listed());
                     put(one, 0x30, 4u8);
                     put(one, 0x34, 1u8);
                 }
@@ -4838,6 +4938,8 @@ fn the_friend_goes_along() {
     still(60);
     assert_eq!(dent_at(their_lorry as usize, 4), None);
     unsafe { put(harm, 0x29C, 1u8) };
+    // It is tried again, but not in every look.
+    std::thread::sleep(Duration::from_millis(500));
     still(60);
     let dented = |at| dent_at(their_lorry as usize, at).unwrap();
     for (at, to) in [
@@ -4855,8 +4957,14 @@ fn the_friend_goes_along() {
     }
     let done = std::mem::take(&mut *DENTED.lock().unwrap());
     assert_eq!(done, ["made", "told", "followed"], "once");
-    let lock = SHAPES_AT.load(SeqCst);
-    assert_eq!((lock, SHAPES.load(SeqCst)), (game + 0xA95_DE00, 0));
+    assert_eq!(locks(), [], "all given back");
+    assert_eq!(friend.events(), []);
+    // The game goes on working on it: that is no reason to do it all again.
+    for _ in 0..4 {
+        works_on(their_lorry as usize, 12);
+        still(60);
+    }
+    assert_eq!(*DENTED.lock().unwrap(), [""; 0], "not again");
     assert_eq!(friend.events(), []);
     let mut flat = lorry(117.0);
     flat.hurt = Hurt {
@@ -5261,6 +5369,7 @@ fn the_friend_goes_along() {
         );
         hook::set_front(None);
         tyres_smoke(&mut patch);
+        car_in_pieces(&mut patch);
         // Glass we hit is told, but not what is broken or falls apart already.
         type HitGlass = extern "system" fn(u32, u8, &[f32; 4], &[f32; 4], u64);
         let hits: HitGlass = unsafe { std::mem::transmute(in_place_of(0x4BA_C770).unwrap()) };

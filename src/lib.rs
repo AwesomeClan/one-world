@@ -108,6 +108,10 @@ struct Posed {
     skeleton: usize,
     own: Vec<Bone>,
     written: Vec<Bone>,
+    /// Bones of clothes that stand as over there, and all that are only
+    /// carried along with the body.
+    worn: usize,
+    along: usize,
 }
 
 /// One of the host's people.
@@ -131,8 +135,8 @@ impl Passer {
                 .as_ref()
                 .is_none_or(|p| !Arc::ptr_eq(&p.0, joints))
         {
-            let parents = unsafe { skel.parents() };
-            self.pose = Some((joints.clone(), skeleton::assembled(joints, &parents)));
+            let layout = unsafe { skel.layout() };
+            self.pose = Some((joints.clone(), skeleton::assembled(joints, &layout.parents)));
         }
         let pose = self.pose.as_ref().map(|p| &p.1);
         unsafe { pose_as(skel, at, &mut self.posed, pose) == Some(true) }
@@ -174,6 +178,8 @@ struct Counts {
     /// Frames in a car.
     seated: u32,
     posed: u32,
+    /// The friend's bones the last time, see `Posed`.
+    worn: (usize, usize),
     /// The same for the friend's car.
     car_posed: u32,
     /// The same for people of the street, and those without a pose.
@@ -392,7 +398,10 @@ unsafe fn look(drawable: *const u8) {
     }
     let pose = target.filter(|t| !t.led).map(|t| &t.pose);
     match unsafe { pose_as(&skel, at as usize, &mut st.posed, pose) } {
-        Some(true) => st.counts.posed += 1,
+        Some(true) => {
+            st.counts.posed += 1;
+            st.counts.worn = st.posed.as_ref().map_or((0, 0), |p| (p.worn, p.along));
+        }
         Some(false) => st.counts.other_body += 1,
         None => {}
     }
@@ -405,7 +414,7 @@ unsafe fn source_of(skel: &Skeleton) -> Source {
         pose: unsafe { skel.pose() },
         slots: unsafe { skel.slots() },
         base_bones: skel.base_bones,
-        more: skeleton::added(&unsafe { skel.parents() }, skel.base_bones),
+        pieces: unsafe { skel.layout() }.pieces.clone(),
     }
 }
 
@@ -430,12 +439,14 @@ unsafe fn pose_as(
         Some(p) if skeleton::same(&p.written, &now) => p.own,
         _ => now,
     };
-    let (slots, parents) = unsafe { (skel.slots(), skel.parents()) };
+    let (slots, layout) = unsafe { (skel.slots(), skel.layout()) };
     let body = Body {
         pose: &own,
         slots: &slots,
-        parents: &parents,
+        parents: &layout.parents,
         base_bones: skel.base_bones,
+        pieces: &layout.pieces,
+        follows: &layout.follows,
     };
     let Some(new) = to.and_then(|to| skeleton::transfer(&body, to)) else {
         unsafe { skel.write(&own) };
@@ -446,6 +457,8 @@ unsafe fn pose_as(
         skeleton: at,
         own,
         written: new.pose,
+        worn: new.worn,
+        along: new.along,
     });
     Some(true)
 }
@@ -1710,6 +1723,10 @@ fn report(link: &Link, since: Duration) {
             "  in the friend's pose {}, body does not fit {}, their car's parts {}",
             c.posed, c.other_body, c.car_posed
         ));
+        say(&format!(
+            "  their clothes: {} bones as over there, {} carried along",
+            c.worn.0, c.worn.1
+        ));
     }
     let (people, cars, removed) = with_street(|s| {
         let (people, cars) = s.count();
@@ -1727,6 +1744,12 @@ fn report(link: &Link, since: Duration) {
         let [hits, shots, blasts, losses] = all.map(|[out, back]| format!("{out} and {back}"));
         say(&format!(
             "  told and heard: hits {hits}, shots {shots}, explosions {blasts}, damaged cars {losses}"
+        ));
+    }
+    let unfit = hook::unfit();
+    if unfit > 0 {
+        say(&format!(
+            "  cars in pieces kept from the physics {unfit} times"
         ));
     }
     let refused = hook::refusals();

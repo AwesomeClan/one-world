@@ -147,7 +147,7 @@ unsafe fn source(skeleton: &Skeleton) -> Source {
         pose: unsafe { skeleton.pose() },
         slots: unsafe { skeleton.slots() },
         base_bones: skeleton.base_bones,
-        more: 0,
+        pieces: Vec::new(),
     }
 }
 
@@ -160,7 +160,7 @@ pub fn stance(place: [f32; 3], heading: f32, lean: Option<[f32; 4]>) -> ([f32; 3
 /// The gun somebody has in the right hand, if it is to be seen.
 unsafe fn gun_of(person: *const u8) -> Option<Held> {
     unsafe {
-        let gun = hook::gun(hook::handle(person), 0);
+        let gun = hook::gun(hook::spare_handle(person)?, 0);
         let object = hook::object(gun);
         if object.is_null() || !hook::visible(object) {
             return None;
@@ -336,7 +336,7 @@ impl Street {
         old.sort_by_cached_key(|c| std::cmp::Reverse(self.looks.age(c.0)));
         for (id, vehicle) in old.into_iter().take(LOOKS) {
             self.looks.at(id, HURT, || unsafe {
-                hook::car_hurt(hook::handle(vehicle))
+                hook::car_hurt(hook::spare_handle(vehicle)?)
             });
         }
         let cars = near_cars
@@ -393,7 +393,9 @@ impl Street {
                     model,
                     clothes: unsafe { self.clothes(id, person, &mut fresh) },
                     held: (away <= PARTS).then(|| unsafe { gun_of(person) }).flatten(),
-                    burning: unsafe { hook::burning(hook::handle(person)) },
+                    burning: unsafe {
+                        hook::spare_handle(person).is_some_and(|h| hook::burning(h))
+                    },
                     joints: Vec::new(),
                     away,
                 },
@@ -411,7 +413,10 @@ impl Street {
         let known = self.dressed.get_mut(&id);
         if *fresh > 0 && known.as_ref().is_none_or(|k| k.looked.elapsed() >= LOOK) {
             *fresh -= 1;
-            let now = unsafe { hook::worn(hook::handle(person)) }.unwrap_or_default();
+            let Some(handle) = (unsafe { hook::spare_handle(person) }) else {
+                return known.map(|k| k.clothes.clone()).unwrap_or_default();
+            };
+            let now = unsafe { hook::worn(handle) }.unwrap_or_default();
             let looked = Instant::now();
             self.dressed.insert(
                 id,

@@ -3,7 +3,7 @@
 
 use crate::car::{self, Car, Lamps, MOST_WHEELS, Seat, Slip};
 use crate::fight::Hurt;
-use crate::skeleton::{Bone, Source};
+use crate::skeleton::{Bone, MOST_PIECES, Piece, Source};
 use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
 
 /// Data per packet, so that no router has to split one.
@@ -11,7 +11,10 @@ pub const PART: usize = 1120;
 /// Seconds.
 pub const DAY: u32 = 86_400;
 const MOST_PARTS: usize = 26;
-const MOST_BONES: usize = 1024;
+/// A body has up to 600, and what they wear can have as many again.
+const MOST_BONES: usize = 1536;
+/// The body and the parts of a car, or of two bodies in a cutscene.
+const MOST_TOGETHER: usize = 1792;
 /// More seats than any vehicle has.
 const MOST_SEAT: i8 = 31;
 /// Metres per step of a bone's position: 0.2 mm, up to 6.5 m from the middle.
@@ -327,7 +330,7 @@ pub fn pack(p: &Player) -> Vec<u8> {
         out.extend(v.to_le_bytes());
     }
     // More bones than this together would not go out in one piece.
-    let fits = |s: &&Source| sent(s) + sent(&p.body) <= MOST_BONES + MOST_BONES / 2;
+    let fits = |s: &&Source| sent(s) + sent(&p.body) <= MOST_TOGETHER;
     let parts = p
         .parts
         .as_ref()
@@ -438,7 +441,7 @@ pub fn pack(p: &Player) -> Vec<u8> {
 
 /// How many bones of it go out: those of clothes and hair only all together.
 fn sent(from: &Source) -> usize {
-    if (from.base_bones..=MOST_BONES).contains(&from.slots.len()) {
+    if from.complete() && from.slots.len() <= MOST_BONES {
         from.slots.len()
     } else {
         from.base_bones.min(MOST_BONES)
@@ -449,7 +452,15 @@ fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
     let bones = sent(from);
     out.extend((bones as u16).to_le_bytes());
     out.extend((from.base_bones.min(bones) as u16).to_le_bytes());
-    out.extend(from.more.to_le_bytes());
+    let pieces = match bones > from.base_bones {
+        true => &from.pieces[..],
+        false => &[],
+    };
+    out.push(pieces.len() as u8);
+    for piece in pieces {
+        out.extend(piece.kind.to_le_bytes());
+        out.extend(piece.bones.to_le_bytes());
+    }
     let known = |bone: usize| {
         let slot = usize::try_from(*from.slots.get(bone)?).ok()?;
         from.pose.get(slot)
@@ -643,8 +654,20 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
 fn unpack_pose(r: &mut Reader, step: f32) -> Option<Source> {
     let bones = usize::from(u16::from_le_bytes(r.take()?));
     let base_bones = usize::from(u16::from_le_bytes(r.take()?));
-    let more = u32::from_le_bytes(r.take()?);
     if !(1..=MOST_BONES).contains(&bones) || !(1..=bones).contains(&base_bones) {
+        return None;
+    }
+    let pieces = r.byte().filter(|n| usize::from(*n) < MOST_PIECES)?;
+    let pieces: Vec<Piece> = (0..pieces)
+        .map(|_| {
+            Some(Piece {
+                kind: u32::from_le_bytes(r.take()?),
+                bones: u16::from_le_bytes(r.take()?),
+            })
+        })
+        .collect::<Option<_>>()?;
+    let worn: usize = pieces.iter().map(|p| usize::from(p.bones)).sum();
+    if base_bones + worn != bones {
         return None;
     }
     let (mask, rest) = r.0.split_at_checked(bones.div_ceil(8))?;
@@ -669,7 +692,7 @@ fn unpack_pose(r: &mut Reader, step: f32) -> Option<Source> {
         pose,
         slots,
         base_bones,
-        more,
+        pieces,
     })
 }
 

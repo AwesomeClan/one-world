@@ -28,7 +28,7 @@ fn friend(x: f32) -> Player {
             pose: Vec::new(),
             slots: Vec::new(),
             base_bones: 0,
-            more: 0,
+            pieces: Vec::new(),
         },
         parts: None,
         clothes: Clothes::default(),

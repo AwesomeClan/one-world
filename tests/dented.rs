@@ -1,6 +1,6 @@
 //! Dents of cars, as two games tell each other of them.
 
-use one_world::dented::{Dent, MOST_MOVES, Shape};
+use one_world::dented::{Dent, MOST_MOVES, Rest, Shape, Turns};
 use one_world::fight::{Event, Inbox, Outbox};
 use one_world::shed::{MOST_GROUPS, Off, Shed};
 use std::time::{Duration, Instant};
@@ -92,6 +92,114 @@ fn an_old_wreck_and_new_dents_are_the_same_in_both() {
     mine.1 = None;
     share(&mut mine, &mut copy, true);
     assert!((0..900).all(|i| close(copy.point(i), [0.0; 3])));
+}
+
+/// What the game does to a shape that was changed: a point here and there ends
+/// up a little further on, and it counts as one more change.
+fn worked_on(car: &mut Car, by: f32) {
+    let now = car.1.as_mut().unwrap();
+    now.0[1] += 1;
+    for (i, p) in now.1.iter_mut().enumerate().step_by(7) {
+        p[i % 3] += by;
+    }
+}
+
+#[test]
+fn a_car_is_made_like_the_friends_once() {
+    let mut mine = Car::new(1, Some(vec![[0.2; 3]; 150]));
+    let mut copy = Car::new(2, None);
+    assert_eq!(share(&mut mine, &mut copy, true), 1);
+    // The game works on it, and again whenever it was put right.
+    let mut sets = 0;
+    for _ in 0..100 {
+        worked_on(&mut copy, 0.01);
+        let was = copy.1.clone();
+        assert_eq!(copy.look(false, false), None);
+        sets += usize::from(copy.1 != was);
+    }
+    assert!(sets <= 2, "put right {sets} times");
+    // Also when it refuses: a long way off each time.
+    let mut sets = 0;
+    for _ in 0..100 {
+        worked_on(&mut copy, 0.5);
+        let was = copy.1.clone();
+        assert_eq!(copy.look(false, false), None);
+        sets += usize::from(copy.1 != was);
+    }
+    assert!(sets <= 2, "put right {sets} times");
+    // News still gets in at once, and what is far off is put right with it.
+    mine.dent(70, [0.0, 0.6, 0.0]);
+    assert_eq!(share(&mut mine, &mut copy, true), 1);
+    assert!((0..150).all(|i| close(copy.point(i), mine.point(i))));
+    // What is only a little off stays as the game made it.
+    worked_on(&mut copy, 0.01);
+    assert_eq!(copy.look(false, false), None);
+    let was = copy.point(0);
+    mine.dent(71, [0.0, 0.6, 0.0]);
+    assert_eq!(share(&mut mine, &mut copy, true), 1);
+    assert!(close(copy.point(71), [0.0, 0.6, 0.0]));
+    assert_eq!(copy.point(0), was);
+}
+
+#[test]
+fn what_the_game_makes_of_a_dent_is_not_told_back() {
+    // Both stand beside it: each takes what changes there for its own.
+    let mut mine = Car::new(1, Some(vec![[0.0; 3]; 60]));
+    let mut copy = Car::new(2, None);
+    mine.dent(7, [0.0, 0.3, 0.0]);
+    let mut told = 0;
+    for _ in 0..50 {
+        for turn in [true, false] {
+            let (from, to) = match turn {
+                true => (&mut mine, &mut copy),
+                false => (&mut copy, &mut mine),
+            };
+            if let Some(dent) = from.look(turn, true) {
+                told += 1;
+                to.0.heard(&dent);
+                assert_eq!(to.look(!turn, true), None);
+                worked_on(to, 0.012);
+            }
+        }
+    }
+    assert_eq!(told, 1);
+    // What really happens there is.
+    copy.dent(20, [0.2, 0.0, 0.0]);
+    assert!(copy.look(false, true).is_some());
+}
+
+#[test]
+fn a_car_that_cant_be_dented_waits_longer_each_time() {
+    let start = Instant::now();
+    let mut turns = Turns::default();
+    let looks = (0..240).map(|i| start + Duration::from_millis(250 * i));
+    let count = looks.filter(|now| turns.take(*now)).count();
+    assert!((3..=8).contains(&count), "{count} in a minute");
+    let late = start + Duration::from_millis(60_100);
+    assert!(!turns.take(late));
+    turns.news();
+    assert!(turns.take(late));
+}
+
+#[test]
+fn a_car_that_is_dented_all_the_time_is_told_seldom() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut rest = Rest::default();
+    let mut told = Vec::new();
+    for ms in (0..60_000).step_by(250) {
+        if rest.over(at(ms)) {
+            rest.told(at(ms));
+            told.push(ms);
+        }
+    }
+    assert_eq!(told[..4], [0, 1000, 3000, 7000]);
+    assert!(told.len() <= 11, "{told:?}");
+    // After a while without any it goes at once again.
+    let late = 60_000 + 20_000;
+    assert!(rest.over(at(late)));
+    rest.told(at(late));
+    assert!(!rest.over(at(late + 750)) && rest.over(at(late + 1000)));
 }
 
 #[test]

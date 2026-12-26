@@ -771,12 +771,10 @@ impl Battle {
                         let car = unsafe { hook::by_number(id) };
                         (!car.is_null()).then(|| unsafe { hook::handle(car) })
                     };
-                    if let Some(car) = car {
+                    let was = car.and_then(|car| Some((car, unsafe { hook::car_hurt(car) }?)));
+                    if let Some((car, was)) = was {
                         self.counts.losses[IN] += 1;
-                        unsafe {
-                            let was = hook::car_hurt(car);
-                            hook::set_car_hurt(car, &was, &was.after(&loss));
-                        }
+                        unsafe { hook::set_car_hurt(car, &was, &was.after(&loss)) };
                     }
                 }
             }
@@ -954,7 +952,9 @@ impl Battle {
             self.looked.insert(id, Instant::now());
             let there = place(vehicle);
             let ours = self.did(scene, id, there, [me, car].map(at));
-            let now = unsafe { hook::car_hurt(handle) };
+            let Some(now) = (unsafe { hook::car_hurt(handle) }) else {
+                continue;
+            };
             let mend = self.dents.look(id, told, now, ours);
             if let Some(to) = mend.set {
                 unsafe { hook::set_car_hurt(handle, &now, &to) };

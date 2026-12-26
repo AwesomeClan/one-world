@@ -1074,16 +1074,18 @@ impl Causes {
 pub struct Looks(HashMap<u32, (Instant, Hurt)>);
 
 impl Looks {
-    /// The last look at it, or a new one when that is older than `most`.
-    pub fn at(&mut self, car: u32, most: Duration, look: impl FnOnce() -> Hurt) -> Hurt {
-        match self.0.get(&car) {
-            Some((when, hurt)) if when.elapsed() < most => *hurt,
-            _ => {
-                let hurt = look();
-                self.0.insert(car, (Instant::now(), hurt));
-                hurt
-            }
+    /// The last look at it, or a new one when that is older than `most`. What
+    /// can't be looked at now stays as it was; one never seen counts as whole.
+    pub fn at(&mut self, car: u32, most: Duration, look: impl FnOnce() -> Option<Hurt>) -> Hurt {
+        let last = self.0.get(&car).copied();
+        if let Some((when, hurt)) = last
+            && when.elapsed() < most
+        {
+            return hurt;
         }
+        let hurt = look().or(last.map(|l| l.1)).unwrap_or_default();
+        self.0.insert(car, (Instant::now(), hurt));
+        hurt
     }
 
     pub fn last(&self, car: u32) -> Option<Hurt> {

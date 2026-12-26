@@ -7,7 +7,7 @@ use one_world::link::Link;
 use one_world::playback::Playback;
 use one_world::seal::{self, Key, Opened, Refused, Seal};
 use one_world::setup;
-use one_world::skeleton::Source;
+use one_world::skeleton::{Piece, Source};
 use one_world::wire::{self, Actor, Assembler, Clothes, Film, Packet, Player, Ride, Thing};
 use one_world::world::{Act, Follow, Weather, World};
 use one_world::{Order, clock_apart, read_order};
@@ -63,7 +63,7 @@ fn walker(seconds: f64) -> Player {
                 .map(|i| if i % 9 == 4 { -1 } else { i })
                 .collect(),
             base_bones: bones as usize,
-            more: 0,
+            pieces: Vec::new(),
         },
         parts: None,
         clothes: Clothes::default(),
@@ -439,12 +439,13 @@ fn a_player_survives_the_trip() {
     p.seat = Some((9, 3));
     // The last forty are those of a shirt and hair.
     p.body.base_bones -= 40;
-    p.body.more = 0xABCD_1234;
+    let piece = |kind, bones| Piece { kind, bones };
+    p.body.pieces = vec![piece(0xABCD_1234, 25), piece(7, 0), piece(0xFFFF_FFFF, 15)];
     let bytes = wire::pack(&p);
     let got = wire::unpack(&bytes).unwrap();
     assert_eq!(
-        (got.body.base_bones, got.body.slots.len(), got.body.more),
-        (p.body.base_bones, p.body.slots.len(), p.body.more)
+        (got.body.base_bones, got.body.slots.len(), &got.body.pieces),
+        (p.body.base_bones, p.body.slots.len(), &p.body.pieces)
     );
     assert_eq!(
         (got.place, got.heading, got.car, got.seat),

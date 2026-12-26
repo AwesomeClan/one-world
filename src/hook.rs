@@ -84,6 +84,8 @@ const NAME: usize = 0x744_5E14;
 const NAMES: usize = 0x98F_84A0;
 /// This many are left to the game.
 const NAMES_LEFT: u32 = 300;
+/// The same for what can wait: how the street looks in detail.
+const NAMES_SPARE: u32 = 700;
 /// Script functions, `(handle, on)`.
 const SET_INVINCIBLE: usize = 0x3C1_4370;
 /// They no longer react to what happens around them.
@@ -311,6 +313,8 @@ const CAR_DENTED: usize = 0x1A4_4210;
 /// The lock around the shapes of everything that moves: the physics hold it on
 /// other threads while they work with them. `fn(lock)`, `fn(&lock)`.
 const SHAPES_LOCK: usize = 0xA95_DE00;
+/// The one around the parts they are made of. Who needs both takes it first.
+const PARTS_LOCK: usize = 0xAAD_4568;
 const SHAPES_TAKE: usize = 0xF_D6E0;
 const SHAPES_FREE: usize = 0x98_CF70;
 /// From the place of a hit to the bone's name.
@@ -662,8 +666,18 @@ const WHEELS_ON_GROUND: usize = 0x4F8_4B90;
 const WHEEL_ON_GROUND: usize = 0x339_F3A0;
 /// `fn(sounds of the wheel, body, wheels, part, f32)`: what it sounds like now.
 const WHEEL_SOUNDS: usize = 0x4E_DDE0;
+/// `fn(body, u32, which parts)`: brings the shape of a body in line with its
+/// parts, on the threads of the physics.
+const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 322] = [
+const EXPECTED: [(usize, &[u8]); 323] = [
+    (
+        FIT_SHAPE,
+        &[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,
+            0xec, 0x48,
+        ],
+    ),
     (
         WHEELS_ON_GROUND,
         &[
@@ -3179,24 +3193,25 @@ impl Drop for ScriptLock {
     }
 }
 
-/// Nobody else reads or changes the shapes of cars meanwhile. After the script
-/// lock, the way script functions do it.
-struct ShapesLock;
+/// Nobody else reads or changes the shapes of cars meanwhile, or the parts they
+/// are made of. After the script lock, the way script functions do it.
+struct PhysicsLock(usize);
 
-impl ShapesLock {
+impl PhysicsLock {
     /// # Safety
-    /// See `set_clock`.
-    unsafe fn take() -> ShapesLock {
+    /// `which` is `PARTS_LOCK` or `SHAPES_LOCK`, in this order. See `set_clock`.
+    unsafe fn take(which: usize) -> PhysicsLock {
         type Take = unsafe extern "system" fn(usize);
-        unsafe { game::<Take>(SHAPES_TAKE)(BASE.load(Ordering::Acquire) + SHAPES_LOCK) };
-        ShapesLock
+        let lock = BASE.load(Ordering::Acquire) + which;
+        unsafe { game::<Take>(SHAPES_TAKE)(lock) };
+        PhysicsLock(lock)
     }
 }
 
-impl Drop for ShapesLock {
+impl Drop for PhysicsLock {
     fn drop(&mut self) {
         type Free = unsafe extern "system" fn(*const usize);
-        let lock = BASE.load(Ordering::Acquire) + SHAPES_LOCK;
+        let lock = self.0;
         // SAFETY: taken in `take`.
         unsafe { game::<Free>(SHAPES_FREE)(&lock) };
     }
@@ -3427,6 +3442,20 @@ pub unsafe fn handle(person: *const u8) -> Handle {
         game::<unsafe extern "system" fn(*const u8, *mut Handle, u32)>(HANDLE)(person, &mut out, 2);
     }
     out
+}
+
+/// The handle of somebody or something of the street, which there may be a
+/// hundred of: `None` rather than a new one when the game may need the rest.
+///
+/// # Safety
+/// `thing` is alive in this frame. See `set_clock`.
+pub unsafe fn spare_handle(thing: *const u8) -> Option<Handle> {
+    unsafe {
+        if handles_left() < NAMES_SPARE && !has_handle(thing) {
+            return None;
+        }
+        Some(handle(thing)).filter(|h| *h != Handle::default())
+    }
 }
 
 /// Nothing hurts them and nothing upsets them, or everything does again.
@@ -5270,7 +5299,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 53;
+const HOOKS: usize = 54;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -5518,7 +5547,70 @@ fn fights() -> [Fight; HOOKS] {
             wheel_sounds as *const () as usize,
             &OWN_WHEEL_SOUNDS,
         ),
+        (
+            FIT_SHAPE,
+            5,
+            fit_shape as *const () as usize,
+            &OWN_FIT_SHAPE,
+        ),
     ]
+}
+
+static OWN_FIT_SHAPE: AtomicUsize = AtomicUsize::new(0);
+static UNFIT: AtomicU32 = AtomicU32::new(0);
+
+/// How many bodies in pieces were kept from the physics since the last time.
+pub fn unfit() -> u32 {
+    UNFIT.swap(0, Ordering::Relaxed)
+}
+
+/// Whether the game can fit the shape of this body. It makes room for each part
+/// there is and looks up the ones in the list there: with no parts at all it
+/// asks for 512 MB of stack, and a part that is not there it reads all the same.
+unsafe fn is_whole(body: *const u8, all: bool) -> bool {
+    const MOST: usize = 4096;
+    unsafe {
+        let moving = body.add(0x170).cast::<*const u8>().read();
+        if moving.is_null() {
+            // The game sees this one itself.
+            return true;
+        }
+        let other = moving.add(0x4A0).cast::<*const u8>().read();
+        let from = if other.is_null() { moving } else { other };
+        let parts = from.add(0x1D4).cast::<u16>().read();
+        if parts == 0 {
+            return false;
+        }
+        // Asked for some only, the game may pass over any of them.
+        if !all {
+            return true;
+        }
+        let count = moving.add(0x154).cast::<u32>().read() as usize;
+        let list = moving.add(0x158).cast::<*const u8>().read();
+        if count == 0 {
+            return true;
+        }
+        count <= MOST
+            && !list.is_null()
+            && (0..count).map(|i| list.add(i * 0x18)).all(|one| {
+                let at = |at: usize| one.add(at).cast::<u16>().read();
+                at(0xA) >= at(0xC) || at(0x12) < parts
+            })
+    }
+}
+
+/// In place of `FIT_SHAPE`. A body that is just being taken apart keeps the
+/// shape it had.
+unsafe extern "system" fn fit_shape(body: *const u8, how: u32, which: *const c_void) {
+    type Own = unsafe extern "system" fn(*const u8, u32, *const c_void);
+    unsafe {
+        if !is_whole(body, which.is_null()) {
+            UNFIT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let own = OWN_FIT_SHAPE.load(Ordering::Acquire);
+        std::mem::transmute::<usize, Own>(own)(body, how, which)
+    }
 }
 
 static OWN_WHEELS_ON_GROUND: AtomicUsize = AtomicUsize::new(0);
@@ -6307,15 +6399,21 @@ pub unsafe fn set_health(person: *const u8, [a, b]: Handle, to: u8) -> bool {
 const TYRES: u64 = 6;
 const WINDOWS: u64 = 8;
 
+/// `None` without a handle: the game then says of every car that its windows are
+/// out, and that went to the other game as damage.
+///
 /// # Safety
 /// The car is alive in this frame. See `set_clock`.
-pub unsafe fn car_hurt([a, b]: Handle) -> Hurt {
+pub unsafe fn car_hurt([a, b]: Handle) -> Option<Hurt> {
+    if [a, b] == Handle::default() {
+        return None;
+    }
     unsafe {
         let part = |at| {
             let part = f32::from_bits(call(at, &mut [a, b]) as u32);
             (part * 255.0).round().clamp(0.0, 255.0) as u8
         };
-        Hurt {
+        Some(Hurt {
             parts: CAR_HEALTH.map(part),
             tyres: (0..TYRES)
                 .filter(|t| call(TYRE_FLAT, &mut [a, b, *t, 0]) & 0xFF != 0)
@@ -6326,7 +6424,7 @@ pub unsafe fn car_hurt([a, b]: Handle) -> Hurt {
                 .fold(0, |m, w| m | 1 << w),
             wrecked: call(CAR_WRECKED, &mut [a, b]) & 0xFF != 0,
             burning: burning([a, b]),
-        }
+        })
     }
 }
 
@@ -6378,7 +6476,7 @@ unsafe fn dents_seen(dents: *const u8) -> [usize; 2] {
 pub unsafe fn dents(car: *const u8) -> Option<crate::dented::Now> {
     unsafe {
         let _lock = ScriptLock::take();
-        let _shapes = ShapesLock::take();
+        let _shapes = PhysicsLock::take(SHAPES_LOCK);
         let (_, dents) = dents_of(car)?;
         if dents.is_null() {
             return Some(None);
@@ -6408,7 +6506,8 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
     unsafe {
         let _lock = ScriptLock::take();
         // Parts of the shape are given back below, and the physics may be at them.
-        let _shapes = ShapesLock::take();
+        let _parts = PhysicsLock::take(PARTS_LOCK);
+        let _shapes = PhysicsLock::take(SHAPES_LOCK);
         let (body, mut dents) = dents_of(car)?;
         if dents.is_null() {
             let id = car.add(0x9C).cast::<u32>().read();
@@ -6458,7 +6557,8 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
             which.0[0][part as usize / 32] |= 1 << (part % 32);
         }
         let follow = dents.cast::<*const Follow>().read().add(3).read();
-        follow(dents, body, &which.0[0], &which.0[1], 1, 0, 0, 0);
+        // The last one: this is not the physics' own work.
+        follow(dents, body, &which.0[0], &which.0[1], 1, 0, 0, 1);
         Some(dents_seen(dents))
     }
 }
@@ -6481,7 +6581,7 @@ pub unsafe fn set_car_hurt([a, b]: Handle, from: &Hurt, to: &Hurt) {
         if mended {
             call(REPAIR, &mut [a, b]);
         }
-        let from = if mended { &car_hurt([a, b]) } else { from };
+        let from = &mended.then(|| car_hurt([a, b])).flatten().unwrap_or(*from);
         for (i, at) in SET_CAR_HEALTH.into_iter().enumerate() {
             if from.parts[i] != to.parts[i] {
                 let part = f32::from(to.parts[i]) / 255.0;
@@ -8056,11 +8156,17 @@ pub unsafe fn shed(car: *const u8, which: &crate::shed::Off, fall: bool) {
         // What hangs on a group goes with it, and has a higher number.
         for group in which.difference(&wheels) {
             let is_on = || body_and_gone(car).filter(|(_, off)| !off.contains(group));
-            if let (true, Some((body, _))) = (fall, is_on()) {
-                let all = 0xFFFF_FFFF_0000_0000;
-                game::<Falls>(GROUP_FALLS)(body, (*group).into(), all, 0, &still, 0, 0, &still, 0);
+            if fall {
+                // The physics go through the parts of the car on other threads.
+                let _parts = PhysicsLock::take(PARTS_LOCK);
+                if let Some((body, _)) = is_on() {
+                    let all = 0xFFFF_FFFF_0000_0000;
+                    let group = (*group).into();
+                    game::<Falls>(GROUP_FALLS)(body, group, all, 0, &still, 0, 0, &still, 0);
+                }
             }
-            // The game's own way when there is no room for one more piece.
+            // The game's own way when there is no room for one more piece. It
+            // takes the lock itself.
             if let Some((body, _)) = is_on() {
                 type Gone = unsafe extern "system" fn(*const u8, u32, u8);
                 game::<Gone>(GROUP_GONE)(body, (*group).into(), 1);

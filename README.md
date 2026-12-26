@@ -43,6 +43,19 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.11.1:
+
+- Dents: a car is made like your friend's once, then only new dents are put on it. 0.11.0
+  did it again several times a second for as long as the car was there.
+- A guard against the crash after a tyre was shot or a car lost parts.
+- With many things around, the mod told of damage to cars that had none.
+- The mod uses fewer of the game's object handles.
+- Your friend's shirt, scarf and hair move the way they do in their game, matched piece by
+  piece. Before, a shirt's back and the ends of a scarf stayed upright when they leaned.
+
+0.11.1 does not connect to 0.11.0 or older, so both of you have to update. Not tried in the
+real game yet.
+
 New in 0.11.0:
 
 - Getting into your friend's car and pulling them out play the game's own animation.
@@ -54,8 +67,7 @@ New in 0.11.0:
 - Each character's cash is kept in the host's save, so the guest's is not lost when they
   join again. It stays each player's own.
 
-None of that has been seen in the real game yet. It does not connect to 0.10.1 or older, so
-both of you have to update.
+0.11.0 doesn't connect to 0.10.1 or older.
 
 New in 0.10.1:
 
@@ -123,7 +135,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.11.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.11.1`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

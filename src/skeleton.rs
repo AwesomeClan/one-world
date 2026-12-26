@@ -5,13 +5,39 @@
 //! then a table of signed 16-bit slots, one per bone, -1 for a bone without
 //! its own matrix. Only the body-space bones are copied for the picture.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 pub const BONE: usize = 48;
 const FLOATS: usize = BONE / 4;
 
 pub type Bone = [f32; FLOATS];
 
+/// The game has room for this many, the body among them.
+pub const MOST_PIECES: usize = 48;
+
+/// A piece of clothing or hair with bones of its own: which one it is, the same
+/// number in both games, and how many bones it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub kind: u32,
+    pub bones: u16,
+}
+
+/// What stays the same about a skeleton while they wear the same.
+#[derive(Default)]
+pub struct Layout {
+    /// The parent of every bone, -1 where unknown.
+    pub parents: Vec<i16>,
+    /// What clothes and hair add, in the order of the bones.
+    pub pieces: Vec<Piece>,
+    /// For each bone they add: the body's bone it goes with, -1 where unknown.
+    pub follows: Vec<i16>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Skeleton {
+    at: *const u8,
     body: *mut Bone,
     slots: *const i16,
     /// Bones with their own matrix.
@@ -53,6 +79,7 @@ impl Skeleton {
             }
             let n = n as usize;
             Some(Self {
+                at,
                 body: base.add((n + 1) * BONE).cast(),
                 slots: base.add((2 * n + 1) * BONE).cast(),
                 n,
@@ -107,6 +134,246 @@ impl Skeleton {
     }
 }
 
+/// How a piece's file is laid out: its bones, 0x50 bytes each, with the name of
+/// the bone, the name of the one it is sewn to and the one above in the piece.
+const PIECES: usize = 0x18;
+const PIECE_COUNT: usize = 0x14;
+/// Made by the game from what each piece is and what it hangs on.
+const SEWN_FROM: usize = 0x1C8;
+const FILE_BONES: usize = 0x28;
+const FILE_RESTS: usize = 0x30;
+const FILE_COUNT: usize = 0x6C;
+const FILE_BONE: usize = 0x50;
+const NAME: usize = 0x1C;
+const SEWN_TO: usize = 0x2C;
+const ABOVE: usize = 0x46;
+const MORE_RESTS: usize = 0x1A0;
+/// Bytes of a matrix from the body to a bone at rest.
+const REST: usize = 64;
+
+/// A bone as the game's files have it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sewn {
+    pub name: u32,
+    /// The name of the bone it is sewn to, 0 for none.
+    pub to: u32,
+    /// Where it is while the body stands at rest.
+    pub place: Option<[f32; 3]>,
+}
+
+/// Which skeleton it was, to be known again without reading it all.
+#[derive(PartialEq)]
+struct Key {
+    pieces: [usize; MOST_PIECES],
+    from: u64,
+    more: usize,
+    bones: [usize; 2],
+}
+
+type Known = Option<HashMap<usize, (Key, Arc<Layout>)>>;
+static KNOWN: Mutex<Known> = Mutex::new(None);
+/// Far more than there are people around.
+const MOST_KNOWN: usize = 512;
+
+impl Skeleton {
+    /// The body's file and those of the clothes, `None` if they do not make up
+    /// this skeleton.
+    unsafe fn files(&self) -> Option<Vec<(*const u8, usize)>> {
+        let count = unsafe { self.at.add(PIECE_COUNT).cast::<i32>().read() };
+        let count = usize::try_from(count).ok()?;
+        if !(1..=MOST_PIECES).contains(&count) {
+            return None;
+        }
+        let files: Vec<_> = (0..count)
+            .map(|i| {
+                let file = unsafe { self.at.add(PIECES + i * 8).cast::<*const u8>().read() };
+                plausible(file as usize, 8).then(|| {
+                    let bones = unsafe { file.add(FILE_COUNT).cast::<u16>().read() };
+                    (file, usize::from(bones))
+                })
+            })
+            .collect::<Option<_>>()?;
+        let all: usize = files.iter().map(|f| f.1).sum();
+        (files[0].1 == self.base_bones && all == self.bones).then_some(files)
+    }
+
+    /// # Safety
+    /// The skeleton is still alive.
+    pub unsafe fn layout(&self) -> Arc<Layout> {
+        let files = unsafe { self.files() };
+        let Some(files) = files else {
+            let parents = unsafe { self.parents() };
+            let follows = follows(&[], &[], &parents, self.base_bones);
+            return Arc::new(Layout {
+                parents,
+                pieces: Vec::new(),
+                follows,
+            });
+        };
+        let mut key = Key {
+            pieces: [0; MOST_PIECES],
+            from: unsafe { self.at.add(SEWN_FROM).cast::<u64>().read() },
+            more: self.more_parents as usize,
+            bones: [self.base_bones, self.bones],
+        };
+        for (to, file) in key.pieces.iter_mut().zip(&files) {
+            *to = file.0 as usize;
+        }
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = known.get_or_insert_default();
+        if let Some((_, layout)) = known.get(&(self.at as usize)).filter(|k| k.0 == key) {
+            return layout.clone();
+        }
+        let layout = Arc::new(unsafe { self.read_layout(&files) });
+        if known.len() >= MOST_KNOWN {
+            known.clear();
+        }
+        known.insert(self.at as usize, (key, layout.clone()));
+        layout
+    }
+
+    unsafe fn read_layout(&self, files: &[(*const u8, usize)]) -> Layout {
+        let parents = unsafe { self.parents() };
+        let mut bones = Vec::with_capacity(self.bones);
+        let mut pieces = Vec::new();
+        let more_rests = unsafe { self.at.add(MORE_RESTS).cast::<*const u8>().read() };
+        for (i, (file, count)) in files.iter().enumerate() {
+            let (own, rests) = unsafe {
+                (
+                    file.add(FILE_BONES).cast::<*const u8>().read(),
+                    file.add(FILE_RESTS).cast::<*const u8>().read(),
+                )
+            };
+            let readable = plausible(own as usize, 8);
+            let mut kind = 0x811C_9DC5u32;
+            for bone in 0..*count {
+                let (all, at) = match i {
+                    0 => (rests, bone),
+                    _ => (more_rests, bones.len() - self.base_bones),
+                };
+                let place = plausible(all as usize, 16)
+                    .then(|| unsafe { all.add(at * REST).cast::<[[f32; 4]; 4]>().read() })
+                    .and_then(rest_place);
+                let mut sewn = Sewn {
+                    place,
+                    ..Sewn::default()
+                };
+                if readable {
+                    let at = unsafe { own.add(bone * FILE_BONE) };
+                    let above = unsafe {
+                        sewn.name = at.add(NAME).cast::<u32>().read();
+                        sewn.to = at.add(SEWN_TO).cast::<u32>().read();
+                        at.add(ABOVE).cast::<u16>().read()
+                    };
+                    for word in [sewn.name, sewn.to, above.into()] {
+                        kind = (kind ^ word).wrapping_mul(0x0100_0193);
+                    }
+                }
+                bones.push(sewn);
+            }
+            if i > 0 && *count > 0 {
+                pieces.push(Piece {
+                    kind,
+                    bones: *count as u16,
+                });
+            }
+        }
+        let (body, more) = bones.split_at(self.base_bones);
+        let follows = follows(body, more, &parents, self.base_bones);
+        Layout {
+            parents,
+            pieces,
+            follows,
+        }
+    }
+}
+
+/// Where a bone is at rest, from the matrix that leads from the body to it.
+fn rest_place(m: [[f32; 4]; 4]) -> Option<[f32; 3]> {
+    let place = [0, 1, 2].map(|i| -(0..3).map(|k| m[i][k] * m[3][k]).sum::<f32>());
+    place.iter().all(|v| v.abs() < 100.0).then_some(place)
+}
+
+/// As far as this from the nearest bone, a bone of the body is not the one a
+/// shirt lies on, in metres.
+const ELSEWHERE: f32 = 0.2;
+
+/// For each of the bones that clothes add: the body's bone it goes with. That
+/// is the one it is sewn to. The game leaves many of them at the hips or the
+/// root and moves them with its cloth simulation. Those go with the body's bone
+/// they lie on.
+pub fn follows(body: &[Sewn], more: &[Sewn], parents: &[i16], base_bones: usize) -> Vec<i16> {
+    let added = parents.len().saturating_sub(base_bones);
+    let mut named = HashMap::new();
+    for (i, bone) in body.iter().chain(more).enumerate() {
+        named.entry(bone.name).or_insert(i);
+    }
+    let up = |bone: usize| {
+        parents
+            .get(bone)
+            .and_then(|p| usize::try_from(*p).ok())
+            .filter(|p| *p != bone && *p < parents.len())
+    };
+    // Bones on the root without any of their own say where a hand is to go and
+    // the like: nothing lies on those.
+    let mut carries = vec![false; base_bones];
+    for bone in 1..base_bones.min(parents.len()) {
+        if let Some(above) = up(bone).filter(|a| *a < base_bones) {
+            carries[above] = true;
+        }
+    }
+    let lies_on: Vec<(usize, [f32; 3])> = body
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(i, _)| carries.get(*i) == Some(&true) || up(*i).is_some_and(|a| a > 0))
+        .filter_map(|(i, b)| Some((i, b.place?)))
+        .collect();
+    (0..added)
+        .map(|i| {
+            let mut at = base_bones + i;
+            let mut sewn_to = None;
+            for _ in 0..=added {
+                let to = more.get(at - base_bones).map_or(0, |b| b.to);
+                let to = Some(to)
+                    .filter(|t| *t != 0)
+                    .and_then(|t| named.get(&t).copied())
+                    .filter(|t| *t != at)
+                    .or_else(|| up(at));
+                match to {
+                    Some(next) if next >= base_bones => at = next,
+                    // The root is what the game writes for none.
+                    found => {
+                        sewn_to = found;
+                        break;
+                    }
+                }
+            }
+            let place = more.get(i).and_then(|b| b.place);
+            let near = place.and_then(|place| {
+                lies_on
+                    .iter()
+                    .map(|(bone, at)| (*bone, apart(*at, place)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+            });
+            let far = |bone: usize| {
+                let there = body.get(bone).and_then(|b| b.place);
+                there.zip(place).map(|(a, b)| apart(a, b))
+            };
+            let on = match (sewn_to, near) {
+                (Some(sewn), Some((bone, away)))
+                    if sewn == 0 || far(sewn).is_none_or(|far| far > away + ELSEWHERE) =>
+                {
+                    Some(bone)
+                }
+                (None, Some((bone, _))) => Some(bone),
+                (sewn, _) => sewn,
+            };
+            on.map_or(-1, |bone| bone as i16)
+        })
+        .collect()
+}
+
 /// Same bits, so that NaN padding does not make a pose differ from itself.
 pub fn same(a: &[Bone], b: &[Bone]) -> bool {
     a.len() == b.len()
@@ -122,12 +389,17 @@ pub struct Body<'a> {
     pub slots: &'a [i16],
     pub parents: &'a [i16],
     pub base_bones: usize,
+    /// See `Layout`.
+    pub pieces: &'a [Piece],
+    pub follows: &'a [i16],
 }
 
 pub struct Transferred {
     pub pose: Vec<Bone>,
     /// Bones taken from the source.
     pub taken: usize,
+    /// Those of them that clothes and hair add.
+    pub worn: usize,
     /// Bones the source does not have, such as a hat's, moved along with the
     /// bone they hang on.
     pub along: usize,
@@ -135,13 +407,29 @@ pub struct Transferred {
     pub left: usize,
 }
 
-/// A number for the bones that clothes and hair add, by how many there are and
-/// what each hangs on. The same clothes on the same body have the same one.
-pub fn added(parents: &[i16], base_bones: usize) -> u32 {
-    let more = parents.get(base_bones..).unwrap_or_default();
-    more.iter().fold(0x811C_9DC5, |sum, parent| {
-        (sum ^ u32::from(*parent as u16)).wrapping_mul(0x0100_0193)
-    })
+/// For each bone that `own` clothes add, the one of the same clothes over there.
+/// The two games may have put them on in another order, and one of them may have
+/// more on.
+fn same_clothes(own: &[Piece], from: &[Piece]) -> Vec<Option<usize>> {
+    let mut first = 0;
+    let mut theirs: Vec<(Piece, usize, bool)> = from
+        .iter()
+        .map(|p| {
+            let at = first;
+            first += usize::from(p.bones);
+            (*p, at, false)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for piece in own {
+        let found = theirs.iter_mut().find(|t| t.0 == *piece && !t.2);
+        let at = found.map(|t| {
+            t.2 = true;
+            t.1
+        });
+        out.extend((0..usize::from(piece.bones)).map(|i| Some(at? + i)));
+    }
+    out
 }
 
 /// `own` in the pose of `from`, `None` when the bodies do not match.
@@ -155,18 +443,20 @@ pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
             .and_then(|&s| usize::try_from(s).ok())
             .filter(|&s| s < len)
     };
-    // Shirts and hair move by themselves: as they do over there, once both have
-    // the same on. Until then they hang on the body as they do here.
-    let dressed =
-        own.slots.len() == from.slots.len() && added(own.parents, own.base_bones) == from.more;
+    // Shirts and hair move by themselves: as they do over there, piece by piece
+    // where both have the same on. Others hang on the body as they do here.
+    let clothes = same_clothes(own.pieces, &from.pieces);
     let source = |bone: usize| {
-        (bone < own.base_bones || dressed)
-            .then(|| slot(&from.slots, bone, from.pose.len()))
-            .flatten()
+        let there = match bone.checked_sub(own.base_bones) {
+            None => bone,
+            Some(more) => from.base_bones + (*clothes.get(more)?)?,
+        };
+        slot(&from.slots, there, from.pose.len())
     };
     let mut out = Transferred {
         pose: own.pose.to_vec(),
         taken: 0,
+        worn: 0,
         along: 0,
         left: 0,
     };
@@ -178,23 +468,29 @@ pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
             // The size of a bone stays the person's own.
             out.pose[to][..7].copy_from_slice(&from.pose[src][..7]);
             out.taken += 1;
+            out.worn += usize::from(bone >= own.base_bones);
             continue;
         }
-        // Up to the first bone both bodies have.
+        // From the bone it goes with up to the first one both bodies have.
         let mut anchor = None;
-        let mut up = bone;
+        let mut next = match bone.checked_sub(own.base_bones) {
+            None => own.parents.get(bone),
+            Some(more) => own.follows.get(more),
+        };
+        let mut at = bone;
         for _ in 0..own.parents.len() {
-            let Some(p) = own.parents.get(up).and_then(|&p| usize::try_from(p).ok()) else {
+            let Some(up) = next.and_then(|&p| usize::try_from(p).ok()) else {
                 break;
             };
-            if p == up {
+            if up == at {
                 break;
             }
-            up = p;
+            at = up;
             if let (Some(old), Some(new)) = (slot(own.slots, up, own.pose.len()), source(up)) {
                 anchor = Some((old, new));
                 break;
             }
+            next = own.parents.get(up);
         }
         match anchor {
             Some((old, new)) => {
@@ -244,8 +540,16 @@ pub struct Source {
     pub pose: Vec<Bone>,
     pub slots: Vec<i16>,
     pub base_bones: usize,
-    /// Which bones clothes and hair add, see `added`.
-    pub more: u32,
+    /// Whose bones come after those of the body.
+    pub pieces: Vec<Piece>,
+}
+
+impl Source {
+    /// Whether all bones after the body's belong to a known piece.
+    pub fn complete(&self) -> bool {
+        let worn: usize = self.pieces.iter().map(|p| usize::from(p.bones)).sum();
+        self.pieces.len() < MOST_PIECES && self.base_bones + worn == self.slots.len()
+    }
 }
 
 /// Metres between two places.
@@ -366,7 +670,7 @@ pub fn assembled(joints: &[Option<Joint>], parents: &[i16]) -> Source {
         pose,
         slots,
         base_bones: joints.len(),
-        more: 0,
+        pieces: Vec::new(),
     }
 }
 

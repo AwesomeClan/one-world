@@ -65,6 +65,8 @@ struct Mine {
     /// When the friend last said that they have it.
     away: Option<Instant>,
     lying: Lying,
+    /// The log has it.
+    noted: bool,
 }
 
 struct Copy {
@@ -235,11 +237,12 @@ impl Props {
                     turns: 0,
                     away: None,
                     lying: Lying::default(),
+                    noted: false,
                 });
             }
         }
         let mut out = Vec::new();
-        self.mine.retain(|thing| {
+        self.mine.retain_mut(|thing| {
             // SAFETY: looked up in this frame.
             let object = unsafe { hook::object(thing.handle) };
             if object.is_null() {
@@ -255,6 +258,9 @@ impl Props {
             if unsafe { hook::visible(object) } {
                 let model = unsafe { hook::model(thing.handle) };
                 if model != 0 {
+                    if !std::mem::replace(&mut thing.noted, true) {
+                        crate::say(&format!("things: ours {}, {model:x}, told", thing.id));
+                    }
                     out.push(Thing {
                         id: thing.id,
                         model,
@@ -427,6 +433,11 @@ impl Props {
             {
                 continue;
             }
+            // Before it is made: if the game stops there, the log tells.
+            crate::say(&format!(
+                "things: the friend's {}, {:x}, is made here",
+                thing.id, thing.model
+            ));
             if unsafe { hook::order_object(thing) } {
                 self.ordered.push((thing.id, Instant::now()));
             } else {

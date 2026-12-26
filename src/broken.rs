@@ -400,7 +400,8 @@ impl Broken {
         let model = |thing: &Loose| unsafe {
             match hook::is_held_or_door(thing.at) {
                 true => 0,
-                false => hook::model(hook::handle(thing.at)),
+                // Read as it is: asking a script would take a handle for each.
+                false => hook::entity_model(thing.at),
             }
         };
         let push = |thing: &Loose| unsafe { hook::push_of(hook::handle(thing.at)) };

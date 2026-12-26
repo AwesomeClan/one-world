@@ -162,6 +162,13 @@ impl Sheds {
                 unsafe { hook::mend(car.vehicle) };
             }
             if !work.take.is_empty() {
+                // Before it is done: if the game stops there, the log tells.
+                crate::say(&format!(
+                    "parts: car {:08x} is to lose {:?}{}",
+                    car.id,
+                    work.take,
+                    if work.fall { ", falling" } else { "" }
+                ));
                 unsafe { hook::shed(car.vehicle, &work.take, work.fall) };
                 let left = unsafe { hook::parts_gone(car.vehicle) }.map(|p| p.1);
                 let left = left.unwrap_or_default();

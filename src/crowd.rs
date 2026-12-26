@@ -358,6 +358,8 @@ impl From<Raw> for Seen {
             pose: &raw.body.pose,
             slots: &raw.body.slots,
             parents: &raw.parents,
+            pieces: &[],
+            follows: &[],
             base_bones: raw.body.base_bones,
         };
         Seen {
@@ -400,6 +402,8 @@ impl From<RawCar> for SeenCar {
                 slots: &body.slots,
                 parents,
                 base_bones: body.base_bones,
+                pieces: &[],
+                follows: &[],
             })
         });
         SeenCar {

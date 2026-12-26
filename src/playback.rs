@@ -171,8 +171,8 @@ fn jumps(a: &Player, b: &Player) -> bool {
 
 fn between(a: &Player, b: &Player, part: f32) -> Player {
     use std::f32::consts::{PI, TAU};
-    if jumps(a, b) || a.seat != b.seat || a.character != b.character || a.body.slots != b.body.slots
-    {
+    let changed = a.body.slots != b.body.slots || a.body.pieces != b.body.pieces;
+    if jumps(a, b) || a.seat != b.seat || a.character != b.character || changed {
         return Player {
             shot: shot_between(a.shot.as_ref(), b.shot.as_ref(), part),
             ..a.clone()
@@ -241,6 +241,7 @@ fn shot_between(a: Option<&Film>, b: Option<&Film>, part: f32) -> Option<Film> {
     if let (Some(you), Some(to)) = (&mut out.you, &b.you)
         && flat(you.place, to.place) < CUT
         && you.body.slots == to.body.slots
+        && you.body.pieces == to.body.pieces
     {
         for i in 0..3 {
             you.place[i] += (to.place[i] - you.place[i]) * part;

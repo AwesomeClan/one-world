@@ -833,3 +833,18 @@ fn what_someone_holds_is_left_alone() {
     }));
     assert_eq!(there.wanted(false, |_| 0), []);
 }
+
+#[test]
+fn a_car_that_cant_be_looked_at_is_not_damaged() {
+    use one_world::fight::{Hurt, Looks};
+    let mut looks = Looks::default();
+    let now = Duration::ZERO;
+    assert_eq!(looks.at(1, now, || None), Hurt::default());
+    let hurt = Hurt {
+        windows: 0b101,
+        ..Hurt::default()
+    };
+    assert_eq!(looks.at(1, now, || Some(hurt)), hurt);
+    assert_eq!(looks.at(1, now, || None), hurt, "as it was");
+    assert_eq!(looks.last(1), Some(hurt));
+}
