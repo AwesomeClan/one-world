@@ -1,0 +1,14 @@
+[package]
+name = "one-world"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "one_world"
+crate-type = ["cdylib", "rlib"]
+test = false
+
+[profile.release]
+opt-level = 2
+debug = "line-tables-only"

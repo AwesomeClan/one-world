@@ -1,0 +1,7 @@
+# The other PC's internet address goes after "friend", like: friend 203.0.113.5
+friend
+# One of you is host (decides who plays whom), the other is guest.
+role guest
+port 47650
+# 64 characters, 0-9 and a-f. The same on both PCs, and nobody else's business.
+key
