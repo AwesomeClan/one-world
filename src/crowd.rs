@@ -1,0 +1,877 @@
+//! The people and cars around both players, as the host's game has them. The
+//! host tells about all of them some times a second, but of a body only the
+//! joints that moved; the guest plays that back a moment late.
+
+use crate::car::{self, Car, Lamps, Look, Seat, turn_between};
+use crate::fight::Hurt;
+use crate::skeleton::{Body, Joint, Source, joints};
+use crate::wire::{Clothes, MOST_MARKS, MOST_WORN, Reader, unpack_lean};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+pub const MOST_CARS: usize = 40;
+pub const MOST_PEOPLE: usize = 40;
+const MOST_JOINTS: usize = 1024;
+/// Bytes for joints in one message, for all people together.
+const BUDGET: usize = 9_000;
+/// The same for models and clothes.
+const LOOKS: usize = 6_000;
+/// How often something new is told, since messages get lost.
+const TIMES: u8 = 3;
+/// Between two times that everything about somebody is told, in messages.
+const AGAIN: u32 = 32;
+/// Bytes of those for joints that did not move, in case a message got lost.
+const REFRESH: usize = 5_000;
+/// The same two for the parts of cars: wheels, doors, steering wheel.
+const CAR_BUDGET: usize = 2_500;
+const CAR_REFRESH: usize = 800;
+/// Metres per step of a joint's place.
+const STEP: f32 = 0.0002;
+/// How much later than the friend the crowd is shown, in millionths of a second.
+const LATER: f64 = 80_000.0;
+/// Without news for this long nobody is there any more.
+const SILENT: f64 = 2_000_000.0;
+/// Farther than this between two messages is a jump.
+const JUMP: f32 = 12.0;
+
+pub type Joints = Vec<Option<Joint>>;
+
+/// Numbers of the host's people and cars are the game's own: what kind it is,
+/// which place in the list, and how often that was used.
+pub fn is_car(number: u32) -> bool {
+    number & 0x3E_0000 == 0x4_0000
+}
+
+pub fn is_person(number: u32) -> bool {
+    number & 0x3E_0000 == 0x6_0000
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarNews {
+    pub id: u32,
+    pub place: [f32; 3],
+    pub turn: [f32; 4],
+    pub hurt: Hurt,
+    pub lamps: Lamps,
+    pub what: Option<(u64, Look)>,
+    pub pose: Moves,
+}
+
+/// What moved of a body or a car since the last message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Moves {
+    /// Another one means that all joints are told anew.
+    pub epoch: u8,
+    /// Bones there are, and how many of them have a joint.
+    pub bones: u16,
+    pub total: u16,
+    /// Which bone, its turn, and its place if that is another one too.
+    pub moved: Vec<(u16, [f32; 4], Option<[f32; 3]>)>,
+}
+
+/// A gun in somebody's hands, as it stands to the person themselves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub model: u64,
+    pub place: [f32; 3],
+    pub turn: [f32; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonNews {
+    pub id: u32,
+    pub place: [f32; 3],
+    pub heading: f32,
+    /// The whole turn, for somebody who lies or falls.
+    pub lean: Option<[f32; 4]>,
+    pub dead: bool,
+    pub seat: Option<Seat>,
+    pub what: Option<(u64, Clothes)>,
+    pub held: Option<Held>,
+    pub burning: bool,
+    pub pose: Moves,
+}
+
+/// Everyone and every car at one moment. Who is not in it is gone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct News {
+    pub cars: Vec<CarNews>,
+    pub people: Vec<PersonNews>,
+}
+
+fn small_turn(q: [f32; 4]) -> u32 {
+    let q = car::normal(q).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let left = (0..4)
+        .max_by(|a, b| q[*a].abs().total_cmp(&q[*b].abs()))
+        .unwrap_or(3);
+    let sign = q[left].signum();
+    let mut out = left as u32;
+    for i in (0..4).filter(|i| *i != left) {
+        let whole = (q[i] * sign * std::f32::consts::FRAC_1_SQRT_2 + 0.5).clamp(0.0, 1.0);
+        out = out << 10 | (whole * 1023.0).round() as u32;
+    }
+    out
+}
+
+fn from_small(bits: u32) -> [f32; 4] {
+    let left = (bits >> 30) as usize;
+    let mut q = [0.0; 4];
+    let mut rest = 1.0f32;
+    for (n, i) in (0..4).filter(|i| *i != left).enumerate() {
+        let whole = (bits >> (20 - 10 * n) & 0x3FF) as f32 / 1023.0;
+        q[i] = (whole - 0.5) * std::f32::consts::SQRT_2;
+        rest -= q[i] * q[i];
+    }
+    q[left] = rest.max(0.0).sqrt();
+    car::normal(q).unwrap_or([0.0, 0.0, 0.0, 1.0])
+}
+
+const PLACE_TOO: u16 = 0x8000;
+
+pub fn pack(news: &News) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BUDGET * 2);
+    let floats = |out: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    let cars = &news.cars[..news.cars.len().min(MOST_CARS)];
+    let people = &news.people[..news.people.len().min(MOST_PEOPLE)];
+    out.extend([cars.len() as u8, people.len() as u8]);
+    for c in cars {
+        out.extend(c.id.to_le_bytes());
+        out.push(c.what.is_some().into());
+        floats(&mut out, &c.place);
+        floats(&mut out, &c.turn);
+        out.extend(c.hurt.pack());
+        c.lamps.pack(&mut out);
+        if let Some((model, look)) = &c.what {
+            out.extend(model.to_le_bytes());
+            look.iter().for_each(|v| out.extend(v.to_le_bytes()));
+        }
+        pack_moves(&mut out, &c.pose);
+    }
+    for p in people {
+        out.extend(p.id.to_le_bytes());
+        out.push(
+            u8::from(p.what.is_some())
+                | u8::from(p.seat.is_some()) << 1
+                | u8::from(p.lean.is_some()) << 2
+                | u8::from(p.dead) << 3
+                | u8::from(p.held.is_some()) << 4
+                | u8::from(p.burning) << 5,
+        );
+        floats(&mut out, &p.place);
+        floats(&mut out, &[p.heading]);
+        floats(&mut out, p.lean.as_ref().map_or(&[], |l| l));
+        if let Some((car, seat)) = p.seat {
+            out.extend(car.to_le_bytes());
+            out.push(seat as u8);
+        }
+        if let Some((model, clothes)) = &p.what {
+            out.extend(model.to_le_bytes());
+            let items = &clothes.items[..clothes.items.len().min(MOST_WORN)];
+            let marks = &clothes.marks[..clothes.marks.len().min(MOST_MARKS)];
+            out.extend([items.len() as u8, marks.len() as u8]);
+            for v in items.iter().flatten().chain(marks.iter().flatten()) {
+                out.extend(v.to_le_bytes());
+            }
+        }
+        if let Some(held) = &p.held {
+            out.extend(held.model.to_le_bytes());
+            floats(&mut out, &held.place);
+            out.extend(small_turn(held.turn).to_le_bytes());
+        }
+        pack_moves(&mut out, &p.pose);
+    }
+    out
+}
+
+fn pack_moves(out: &mut Vec<u8>, pose: &Moves) {
+    out.push(pose.epoch);
+    for v in [pose.bones, pose.total, pose.moved.len() as u16] {
+        out.extend(v.to_le_bytes());
+    }
+    for (bone, turn, place) in &pose.moved {
+        let flag = if place.is_some() { PLACE_TOO } else { 0 };
+        out.extend((bone | flag).to_le_bytes());
+        out.extend(small_turn(*turn).to_le_bytes());
+        for v in place.iter().flatten() {
+            out.extend(((v / STEP).round() as i16).to_le_bytes());
+        }
+    }
+}
+
+fn unpack_moves(r: &mut Reader) -> Option<Moves> {
+    let epoch = r.byte()?;
+    let mut number = || r.take().map(u16::from_le_bytes);
+    let (bones, total, count) = (number()?, number()?, number()?);
+    let sane = usize::from(bones) <= MOST_JOINTS && total <= bones && count <= total;
+    sane.then_some(())?;
+    let moved = (0..count)
+        .map(|_| {
+            let bone = u16::from_le_bytes(r.take()?);
+            let turn = from_small(u32::from_le_bytes(r.take()?));
+            let place = if bone & PLACE_TOO != 0 {
+                let mut place = [0.0; 3];
+                for v in &mut place {
+                    *v = f32::from(i16::from_le_bytes(r.take()?)) * STEP;
+                }
+                Some(place)
+            } else {
+                None
+            };
+            let bone = bone & !PLACE_TOO;
+            (bone < bones).then_some((bone, turn, place))
+        })
+        .collect::<Option<_>>()?;
+    Some(Moves {
+        epoch,
+        bones,
+        total,
+        moved,
+    })
+}
+
+pub fn unpack(bytes: &[u8]) -> Option<News> {
+    let mut r = Reader(bytes);
+    let (cars, people) = (r.byte()?, r.byte()?);
+    if usize::from(cars) > MOST_CARS || usize::from(people) > MOST_PEOPLE {
+        return None;
+    }
+    let cars = (0..cars)
+        .map(|_| unpack_car(&mut r))
+        .collect::<Option<_>>()?;
+    let people = (0..people)
+        .map(|_| unpack_person(&mut r))
+        .collect::<Option<_>>()?;
+    r.0.is_empty().then_some(News { cars, people })
+}
+
+fn spot(r: &mut Reader) -> Option<[f32; 3]> {
+    Some([r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?])
+}
+
+fn unpack_car(r: &mut Reader) -> Option<CarNews> {
+    let id = u32::from_le_bytes(r.take()?);
+    let what = r.byte().filter(|b| *b < 2)?;
+    let place = spot(r)?;
+    let turn = car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?;
+    let hurt = Hurt::read(r)?;
+    let lamps = Lamps::read(r)?;
+    let what = if what != 0 {
+        let model = u64::from_le_bytes(r.take()?);
+        (model != 0).then_some(())?;
+        Some((model, r.words()?))
+    } else {
+        None
+    };
+    let pose = unpack_moves(r)?;
+    is_car(id).then_some(CarNews {
+        id,
+        place,
+        turn,
+        hurt,
+        lamps,
+        what,
+        pose,
+    })
+}
+
+fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
+    let id = u32::from_le_bytes(r.take()?);
+    let has = r.byte().filter(|b| *b < 64)?;
+    let place = spot(r)?;
+    let heading = r.float(10.0)?;
+    let lean = if has & 4 != 0 {
+        Some(unpack_lean(r)?)
+    } else {
+        None
+    };
+    let seat = if has & 2 != 0 {
+        let car = u32::from_le_bytes(r.take()?);
+        let seat = r.byte()? as i8;
+        (car != 0 && (-1..=31).contains(&seat)).then_some(())?;
+        Some((car, seat))
+    } else {
+        None
+    };
+    let what = if has & 1 != 0 {
+        let model = u64::from_le_bytes(r.take()?);
+        let (items, marks) = (r.byte()?, r.byte()?);
+        (model != 0 && usize::from(marks) <= MOST_MARKS).then_some(())?;
+        let clothes = Clothes {
+            items: (0..items).map(|_| r.words()).collect::<Option<_>>()?,
+            marks: (0..marks).map(|_| r.words()).collect::<Option<_>>()?,
+        };
+        Some((model, clothes))
+    } else {
+        None
+    };
+    let held = if has & 16 != 0 {
+        let model = u64::from_le_bytes(r.take()?);
+        let place = [r.float(5.0)?, r.float(5.0)?, r.float(5.0)?];
+        let turn = from_small(u32::from_le_bytes(r.take()?));
+        (model != 0).then_some(())?;
+        Some(Held { model, place, turn })
+    } else {
+        None
+    };
+    let pose = unpack_moves(r)?;
+    is_person(id).then_some(PersonNews {
+        id,
+        place,
+        heading,
+        lean,
+        dead: has & 8 != 0,
+        seat,
+        what,
+        held,
+        burning: has & 32 != 0,
+        pose,
+    })
+}
+
+/// Somebody in the host's game now.
+pub struct Seen {
+    pub id: u32,
+    pub place: [f32; 3],
+    pub heading: f32,
+    pub lean: Option<[f32; 4]>,
+    pub dead: bool,
+    pub seat: Option<Seat>,
+    pub model: u64,
+    pub clothes: Clothes,
+    pub held: Option<Held>,
+    pub burning: bool,
+    pub joints: Joints,
+    /// Metres from whoever looks.
+    pub away: f32,
+}
+
+/// Somebody as they were read from the game, for `Seen::from`.
+pub struct Raw {
+    pub seen: Seen,
+    pub body: Source,
+    pub parents: Vec<i16>,
+}
+
+impl From<Raw> for Seen {
+    fn from(raw: Raw) -> Seen {
+        let body = Body {
+            pose: &raw.body.pose,
+            slots: &raw.body.slots,
+            parents: &raw.parents,
+            base_bones: raw.body.base_bones,
+        };
+        Seen {
+            joints: joints(&body),
+            ..raw.seen
+        }
+    }
+}
+
+/// A car as it was read from the game, with its parts where they matter.
+pub struct RawCar {
+    pub car: Car,
+    pub away: f32,
+    pub parts: Option<(Source, Vec<i16>)>,
+}
+
+impl From<Car> for RawCar {
+    fn from(car: Car) -> RawCar {
+        RawCar {
+            car,
+            away: 0.0,
+            parts: None,
+        }
+    }
+}
+
+/// A car of the host's now.
+pub struct SeenCar {
+    pub car: Car,
+    pub away: f32,
+    /// None at all when nobody could see them move.
+    pub joints: Joints,
+}
+
+impl From<RawCar> for SeenCar {
+    fn from(raw: RawCar) -> SeenCar {
+        let parts = raw.parts.as_ref().map(|(body, parents)| {
+            joints(&Body {
+                pose: &body.pose,
+                slots: &body.slots,
+                parents,
+                base_bones: body.base_bones,
+            })
+        });
+        SeenCar {
+            car: raw.car,
+            away: raw.away,
+            joints: parts.unwrap_or_default(),
+        }
+    }
+}
+
+/// What does not change often, and how many more times it is to be told.
+struct Owed<T> {
+    what: Option<T>,
+    times: u8,
+}
+
+impl<T: PartialEq + Clone> Owed<T> {
+    /// What goes into message `number`, if it fits into what is left.
+    fn next(&mut self, now: &T, id: u32, number: u32, size: usize, left: &mut usize) -> Option<T> {
+        if self.what.as_ref() != Some(now) {
+            self.what = Some(now.clone());
+            self.times = TIMES;
+        } else if self.times == 0 && number.wrapping_add(id).is_multiple_of(AGAIN) {
+            self.times = 1;
+        }
+        if self.times == 0 || size > *left {
+            return None;
+        }
+        *left -= size;
+        self.times -= 1;
+        Some(now.clone())
+    }
+}
+
+struct Told {
+    joints: Joints,
+    epoch: u8,
+    /// The last message with joints.
+    posed: u32,
+    cursor: usize,
+}
+
+/// The host's side: what the guest was told already.
+#[derive(Default)]
+pub struct Teller {
+    people: HashMap<u32, Told>,
+    parts: HashMap<u32, Told>,
+    cars: HashMap<u32, Owed<(u64, Look)>>,
+    looks: HashMap<u32, Owed<(u64, Clothes)>>,
+    number: u32,
+}
+
+fn degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let same: f32 = (0..4).map(|i| a[i] * b[i]).sum();
+    (2.0 * same.abs().min(1.0).acos()).to_degrees()
+}
+
+/// Somebody or something with joints: number, metres away, joints.
+type Limbs<'a> = (u32, f32, &'a Joints);
+
+/// Picks what goes into message `number`: `budget` bytes for what moved, and
+/// up to `refresh` for some of the rest.
+fn moves(
+    told: &mut HashMap<u32, Told>,
+    all: &[Limbs],
+    number: u32,
+    budget: usize,
+    refresh: usize,
+) -> Vec<Moves> {
+    told.retain(|id, _| all.iter().any(|a| a.0 == *id));
+    // Those who waited longest and are nearest get their joints first.
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    let urgent = |(id, away, _): &Limbs| {
+        let waited = told.get(id).map_or(8, |t| number.wrapping_sub(t.posed));
+        waited as f32 / away.max(5.0)
+    };
+    order.sort_by(|a, b| urgent(&all[*b]).total_cmp(&urgent(&all[*a])));
+    let mut out = vec![Moves::default(); all.len()];
+    let mut left = budget;
+    for i in order {
+        let (id, away, joints) = all[i];
+        let told = told.entry(id).or_insert_with(|| Told {
+            joints: vec![None; joints.len()],
+            epoch: 0,
+            posed: number,
+            cursor: 0,
+        });
+        // Another body, or bones that came or went.
+        let same = told.joints.len() == joints.len()
+            && told
+                .joints
+                .iter()
+                .zip(joints)
+                .all(|(t, n)| t.is_none() || n.is_some());
+        if !same {
+            told.joints = vec![None; joints.len()];
+            told.epoch = told.epoch.wrapping_add(1);
+        }
+        let before = left;
+        let most = 1.0 + away * 0.04;
+        for (bone, now) in joints.iter().enumerate() {
+            if left < 12 {
+                break;
+            }
+            let Some(now) = *now else { continue };
+            let was = told.joints[bone];
+            let turned = was.is_none_or(|w| degrees(w.turn, now.turn) > most);
+            let shifted = was
+                .is_none_or(|w| (0..3).any(|n| (w.place[n] - now.place[n]).abs() > 0.004 * most));
+            if !turned && !shifted {
+                continue;
+            }
+            left -= if shifted { 12 } else { 6 };
+            let place = was.filter(|_| !shifted).map_or(now.place, |w| w.place);
+            told.joints[bone] = Some(Joint {
+                turn: now.turn,
+                place,
+            });
+            out[i]
+                .moved
+                .push((bone as u16, now.turn, shifted.then_some(now.place)));
+        }
+        if left < before {
+            told.posed = number;
+        }
+    }
+    // Then some that did not move, in turn: messages get lost.
+    let mut left = left.min(refresh);
+    let each = (refresh / 12 / all.len().max(1)).clamp(1, 32);
+    for ((id, _, joints), out) in all.iter().zip(&mut out) {
+        let Some(told) = told.get_mut(id) else {
+            continue;
+        };
+        let bones = joints.len();
+        let mut again = 0;
+        for _ in 0..bones {
+            if left < 12 || again == each {
+                break;
+            }
+            let bone = told.cursor % bones;
+            told.cursor = bone + 1;
+            let (Some(now), Some(_)) = (joints[bone], told.joints[bone]) else {
+                continue;
+            };
+            if out.moved.iter().any(|m| usize::from(m.0) == bone) {
+                continue;
+            }
+            left -= 12;
+            again += 1;
+            told.joints[bone] = Some(now);
+            out.moved.push((bone as u16, now.turn, Some(now.place)));
+        }
+        out.epoch = told.epoch;
+        out.bones = bones as u16;
+        out.total = joints.iter().flatten().count() as u16;
+    }
+    out
+}
+
+impl Teller {
+    pub fn tell(&mut self, cars: Vec<SeenCar>, people: Vec<Seen>) -> News {
+        self.number = self.number.wrapping_add(1);
+        let number = self.number;
+        self.cars
+            .retain(|id, _| cars.iter().any(|c| c.car.id == *id));
+        self.looks
+            .retain(|id, _| people.iter().any(|p| p.id == *id));
+        let limbs: Vec<Limbs> = cars.iter().map(|c| (c.car.id, c.away, &c.joints)).collect();
+        let parts = moves(&mut self.parts, &limbs, number, CAR_BUDGET, CAR_REFRESH);
+        let limbs: Vec<Limbs> = people.iter().map(|p| (p.id, p.away, &p.joints)).collect();
+        let poses = moves(&mut self.people, &limbs, number, BUDGET, REFRESH);
+        let cars = cars
+            .into_iter()
+            .zip(parts)
+            .map(|(SeenCar { car: c, .. }, pose)| {
+                let owed = self.cars.entry(c.id).or_insert(Owed {
+                    what: None,
+                    times: 0,
+                });
+                CarNews {
+                    id: c.id,
+                    place: c.place,
+                    turn: c.turn,
+                    hurt: c.hurt,
+                    lamps: c.lamps,
+                    what: owed.next(&(c.model, c.look), c.id, number, 0, &mut 0),
+                    pose,
+                }
+            })
+            .collect();
+        let mut room = LOOKS;
+        let people = people
+            .into_iter()
+            .zip(poses)
+            .map(|(p, pose)| {
+                let owed = self.looks.entry(p.id).or_insert(Owed {
+                    what: None,
+                    times: 0,
+                });
+                let size = 10 + p.clothes.items.len() * 8 + p.clothes.marks.len() * 12;
+                PersonNews {
+                    id: p.id,
+                    place: p.place,
+                    heading: p.heading,
+                    lean: p.lean,
+                    dead: p.dead,
+                    seat: p.seat,
+                    what: owed.next(&(p.model, p.clothes), p.id, number, size, &mut room),
+                    held: p.held,
+                    burning: p.burning,
+                    pose,
+                }
+            })
+            .collect();
+        News { cars, people }
+    }
+}
+
+/// Somebody as they are to be shown now.
+#[derive(Clone)]
+pub struct Shown {
+    pub id: u32,
+    pub place: [f32; 3],
+    pub heading: f32,
+    pub lean: Option<[f32; 4]>,
+    pub dead: bool,
+    pub seat: Option<Seat>,
+    pub model: u64,
+    pub clothes: Arc<Clothes>,
+    pub held: Option<Held>,
+    pub burning: bool,
+    /// `None` until all of the body is known.
+    pub joints: Option<Arc<Joints>>,
+}
+
+/// The same for a car.
+#[derive(Clone)]
+pub struct ShownCar {
+    pub car: Car,
+    pub joints: Option<Arc<Joints>>,
+}
+
+/// All that is known of a body or of the parts of a car, and what it was one
+/// message before.
+struct Pose {
+    epoch: u8,
+    total: u16,
+    now: Arc<Joints>,
+    was: Arc<Joints>,
+    known: usize,
+}
+
+impl Pose {
+    fn next(old: Option<&Pose>, news: Moves) -> Pose {
+        let bones = usize::from(news.bones);
+        let was = old
+            .filter(|o| o.epoch == news.epoch && o.now.len() == bones)
+            .map_or_else(|| Arc::new(vec![None; bones]), |o| o.now.clone());
+        let mut joints = Joints::clone(&was);
+        for (bone, turn, place) in news.moved {
+            let joint = &mut joints[usize::from(bone)];
+            // Without a place it is one whose first message got lost.
+            if let Some(place) = place.or(joint.map(|j| j.place)) {
+                *joint = Some(Joint { turn, place });
+            }
+        }
+        Pose {
+            epoch: news.epoch,
+            total: news.total,
+            known: joints.iter().flatten().count(),
+            now: Arc::new(joints),
+            was,
+        }
+    }
+
+    /// `None` until all of it is known.
+    fn at(&self, part: f32, smooth: bool) -> Option<Arc<Joints>> {
+        if self.known == 0 || self.known != usize::from(self.total) {
+            return None;
+        }
+        if !smooth {
+            return Some(self.now.clone());
+        }
+        let part = part.min(1.0);
+        let between = |(a, b): (&Option<Joint>, &Option<Joint>)| {
+            let (Some(a), Some(b)) = (a, b) else {
+                return *b;
+            };
+            if a == b {
+                return Some(*b);
+            }
+            Some(Joint {
+                turn: turn_between(a.turn, b.turn, part),
+                place: [0, 1, 2].map(|i| a.place[i] + (b.place[i] - a.place[i]) * part),
+            })
+        };
+        let all = self.was.iter().zip(self.now.iter());
+        Some(Arc::new(all.map(between).collect()))
+    }
+}
+
+struct Figure {
+    news: PersonNews,
+    before: ([f32; 3], f32),
+    what: Option<(u64, Arc<Clothes>)>,
+    pose: Pose,
+}
+
+struct Ride {
+    news: CarNews,
+    before: ([f32; 3], [f32; 4]),
+    what: Option<(u64, Look)>,
+    pose: Pose,
+}
+
+/// The guest's side: plays back what the host told.
+#[derive(Default)]
+pub struct Stage {
+    coming: VecDeque<(f64, News)>,
+    people: HashMap<u32, Figure>,
+    cars: HashMap<u32, Ride>,
+    /// The two moments between which it is now.
+    from: f64,
+    to: f64,
+    time: f64,
+}
+
+fn far(a: [f32; 3], b: [f32; 3]) -> bool {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() > JUMP * JUMP
+}
+
+impl Stage {
+    pub fn add(&mut self, sent: u64, news: News) {
+        let sent = sent as f64;
+        if sent <= self.to {
+            return;
+        }
+        let at = self.coming.partition_point(|c| c.0 < sent);
+        if self.coming.get(at).is_none_or(|c| c.0 != sent) {
+            self.coming.insert(at, (sent, news));
+        }
+        while self.coming.len() > 32 {
+            self.take_next();
+        }
+    }
+
+    /// `time` is the moment of the friend that is shown now.
+    pub fn go(&mut self, time: f64) {
+        self.time = time - LATER;
+        while self.time > self.to && !self.coming.is_empty() {
+            self.take_next();
+        }
+        if self.time - self.to > SILENT {
+            *self = Stage::default();
+        }
+    }
+
+    fn take_next(&mut self) {
+        let Some((sent, news)) = self.coming.pop_front() else {
+            return;
+        };
+        self.from = if self.to == 0.0 { sent } else { self.to };
+        self.to = sent;
+        let mut cars = std::mem::take(&mut self.cars);
+        for mut c in news.cars {
+            let old = cars.remove(&c.id);
+            let before = old
+                .as_ref()
+                .map_or((c.place, c.turn), |o| (o.news.place, o.news.turn));
+            let what = c.what.or(old.as_ref().and_then(|o| o.what));
+            let pose = std::mem::take(&mut c.pose);
+            let ride = Ride {
+                news: c,
+                before,
+                what,
+                pose: Pose::next(old.as_ref().map(|o| &o.pose), pose),
+            };
+            self.cars.insert(ride.news.id, ride);
+        }
+        let mut people = std::mem::take(&mut self.people);
+        for mut p in news.people {
+            let old = people.remove(&p.id);
+            let before = old
+                .as_ref()
+                .map_or((p.place, p.heading), |o| (o.news.place, o.news.heading));
+            let what = p
+                .what
+                .take()
+                .map(|(model, clothes)| (model, Arc::new(clothes)))
+                .or_else(|| old.as_ref().and_then(|o| o.what.clone()));
+            let pose = std::mem::take(&mut p.pose);
+            let figure = Figure {
+                news: p,
+                before,
+                what,
+                pose: Pose::next(old.as_ref().map(|o| &o.pose), pose),
+            };
+            self.people.insert(figure.news.id, figure);
+        }
+    }
+
+    fn part(&self) -> f32 {
+        let long = self.to - self.from;
+        if long <= 0.0 {
+            return 1.0;
+        }
+        // A little further when the next message is late.
+        ((self.time - self.from) / long).clamp(0.0, 1.5) as f32
+    }
+
+    /// The host tells about the street now.
+    pub fn is_told(&self) -> bool {
+        self.to > 0.0
+    }
+
+    /// `smooth` as for `people`.
+    pub fn cars(&self, smooth: impl Fn([f32; 3]) -> bool) -> Vec<ShownCar> {
+        let part = self.part();
+        let shown = |r: &Ride| {
+            let (model, look) = r.what?;
+            let (mut place, mut turn) = (r.news.place, r.news.turn);
+            let (was, was_turned) = r.before;
+            if !far(was, place) {
+                place = [0, 1, 2].map(|i| was[i] + (place[i] - was[i]) * part);
+                turn = turn_between(was_turned, turn, part.min(1.0));
+            }
+            let car = Car {
+                id: r.news.id,
+                model,
+                place,
+                turn,
+                look,
+                hurt: r.news.hurt,
+                lamps: r.news.lamps,
+            };
+            let joints = r.pose.at(part, smooth(place));
+            Some(ShownCar { car, joints })
+        };
+        let mut cars: Vec<ShownCar> = self.cars.values().filter_map(shown).collect();
+        cars.sort_by_key(|c| c.car.id);
+        cars
+    }
+
+    /// `smooth` says for whom the joints between two messages are worth it.
+    pub fn people(&self, smooth: impl Fn([f32; 3]) -> bool) -> Vec<Shown> {
+        use std::f32::consts::{PI, TAU};
+        let part = self.part();
+        let shown = |f: &Figure| {
+            let (model, clothes) = f.what.clone()?;
+            let (mut place, mut heading) = (f.news.place, f.news.heading);
+            let (was, was_turned) = f.before;
+            if !far(was, place) {
+                place = [0, 1, 2].map(|i| was[i] + (place[i] - was[i]) * part);
+                let turn = (heading - was_turned + PI).rem_euclid(TAU) - PI;
+                heading = was_turned + turn * part.min(1.0);
+            }
+            Some(Shown {
+                id: f.news.id,
+                place,
+                heading,
+                lean: f.news.lean,
+                dead: f.news.dead,
+                seat: f.news.seat,
+                model,
+                clothes,
+                held: f.news.held,
+                burning: f.news.burning,
+                joints: f.pose.at(part, smooth(place)),
+            })
+        };
+        let mut people: Vec<Shown> = self.people.values().filter_map(shown).collect();
+        people.sort_by_key(|p| p.id);
+        people
+    }
+}

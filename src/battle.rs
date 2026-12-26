@@ -1,0 +1,873 @@
+//! Hits, shots, explosions and damage, once a frame: tells the other side what
+//! was caught here, and does here what they told.
+
+use crate::broken::Broken;
+use crate::car::{Lamps, place_of};
+use crate::cash::Cash;
+use crate::crowd::{is_car, is_person};
+use crate::doors;
+use crate::fight::{Causes, Dents, Event, Front, Glass, Hurt, MINE, One, Shot, YOURS};
+use crate::garage::Someone;
+use crate::hook::{self, Handle};
+use crate::link::Link;
+use crate::map;
+use crate::marks;
+use crate::skeleton::apart;
+use crate::story::Obey;
+use crate::talk;
+use crate::trains;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Metres from the friend up to which they hear of a shot or an explosion.
+const SHOTS: f32 = 150.0;
+const BLASTS: f32 = 250.0;
+/// Shots shown in one frame.
+const AT_ONCE: usize = 30;
+/// Between two looks at a car the other side moves, and how many in a frame.
+const LOOK: Duration = Duration::from_millis(250);
+const LOOKS: usize = 3;
+/// Metres to a car that we drive into, or kick.
+const RAMS: f32 = 7.0;
+const KICKS: f32 = 3.0;
+/// The friend's health is set again after this long, also when it is the same.
+const HEALTH: Duration = Duration::from_secs(1);
+/// An explosion here that is only the picture of one the host told about.
+const SAME: f32 = 3.0;
+/// Metres from the middle of a burning car to where it goes up.
+const PYRE: f32 = 6.0;
+/// How often it is looked who says what, and how far that is heard.
+const TALKS: Duration = Duration::from_millis(100);
+const EARSHOT: f32 = 60.0;
+/// Somebody who calls out is heard from here.
+const CALLS: f32 = 40.0;
+/// The game's list of people.
+const PEOPLE: usize = 3;
+const MUSIC_AGAIN: Duration = Duration::from_secs(1);
+/// A lamp that did not do as asked is asked again.
+const LAMPS_AGAIN: Duration = Duration::from_millis(500);
+/// Between two looks at the friend's body for fire and guns, and how long the
+/// friend may take to burn as well.
+const SKIN: Duration = Duration::from_millis(300);
+const LIT: Duration = Duration::from_secs(2);
+const ECHO: Duration = Duration::from_secs(2);
+
+/// This frame.
+pub struct Scene {
+    pub host: bool,
+    /// The street is the host's now.
+    pub live: bool,
+    pub me: Option<Someone>,
+    /// The friend's body, if they are shown, and whether it was made for them.
+    pub body: Option<(Someone, bool)>,
+    /// Where the friend is and how well.
+    pub friend: Option<([f32; 3], u8)>,
+    pub burning: bool,
+    /// The cars we and the friend are at the wheel of.
+    pub ours: Option<u32>,
+    pub theirs: Option<u32>,
+    /// All cars of the two players in this game.
+    pub cars: Vec<(u32, Handle, *const u8)>,
+    /// Copies here, people and cars, with the host's numbers.
+    pub copies: Vec<(*const u8, u32)>,
+    pub car_copies: Vec<(u32, Handle, *const u8)>,
+    /// How the cars are that the other side moves.
+    pub told: Vec<(u32, Hurt, Lamps)>,
+    /// What the players hold or have dropped is told in a way of its own.
+    pub things: Vec<*const u8>,
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub hits: [u32; 2],
+    pub shots: [u32; 2],
+    pub blasts: [u32; 2],
+    pub losses: [u32; 2],
+}
+
+const OUT: usize = 0;
+const IN: usize = 1;
+
+#[derive(Default)]
+pub struct Battle {
+    causes: Causes,
+    dents: Dents,
+    looked: HashMap<u32, Instant>,
+    /// Whose health was set, to what and when.
+    health: Option<(u32, u8, Instant)>,
+    /// What the host's story wants of us.
+    obey: Obey,
+    /// The friend's body: when it was looked at, whether it burnt then, and
+    /// since when the friend knows of a fire that began here.
+    skin: Option<(u32, Instant, bool)>,
+    lit: Option<Instant>,
+    /// Where copies of cars burn: when they go up, the host's does too.
+    pyres: Vec<[f32; 3]>,
+    /// Explosions the host told about.
+    shown: Vec<(Instant, [f32; 3])>,
+    /// What was last asked of the lamps of a car, and when.
+    lit_up: HashMap<u32, (Lamps, Instant)>,
+    marks: marks::Told,
+    copies: marks::Copies,
+    doors: doors::Told,
+    their_doors: doors::Doors,
+    swings: doors::Swings,
+    played: Option<(u32, Instant)>,
+    /// What the host has told of what is said, what we were told, and when
+    /// that was last looked at.
+    says: talk::Told,
+    broken: Broken,
+    words: HashMap<u32, u32>,
+    listened: Option<Instant>,
+    sung: Option<Instant>,
+    /// The friend heard all music since they came.
+    listens: bool,
+    /// Hits on glass both games know of.
+    glass: Vec<(Glass, Instant)>,
+    /// How marked people look: when we looked, and what was told when.
+    marked: Option<Instant>,
+    told_marked: HashMap<u32, ([u8; 5], Instant)>,
+    trains: trains::Told,
+    their_trains: trains::Shown,
+    /// The song that was moved last, and how often in a row.
+    moved_song: (u32, f32, u8),
+    map: map::Told,
+    their_map: map::Waits,
+    said: talk::Heard,
+    talked: Option<Instant>,
+    cash: Cash,
+    pub counts: Counts,
+}
+
+fn differs(one: [u8; 5], other: [u8; 5]) -> bool {
+    let mut both = one.iter().zip(other);
+    both.any(|(a, b)| a.abs_diff(b) >= MARKED_MORE)
+}
+
+unsafe fn one(entity: *const u8) -> One {
+    if entity.is_null() {
+        return (0, 0);
+    }
+    unsafe { hook::number(entity) }.map_or((0, 0), |n| (entity as usize, n))
+}
+
+/// Blood further away from the friend than this is not told, in metres.
+const BLOODY: f32 = 150.0;
+/// A hit on glass is known as the same one for this long.
+const GLASS: Duration = Duration::from_secs(2);
+/// How often we look at how marked people are, what counts as a change, in
+/// hundredths, and how often it is told again to one whose copy came later.
+const MARKED: Duration = Duration::from_secs(1);
+const MARKED_MORE: u8 = 5;
+const MARKED_AGAIN: Duration = Duration::from_secs(10);
+/// As near as this the friend's horn counts as ours, in metres.
+const TOGETHER: f32 = 25.0;
+/// How often the host says where its songs are, what is close enough, and
+/// lengths of the same song, all in seconds.
+const SONGS: Duration = Duration::from_secs(5);
+const IN_TUNE: f32 = 0.7;
+const SAME_SONG: f32 = 0.05;
+const SONG_TRIES: u8 = 3;
+
+impl Battle {
+    /// Nothing is shared any more.
+    ///
+    /// # Safety
+    /// See `hook::set_clock`.
+    pub unsafe fn stop(&mut self, link: Option<&Link>) {
+        hook::set_front(None);
+        hook::free_map();
+        if let Some(link) = link {
+            link.events();
+            link.shots();
+        }
+        unsafe {
+            self.copies.clear();
+            self.their_doors.clear();
+            self.their_trains.clear();
+            self.said
+                .stop()
+                .into_iter()
+                .for_each(|id| hook::end_talk(id));
+        }
+        *self = Battle::default();
+    }
+
+    /// # Safety
+    /// In place of the game's scripts step, with nothing locked that drawing
+    /// needs; the pointers are of this frame.
+    pub unsafe fn step(&mut self, link: &Link, scene: &Scene) {
+        let Some((friend, health)) = scene.friend else {
+            unsafe { self.stop(Some(link)) };
+            return;
+        };
+        let now = Instant::now();
+        self.causes.forget(now);
+        self.shown.retain(|s| now - s.0 < ECHO);
+        let person = |s: Someone| unsafe { hook::person(s.handle) };
+        let me = scene.me.map_or(std::ptr::null(), person);
+        let body = scene.body.map(|b| b.0);
+        let their = body.map_or(std::ptr::null(), person);
+        let car = |id: Option<u32>| {
+            let known = scene.cars.iter().find(|c| Some(c.0) == id);
+            known.map_or(std::ptr::null(), |c| c.2)
+        };
+        let (car, their_car) = (car(scene.ours), car(scene.theirs));
+        unsafe {
+            self.tell(link, scene, friend, [me, car, their]);
+            self.obey(link, scene, [me, their], body);
+            if let Some((body, own)) = scene.body
+                && scene.host
+                && !own
+                && !their.is_null()
+            {
+                self.mirror(body, their, health);
+            }
+            if let Some((body, own)) = scene.body.filter(|_| !their.is_null()) {
+                self.skin(link, scene, body, own, friend);
+            }
+            self.dents(link, scene, [me, car]);
+            self.lamps(scene);
+            if scene.host && !me.is_null() {
+                let ours = place_of(&hook::matrix(me));
+                marks::tell(&mut self.marks, link, ours);
+                doors::tell(&mut self.doors, link);
+            }
+            self.music(link, scene.host);
+            if scene.host {
+                let changes = self.map.step(&hook::map_changes(), now);
+                changes.iter().for_each(|c| link.tell(c));
+            } else {
+                self.their_map.step();
+            }
+            self.talk(link, scene, me, their);
+            self.words(link, scene.host, me, their);
+            self.blood(link, scene, me);
+            self.hits_on_glass(link, scene);
+            // Missions only ask whether our own player honks at somebody.
+            let honks = |t: &(u32, Hurt, Lamps)| Some(t.0) == scene.theirs && t.2.horn;
+            if scene.host && !me.is_null() && scene.told.iter().any(honks) {
+                let ours = place_of(&hook::matrix(me));
+                if apart(ours, friend) < TOGETHER {
+                    hook::honks(me);
+                }
+            }
+            if scene.host {
+                self.songs(link, [car, their_car]);
+                let players = [scene.me.map(|_| me), Some(their)].into_iter().flatten();
+                let players = players.filter(|p| !p.is_null());
+                let mut players: Vec<_> = players.map(|p| place_of(&hook::matrix(p))).collect();
+                players.push(friend);
+                self.trains.tell(link, &players);
+            } else if scene.live {
+                self.their_trains.step();
+            } else {
+                self.their_trains.clear();
+            }
+            if !me.is_null() {
+                self.broken
+                    .step(link, place_of(&hook::matrix(me)), &scene.things);
+                let held = self.held(scene.host);
+                self.swings.tell(link, place_of(&hook::matrix(me)), &held);
+                self.cash.step(link, scene.host);
+            }
+            self.copies.step();
+            self.their_doors.step();
+            let copies = scene.copies.iter();
+            hook::set_front(Some(Front {
+                host: scene.host,
+                me: one(me),
+                car: one(car),
+                friend: one(their),
+                friend_car: one(their_car),
+                copies: copies.clone().map(|c| (c.0 as usize, c.1)).collect(),
+                numbers: copies
+                    .filter_map(|c| Some((hook::number(c.0)?, c.1)))
+                    .collect(),
+                live: scene.live,
+            }));
+        }
+    }
+
+    /// What the host's people say, and the same here.
+    unsafe fn talk(&mut self, link: &Link, scene: &Scene, me: *const u8, their: *const u8) {
+        let now = Instant::now();
+        if self.talked.is_some_and(|t| now - t < TALKS) || me.is_null() {
+            return;
+        }
+        if !scene.host && self.said.is_empty() {
+            return;
+        }
+        self.talked = Some(now);
+        let here = unsafe { hook::talks() };
+        if scene.host {
+            let place = |one: *const u8| place_of(&unsafe { hook::matrix(one) });
+            let ours = place(me);
+            let said = here.into_iter().filter_map(|t| {
+                let speaks = matches!(t.now.state, talk::SPEAKS | talk::PAUSED);
+                // A telephone has nobody in it.
+                let near =
+                    t.cast.is_empty() || t.cast.iter().any(|c| apart(place(c.1), ours) < EARSHOT);
+                (speaks && near && t.now.id != 0 && t.now.line <= talk::MOST_LINE).then(|| {
+                    let who = |body: *const u8| match body {
+                        b if b == me => Some(talk::HOST),
+                        b if b == their => Some(talk::FRIEND),
+                        b => unsafe { hook::number(b) },
+                    };
+                    let cast = t.cast.iter().filter_map(|c| Some((c.0, who(c.1)?)));
+                    talk::Talk {
+                        id: t.now.id,
+                        line: t.now.line,
+                        cast: cast.collect(),
+                    }
+                })
+            });
+            for event in self.says.step(said.collect(), now) {
+                link.tell(&event);
+            }
+            return;
+        }
+        let here: Vec<_> = here.into_iter().map(|t| t.now).collect();
+        for act in self.said.step(&here, now) {
+            unsafe {
+                match act {
+                    talk::Act::Make(talk) => {
+                        let body = |who: u32| match who {
+                            talk::HOST => their,
+                            talk::FRIEND => me,
+                            who => {
+                                let copy = scene.copies.iter().find(|c| c.1 == who);
+                                copy.map_or(std::ptr::null(), |c| c.0)
+                            }
+                        };
+                        let cast = talk.cast.iter().map(|c| (c.0, body(c.1)));
+                        let cast: Vec<_> = cast
+                            .filter(|c| !c.1.is_null())
+                            .map(|c| (c.0, hook::handle(c.1)))
+                            .collect();
+                        if hook::make_talk(talk.id, &cast) {
+                            hook::run_talk(talk.id);
+                        }
+                    }
+                    talk::Act::Run(id) => hook::run_talk(id),
+                    talk::Act::Go(id, line) => hook::go_in_talk(id, line),
+                    talk::Act::End(id) => hook::end_talk(id),
+                }
+            }
+        }
+    }
+
+    /// What people call out. The host tells of everybody, the guest of their
+    /// own body; who is in a conversation is told with that.
+    unsafe fn words(&mut self, link: &Link, host: bool, me: *const u8, their: *const u8) {
+        if self.listened.is_some_and(|t| t.elapsed() < TALKS) || me.is_null() {
+            return;
+        }
+        self.listened = Some(Instant::now());
+        let mut people = vec![(if host { talk::HOST } else { talk::FRIEND }, me)];
+        if host {
+            let place = |one: *const u8| place_of(&unsafe { hook::matrix(one) });
+            let ears: Vec<_> = [me, their]
+                .into_iter()
+                .filter(|p| !p.is_null())
+                .map(place)
+                .collect();
+            let near = |one: *const u8| ears.iter().any(|e| apart(place(one), *e) < CALLS);
+            let all = unsafe { hook::everyone(PEOPLE) }.into_iter();
+            people.extend(all.filter(|p| p.1 != me && p.1 != their && near(p.1)));
+        }
+        let talks = unsafe { hook::talks() };
+        let busy = |one: *const u8| talks.iter().any(|t| t.cast.iter().any(|c| c.1 == one));
+        let mut known = HashMap::new();
+        for (who, body) in people {
+            let words = unsafe { hook::last_words(hook::handle(body)) };
+            let new = self.words.get(&who).is_some_and(|w| *w != words);
+            if new && words != 0 && !busy(body) {
+                link.tell(&Event::Words(who, words));
+            }
+            known.insert(who, words);
+        }
+        self.words = known;
+    }
+
+    fn hits_on_glass(&mut self, link: &Link, scene: &Scene) {
+        self.glass.retain(|(_, since)| since.elapsed() < GLASS);
+        for hit in hook::take_glass() {
+            let near = |f: &([f32; 3], u8)| apart(hit.pane, f.0) < BLOODY;
+            if scene.friend.as_ref().is_some_and(near) && self.is_new(&hit) {
+                link.tell(&Event::Glass(hit));
+            }
+        }
+    }
+
+    /// Both games show each shot, so a pane can be hit in both by itself.
+    fn is_new(&mut self, hit: &Glass) -> bool {
+        let new = !self.glass.iter().any(|(known, _)| known.is_same(hit));
+        if new {
+            self.glass.push((*hit, Instant::now()));
+        }
+        new
+    }
+
+    /// Blood on those this game decides about: ourselves, and in the host's
+    /// game everybody else but the friend.
+    unsafe fn blood(&mut self, link: &Link, scene: &Scene, me: *const u8) {
+        let new = hook::take_blood();
+        let look = self.marked.is_none_or(|t| t.elapsed() >= MARKED);
+        if new.is_empty() && !look || me.is_null() {
+            return;
+        }
+        let near = |one: *const u8| {
+            let there = place_of(&unsafe { hook::matrix(one) });
+            scene
+                .friend
+                .is_some_and(|friend| apart(there, friend.0) < BLOODY)
+        };
+        let body = scene.body.map(|b| unsafe { hook::person(b.0.handle) });
+        let mut ours = vec![(if scene.host { talk::HOST } else { talk::FRIEND }, me)];
+        if scene.host {
+            let others = unsafe { hook::everyone(PEOPLE) };
+            let others = others.into_iter();
+            ours.extend(others.filter(|p| p.1 != me && Some(p.1) != body && near(p.1)));
+        }
+        for (person, blood) in new {
+            if let Some(who) = ours.iter().find(|p| p.1 as usize == person) {
+                link.tell(&Event::Blood(who.0, blood));
+            }
+        }
+        if !look {
+            return;
+        }
+        self.marked = Some(Instant::now());
+        let known: HashSet<u32> = ours.iter().map(|p| p.0).collect();
+        self.told_marked.retain(|who, _| known.contains(who));
+        for (who, person) in ours {
+            let Some(level) = (unsafe { hook::marked(person) }) else {
+                continue;
+            };
+            let told = self.told_marked.get(&who);
+            let more = differs(level, told.map_or([0; 5], |t| t.0));
+            let again =
+                differs(level, [0; 5]) && told.is_some_and(|t| t.1.elapsed() >= MARKED_AGAIN);
+            if more || again {
+                link.tell(&Event::Marked(who, level));
+                self.told_marked.insert(who, (level, Instant::now()));
+            }
+        }
+    }
+
+    /// Where the songs are that the two of us hear.
+    unsafe fn songs(&mut self, link: &Link, cars: [*const u8; 2]) {
+        if self.sung.is_some_and(|t| t.elapsed() < SONGS) {
+            return;
+        }
+        let [ours, theirs] = cars.map(|car| match car.is_null() {
+            true => 0,
+            false => unsafe { hook::radio(car) },
+        });
+        if [ours, theirs] == [0, 0] {
+            return;
+        }
+        self.sung = Some(Instant::now());
+        let other = if theirs == ours { 0 } else { theirs };
+        for station in [ours, other].into_iter().filter(|s| *s != 0) {
+            if let Some(song) = unsafe { hook::song(station) } {
+                link.tell(&Event::Song(station, song));
+            }
+        }
+    }
+
+    /// Only within the same song: which one comes next is up to each game.
+    unsafe fn sing(&mut self, station: u32, [at, long]: [f32; 2]) {
+        let Some([own, own_long]) = (unsafe { hook::song(station) }) else {
+            return;
+        };
+        if (own_long - long).abs() > SAME_SONG || at >= own_long {
+            return;
+        }
+        if (own - at).abs() < IN_TUNE {
+            self.moved_song = (0, 0.0, 0);
+            return;
+        }
+        let (which, length, times) = self.moved_song;
+        let times = match which == station && length == long {
+            true => times,
+            false => 0,
+        };
+        // One that will not move is left alone, it would only stutter.
+        if times < SONG_TRIES {
+            self.moved_song = (station, long, times + 1);
+            unsafe { hook::move_song(station, at) };
+        }
+    }
+
+    /// The music of the host's mission. One that says the same again within a
+    /// moment is a script that asks in every frame.
+    fn music(&mut self, link: &Link, host: bool) {
+        let new = hook::take_music();
+        // Who comes in the middle of it hears what plays now, not all of it.
+        let new = match std::mem::replace(&mut self.listens, true) {
+            true => new,
+            false => unsafe { hook::music_now() }.into_iter().collect(),
+        };
+        for which in new {
+            let again = |m: &(u32, Instant)| m.0 == which && m.1.elapsed() < MUSIC_AGAIN;
+            if host && !self.played.as_ref().is_some_and(again) {
+                link.tell(&Event::Music(which));
+            }
+            self.played = Some((which, Instant::now()));
+        }
+    }
+
+    /// Doors that a mission of the host has a say in: hands off.
+    fn held(&self, host: bool) -> Vec<u64> {
+        if host {
+            hook::door_orders().iter().map(|o| o.1.door).collect()
+        } else {
+            self.their_doors.held()
+        }
+    }
+
+    /// What happened here since the last frame.
+    unsafe fn tell(
+        &mut self,
+        link: &Link,
+        scene: &Scene,
+        friend: [f32; 3],
+        [me, car, their]: [*const u8; 3],
+    ) {
+        let now = Instant::now();
+        let (hits, mut shots, blasts) = hook::take_caught();
+        for hit in hits {
+            self.counts.hits[OUT] += 1;
+            link.tell(&Event::Hit(hit));
+        }
+        let us = |who: usize| who != 0 && (who == me as usize || who == car as usize);
+        shots.retain(|s| {
+            // What the guest's game makes of its copies is not real.
+            (scene.host || us(s.shooter)) && s.shooter != their as usize
+        });
+        for s in &shots {
+            self.causes.shot(now, s.from, s.to);
+        }
+        shots.retain(|s| apart(s.from, friend) < SHOTS);
+        let everyone = if shots.iter().any(|s| !us(s.shooter)) {
+            // Looked up and not touched: they may be gone since the shot.
+            unsafe { [hook::everyone(3), hook::everyone(2)].concat() }
+        } else {
+            Vec::new()
+        };
+        let shots: Vec<Shot> = shots
+            .iter()
+            .filter_map(|s| {
+                let known = everyone.iter().find(|e| e.1 as usize == s.shooter);
+                let shooter = if us(s.shooter) { MINE } else { known?.0 };
+                Some(Shot {
+                    shooter,
+                    from: s.from,
+                    to: s.to,
+                    weapon: s.weapon,
+                })
+            })
+            .collect();
+        self.counts.shots[OUT] += shots.len() as u32;
+        link.tell_shots(shots);
+        for caught in blasts {
+            let place = caught.blast.place;
+            if !caught.refused {
+                self.causes.blast(now, place);
+            }
+            let tells = if scene.host {
+                apart(place, friend) < BLASTS
+            } else {
+                // Ours, or something that belongs to nobody: not what comes of
+                // a copy, and not the picture of one that was told.
+                let echo = || {
+                    self.shown.iter().any(|s| apart(s.1, place) < SAME)
+                        || self.pyres.iter().any(|p| apart(*p, place) < PYRE)
+                };
+                caught.refused && (us(caught.owner) || caught.owner == 0 && !echo())
+            };
+            if tells {
+                self.counts.blasts[OUT] += 1;
+                let mut blast = caught.blast;
+                blast.owner = if us(caught.owner) { MINE } else { 0 };
+                link.tell(&Event::Blast(blast));
+            }
+        }
+    }
+
+    /// What the other side told.
+    unsafe fn obey(
+        &mut self,
+        link: &Link,
+        scene: &Scene,
+        [me, their]: [*const u8; 2],
+        body: Option<Someone>,
+    ) {
+        let copy = |id: u32| scene.copies.iter().find(|c| c.1 == id).map(|c| c.0);
+        let whose = |who: u32| match who {
+            talk::HOST | talk::FRIEND if (who == talk::HOST) != scene.host => their,
+            who => {
+                let copy = scene.copies.iter().find(|c| c.1 == who);
+                copy.map_or(std::ptr::null(), |c| c.0)
+            }
+        };
+        for event in link.events() {
+            match event {
+                Event::Hit(hit) => {
+                    let (victim, attacker) = if scene.host {
+                        let known = is_person(hit.victim);
+                        let who = known.then(|| unsafe { hook::by_number(hit.victim) });
+                        (who.filter(|w| *w != me && *w != their), Some(their))
+                    } else {
+                        let who = (hit.victim == YOURS).then_some(me);
+                        (who, copy(hit.attacker))
+                    };
+                    if let Some(victim) = victim.filter(|v| !v.is_null()) {
+                        self.counts.hits[IN] += 1;
+                        // The game takes the distance from the attacker, and with
+                        // none a hit is out of reach.
+                        let attacker = attacker.filter(|a| !a.is_null()).unwrap_or(victim);
+                        unsafe { hook::hurt(victim, attacker, &hit) };
+                    }
+                }
+                Event::Blast(blast) => {
+                    self.counts.blasts[IN] += 1;
+                    if scene.host {
+                        let owner = body.filter(|_| !their.is_null()).map(|b| b.handle);
+                        unsafe { hook::explode(owner, &blast, blast.scale) };
+                    } else {
+                        self.shown.push((Instant::now(), blast.place));
+                        // The host's game decides what it does.
+                        unsafe { hook::explode(None, &blast, 0.0) };
+                    }
+                }
+                Event::Sit(..) | Event::Go { .. } if !scene.host => self.obey.hear(&event),
+                Event::Health(to) => {
+                    if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null())
+                        && !unsafe { hook::dead(me) }
+                    {
+                        unsafe { hook::set_health(me, us.handle, to) };
+                    }
+                }
+                Event::Sit(..) | Event::Go { .. } => {}
+                Event::Burn => {
+                    if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null()) {
+                        unsafe { hook::set_burning(us.handle, true) };
+                    }
+                }
+                Event::Mark(id, mark) if !scene.host => unsafe { self.copies.show(id, mark) },
+                Event::NoMark(id) if !scene.host => unsafe { self.copies.hide(id) },
+                Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
+                Event::Cash(amounts) if !scene.host => self.cash.heard(amounts),
+                Event::Music(which) if !scene.host => unsafe { hook::play_music(which) },
+                Event::Train(train) if !scene.host => self.their_trains.heard(train),
+                Event::Song(station, song) if !scene.host => unsafe { self.sing(station, song) },
+                Event::Talk(talk) if !scene.host => self.said.talk(talk, Instant::now()),
+                Event::NoTalk(id) if !scene.host => self.said.over(id, Instant::now()),
+                Event::Broke(_) | Event::Moved(_) => self.broken.heard(event),
+                Event::Glass(hit) => {
+                    if self.is_new(&hit) {
+                        unsafe { hook::hit_glass(&hit) };
+                    }
+                }
+                Event::Marked(who, level) => {
+                    let body = whose(who);
+                    if !body.is_null() {
+                        let now = unsafe { hook::marked(body) };
+                        if now.is_some_and(|now| differs(now, level)) {
+                            unsafe { hook::mark(body, level) };
+                        }
+                    }
+                }
+                Event::Blood(who, blood) => {
+                    let body = whose(who);
+                    if !body.is_null() {
+                        unsafe { hook::bleed(body, &blood) };
+                    }
+                }
+                Event::Words(who, words) => {
+                    let body = whose(who);
+                    if !body.is_null() {
+                        unsafe { hook::say_words(hook::handle(body), words) };
+                    }
+                }
+                Event::Map(change) if !scene.host => self.their_map.told(change),
+                // Only the host tells those.
+                Event::Mark(..)
+                | Event::NoMark(_)
+                | Event::Door(..)
+                | Event::Cash(_)
+                | Event::Music(_)
+                | Event::Song(..)
+                | Event::Train(_)
+                | Event::Talk(_)
+                | Event::Map(_)
+                | Event::NoTalk(_) => {}
+                Event::Swing(door, open) => {
+                    let held = self.held(scene.host);
+                    unsafe { self.swings.swing(door, open, &held) };
+                }
+                Event::Loss(id, loss) => {
+                    let own = scene.cars.iter().find(|c| c.0 == id).map(|c| c.1);
+                    let car = if Some(id) == scene.theirs {
+                        None
+                    } else if own.is_some() || !scene.host || !is_car(id) {
+                        own
+                    } else {
+                        let car = unsafe { hook::by_number(id) };
+                        (!car.is_null()).then(|| unsafe { hook::handle(car) })
+                    };
+                    if let Some(car) = car {
+                        self.counts.losses[IN] += 1;
+                        unsafe {
+                            let was = hook::car_hurt(car);
+                            hook::set_car_hurt(car, &was, &was.after(&loss));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(me) = scene.me.filter(|_| !scene.host && !me.is_null()) {
+            let cars = [&scene.cars[..], &scene.car_copies].concat();
+            let ours = scene.cars.iter().find(|c| Some(c.0) == scene.ours);
+            unsafe { self.obey.step(me, &cars, ours.map(|c| c.1)) };
+        }
+        for shot in link.shots().into_iter().take(AT_ONCE) {
+            let shooter = if shot.shooter == MINE {
+                body.filter(|_| !their.is_null()).map(|b| b.handle)
+            } else {
+                copy(shot.shooter).map(|c| unsafe { hook::handle(c) })
+            };
+            if let Some(shooter) = shooter {
+                self.counts.shots[IN] += 1;
+                unsafe { hook::fire(shooter, &shot) };
+            }
+        }
+    }
+
+    /// The friend's body in the host's game is as well as the friend.
+    unsafe fn mirror(&mut self, body: Someone, person: *const u8, health: u8) {
+        let same = |h: &(u32, u8, Instant)| (h.0, h.1) == (body.id, health);
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|h| same(h) && h.2.elapsed() < HEALTH)
+        {
+            return;
+        }
+        self.health = Some((body.id, health, Instant::now()));
+        unsafe {
+            if hook::set_health(person, body.handle, health) {
+                hook::protect(body.handle, true);
+                hook::stand_still(body.handle);
+            }
+        }
+    }
+
+    /// Fire on the friend's body, and the gun the story gave it: what the friend
+    /// holds is shown as a thing of its own.
+    unsafe fn skin(
+        &mut self,
+        link: &Link,
+        scene: &Scene,
+        body: Someone,
+        own: bool,
+        friend: [f32; 3],
+    ) {
+        let known = self.skin.filter(|s| s.0 == body.id);
+        if known.is_some_and(|s| s.1.elapsed() < SKIN) {
+            return;
+        }
+        let burns = unsafe { hook::burning(body.handle) };
+        // It began here and nothing of ours did it: they burn as well.
+        let caught = scene.host && known.is_some_and(|s| !s.2) && burns && !scene.burning;
+        if caught && !self.causes.near(friend) {
+            self.lit = Some(Instant::now());
+            link.tell(&Event::Burn);
+        }
+        self.lit.take_if(|t| scene.burning || t.elapsed() >= LIT);
+        let wanted = scene.burning || self.lit.is_some();
+        unsafe {
+            if burns != wanted {
+                hook::set_burning(body.handle, wanted);
+            }
+            if !own {
+                let gun = hook::object(hook::gun(body.handle, 0));
+                if !gun.is_null() && hook::visible(gun) {
+                    hook::show_gun(body.handle, false);
+                }
+            }
+        }
+        self.skin = Some((body.id, Instant::now(), wanted));
+    }
+
+    /// The lamps and sirens of cars that the other side moves.
+    unsafe fn lamps(&mut self, scene: &Scene) {
+        let cars = || scene.cars.iter().chain(&scene.car_copies);
+        let told = scene.told.iter().filter(|t| Some(t.0) != scene.ours);
+        for (id, _, lamps) in told {
+            let car = cars().find(|c| c.0 == *id && !c.2.is_null());
+            // What this game doesn't do at once is not asked in every frame.
+            let asked = self.lit_up.get(id);
+            if asked.is_some_and(|(was, when)| was == lamps && when.elapsed() < LAMPS_AGAIN) {
+                continue;
+            }
+            if let Some((_, handle, vehicle)) = car
+                && unsafe { hook::lamps(*vehicle) } != *lamps
+            {
+                unsafe { hook::set_lamps(*handle, *vehicle, lamps) };
+                self.lit_up.insert(*id, (*lamps, Instant::now()));
+            }
+        }
+        self.lit_up
+            .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
+    }
+
+    /// Damage to cars that the other side moves: what we did is told, and the
+    /// rest is as they say.
+    unsafe fn dents(&mut self, link: &Link, scene: &Scene, [me, car]: [*const u8; 2]) {
+        let place = |entity: *const u8| place_of(&unsafe { hook::matrix(entity) });
+        let known = |id: u32| {
+            let cars = scene.cars.iter().chain(&scene.car_copies);
+            cars.copied().find(|c| c.0 == id && !c.2.is_null())
+        };
+        let mut due: Vec<_> = scene
+            .told
+            .iter()
+            .filter(|t| Some(t.0) != scene.ours)
+            .filter_map(|(id, told, _)| Some((self.looked.get(id).copied(), *told, known(*id)?)))
+            .filter(|d| d.0.is_none_or(|t| t.elapsed() >= LOOK))
+            .collect();
+        // Never looked at comes first, then the longest ago.
+        due.sort_by_key(|d| d.0);
+        for (_, told, (id, handle, vehicle)) in due.into_iter().take(LOOKS) {
+            self.looked.insert(id, Instant::now());
+            let there = place(vehicle);
+            // Two players who ram each other: each game sees to its own car.
+            let street = Some(id) != scene.theirs;
+            let ours = self.causes.near(there)
+                || street && !car.is_null() && apart(place(car), there) < RAMS
+                || car.is_null() && !me.is_null() && apart(place(me), there) < KICKS;
+            let now = unsafe { hook::car_hurt(handle) };
+            let mend = self.dents.look(id, told, now, ours);
+            if let Some(to) = mend.set {
+                unsafe { hook::set_car_hurt(handle, &now, &to) };
+            }
+            if let Some(loss) = mend.tell {
+                self.counts.losses[OUT] += 1;
+                link.tell(&Event::Loss(id, loss));
+            }
+        }
+        self.pyres = scene
+            .told
+            .iter()
+            .filter(|t| t.1.burning && Some(t.0) != scene.ours)
+            .filter_map(|t| Some(place(known(t.0)?.2)))
+            .collect();
+        let told = |id: u32| scene.told.iter().any(|t| t.0 == id);
+        self.dents.keep(told);
+        self.looked.retain(|id, _| told(*id));
+    }
+}

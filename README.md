@@ -3,8 +3,8 @@
 A two-player mod for GTA VI on the larp launcher. You and a friend see each
 other in the same place: one of you is Jason, the other is Lucia.
 
-Early version. It has not been tried between two PCs yet, and shared cars have
-not run in the game at all. Make a manual save first.
+Early version. Two PCs have connected and seen each other, but the game crashed
+once while doing so and shared cars are barely tried. Make a manual save first.
 
 ## What it does
 
@@ -13,10 +13,27 @@ not run in the game at all. Make a manual save first.
   to the other character.
 - The guest gets the host's time of day and newest save.
 - Straight from PC to PC, encrypted with a key only you two have.
-- Shows the car your friend drives, and you can ride along in it.
+- Shows the car your friend drives, with its colours, wheels, steering and doors,
+  and you can ride along in it.
+- Shows what your friend wears, also after they change.
+- Shows what your friend holds, carries or drops. You can look at it, not pick it up.
+- When the story keeps a character to itself, your friend gets a body of their own
+  until that character is free. Changing plays the game's own effect.
 
-Not in it yet: car colours, people, traffic, police, weather, doors,
-damage, missions.
+- Same people, traffic and police for both: the host's game decides about them, the
+  guest sees the same ones, with clothes, cars, doors, lights, horns and radio.
+- Hits, shots, explosions, fire, blood, breaking glass, wrecked cars and flat tyres.
+  You can't hurt each other.
+- Weather, slow motion, stars, trains, and things that break or get pushed around.
+- Story missions of the host: goals, markers, doors, music, talk with subtitles and
+  cutscenes show on the guest's side too. The host's game runs the mission.
+- What Jason and Lucia own in money is shown as the host has it.
+
+**Nearly everything since 0.4.0 is new in 0.5.0 and was only checked without the game
+running.** Expect crashes. Try it outside a mission first.
+
+Not in it yet: dents in cars, traffic lights, picking up each other's things, the
+same song when the two radios play different ones.
 
 ## Install
 
@@ -35,6 +52,8 @@ irm https://raw.githubusercontent.com/AwesomeClan/one-world/main/download/instal
 It finds larp, downloads the mod and puts both files in larp's `mods` folder.
 Without PowerShell: put the files from [`download`](download) and your link file in one
 folder and start `Install.cmd`.
+
+To update, close larp and run the same command again; the link file stays.
 
 Then the host starts larp first, and the guest after that. Both load the save.
 Both need the same version of the mod.
@@ -56,7 +75,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.4.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.5.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -66,7 +85,9 @@ Give it the link to this page. For the assistant:
 It turns itself on when both are in the game and takes the guest to the host.
 **F6** turns it on or off, **F7** takes you to your friend, **F8** gets you into
 their car.
-`one-world.log` in the `mods` folder says what is wrong if it doesn't work.
+`one-world.log` in the `mods` folder says what is wrong if it doesn't work. After a
+crash, a line with `TROUBLE` in it says where: the log of the start
+before is kept as `one-world-before.log`.
 
 ## Saves
 

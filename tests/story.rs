@@ -1,0 +1,172 @@
+use one_world::fight::Event;
+use one_world::skeleton::Source;
+use one_world::story::{Led, Order, Us};
+use one_world::wire::{Clothes, Player};
+use std::time::{Duration, Instant};
+
+fn us(x: f32) -> Us {
+    Us {
+        place: [x, 0.0, 10.0],
+        heading: 0.0,
+        character: 1,
+        mission: true,
+    }
+}
+
+fn friend(x: f32) -> Player {
+    Player {
+        place: [x, 0.0, 10.0],
+        health: 255,
+        burning: false,
+        heading: 0.0,
+        lean: None,
+        car: None,
+        seat: None,
+        character: 2,
+        clock: 0,
+        body: Source {
+            pose: Vec::new(),
+            slots: Vec::new(),
+            base_bones: 0,
+        },
+        parts: None,
+        clothes: Clothes::default(),
+        things: Vec::new(),
+        world: None,
+        shot: None,
+        dark: false,
+    }
+}
+
+fn go(x: f32) -> Order {
+    Order::Go {
+        car: false,
+        place: [x, 0.0, 10.0],
+        heading: Some(1.0),
+    }
+}
+
+#[test]
+fn the_body_waits_where_the_story_put_it() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    let there = friend(0.0);
+    assert!(matches!(
+        led.hear(go(300.0), &there, now),
+        Some(Event::Go { car: false, .. })
+    ));
+    assert_eq!(led.hear(go(300.0), &there, now), None, "told once");
+    let mut seen = friend(0.0);
+    led.bend(&mut seen, None, now + Duration::from_secs(1));
+    assert_eq!((seen.place[0], seen.heading), (300.0, 1.0));
+    // They have come, and walk on.
+    let mut seen = friend(302.0);
+    led.bend(&mut seen, None, now + Duration::from_secs(2));
+    assert_eq!(seen.place[0], 302.0);
+    let mut seen = friend(320.0);
+    led.bend(&mut seen, None, now + Duration::from_secs(3));
+    assert_eq!(seen.place[0], 320.0);
+    // Who never comes is not held for good.
+    led.hear(go(900.0), &there, now);
+    let mut seen = friend(0.0);
+    led.bend(&mut seen, None, now + Duration::from_secs(9));
+    assert_eq!(seen.place[0], 0.0);
+}
+
+#[test]
+fn a_seat_comes_instead_of_a_place() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    led.hear(go(300.0), &friend(0.0), now);
+    let sit = Order::Sit(77, 0);
+    assert_eq!(led.hear(sit, &friend(0.0), now), Some(Event::Sit(77, 0)));
+    assert_eq!(led.hear(sit, &friend(0.0), now), None);
+    let mut seen = friend(0.0);
+    led.bend(&mut seen, Some([50.0, 0.0, 10.0]), now);
+    assert_eq!((seen.seat, seen.place[0]), (Some((77, 0)), 50.0));
+    let mut sits = friend(0.0);
+    sits.seat = Some((77, 0));
+    led.bend(&mut sits, None, now);
+    // It is theirs to get out again.
+    let mut seen = friend(0.0);
+    led.bend(&mut seen, None, now);
+    assert_eq!(seen.seat, None);
+    assert_eq!(led.hear(sit, &sits, now), None, "they sit there");
+}
+
+#[test]
+fn killed_by_the_story() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    let kill = Order::Health(0);
+    assert_eq!(led.hear(kill, &friend(0.0), now), Some(Event::Health(0)));
+    let mut seen = friend(0.0);
+    led.bend(&mut seen, None, now + Duration::from_secs(2));
+    assert_eq!(seen.health, 0, "not alive again until they know");
+    let mut dead = friend(0.0);
+    dead.health = 0;
+    led.bend(&mut dead, None, now + Duration::from_secs(3));
+    let mut back = friend(0.0);
+    led.bend(&mut back, None, now + Duration::from_secs(4));
+    assert_eq!(back.health, 255);
+}
+
+#[test]
+fn failing_and_starting_again() {
+    let mut led = Led::default();
+    let now = Instant::now() + Duration::from_secs(60);
+    let far = friend(500.0);
+    assert_eq!(led.bring(&us(0.0), &far, now), None, "apart is allowed");
+    let own = || b"Get in the car".to_vec();
+    assert_eq!(led.hear(Order::Failed, &far, now), None);
+    let words = led.goal(own(), &us(0.0), "Jason", far.place);
+    assert_eq!(words, b"Mission failed");
+    led.hear(Order::Over, &far, now);
+    assert_eq!(led.goal(own(), &us(0.0), "Jason", [1.0; 3]), own());
+    let soon = now + Duration::from_secs(1);
+    assert_eq!(led.bring(&us(0.0), &far, soon), None, "it still loads");
+    let then = now + Duration::from_secs(4);
+    let Some(Event::Go { place, .. }) = led.bring(&us(0.0), &far, then) else {
+        panic!("left behind")
+    };
+    assert!((place[0].powi(2) + place[1].powi(2)).sqrt() < 2.0);
+    let later = then + Duration::from_secs(20);
+    assert_eq!(led.bring(&us(0.0), &far, later), None, "once");
+}
+
+#[test]
+fn the_story_jumps() {
+    let mut led = Led::default();
+    let mut now = Instant::now() + Duration::from_secs(60);
+    let near = friend(3.0);
+    led.bend(&mut near.clone(), None, now);
+    assert_eq!(led.bring(&us(0.0), &near, now), None);
+    now += Duration::from_secs(20);
+    assert_eq!(led.bring(&us(700.0), &near, now), None);
+    now += Duration::from_secs(4);
+    assert!(led.bring(&us(701.0), &near, now).is_some());
+    // Somebody else is played now: that is no jump.
+    let mut led = Led::default();
+    let mut other = us(700.0);
+    other.character = 2;
+    led.bring(&us(0.0), &near, now);
+    now += Duration::from_secs(20);
+    led.bring(&other, &near, now);
+    now += Duration::from_secs(4);
+    assert_eq!(led.bring(&other, &near, now), None);
+}
+
+#[test]
+fn a_warning_before_the_mission_fails() {
+    let mut led = Led::default();
+    let own = || b"Follow the van".to_vec();
+    let at = |x: f32| [x, 0.0, 0.0];
+    let warning = b"Stay close to Jason".to_vec();
+    assert_eq!(led.goal(own(), &us(0.0), "Jason", at(35.0)), own());
+    assert_eq!(led.goal(own(), &us(0.0), "Jason", at(45.0)), warning);
+    assert_eq!(led.goal(own(), &us(0.0), "Jason", at(35.0)), warning);
+    assert_eq!(led.goal(own(), &us(0.0), "Jason", at(25.0)), own());
+    let mut free = us(0.0);
+    free.mission = false;
+    assert_eq!(led.goal(own(), &free, "Jason", at(900.0)), own());
+}

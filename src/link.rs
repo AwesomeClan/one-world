@@ -1,6 +1,8 @@
 //! The connection to the other player, straight from one PC to the other over
 //! UDP. Both send first, which opens most home routers for the answer.
 
+use crate::crowd::{self, Raw, RawCar, Seen, SeenCar, Shown, ShownCar, Stage, Teller};
+use crate::fight::{Event, Inbox, MOST_SHOTS, Outbox, Shot, pack_shots, read_shots};
 use crate::playback::Playback;
 use crate::saves;
 use crate::seal::{self, Opened, Refused, Seal};
@@ -25,7 +27,11 @@ pub struct Counts {
     pub got_players: AtomicU32,
     pub got_bytes: AtomicU64,
     pub lost: AtomicU32,
+    /// Messages about the street, in either direction.
+    pub streets: AtomicU32,
     pub refused: AtomicU32,
+    /// Hits and the like that found no room.
+    pub lost_events: AtomicU32,
     /// There and back, in millionths of a second.
     pub round_trip: AtomicU64,
     /// Not 0: the version the other side has instead of ours.
@@ -114,12 +120,26 @@ struct Shared {
     /// When the friend was last heard, by `now`; 0 = never.
     heard: AtomicU64,
     playback: Mutex<Playback>,
+    /// The people and cars around, as the host has them.
+    stage: Mutex<Stage>,
+    /// What must reach the other side, and what came from there.
+    outbox: Mutex<Outbox>,
+    inbox: Mutex<Inbox>,
+    shots_out: Mutex<Vec<Shot>>,
+    shots_in: Mutex<Vec<Shot>>,
+    /// The other side started again and knows nothing.
+    anew: AtomicBool,
     counts: Counts,
+}
+
+enum Out {
+    Player(Box<Player>),
+    Street(Vec<RawCar>, Vec<Raw>),
 }
 
 pub struct Link {
     shared: Arc<Shared>,
-    out: SyncSender<(u64, Player)>,
+    out: SyncSender<(u64, Out)>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -151,9 +171,15 @@ impl Link {
             start: Instant::now(),
             heard: AtomicU64::new(0),
             playback: Mutex::default(),
+            stage: Mutex::default(),
+            outbox: Mutex::default(),
+            inbox: Mutex::default(),
+            shots_out: Mutex::default(),
+            shots_in: Mutex::default(),
+            anew: AtomicBool::new(false),
             counts: Counts::default(),
         });
-        let (out, players) = sync_channel(2);
+        let (out, players) = sync_channel(3);
         let (a, b) = (shared.clone(), shared.clone());
         std::thread::Builder::new()
             .name("one-world send".into())
@@ -203,7 +229,50 @@ impl Link {
 
     /// Never waits: a player that can't go out now is old news anyway.
     pub fn send(&self, player: Player) {
-        let _ = self.out.try_send((self.shared.now(), player));
+        let out = Out::Player(Box::new(player));
+        let _ = self.out.try_send((self.shared.now(), out));
+    }
+
+    /// The host's side: everyone and every car around, at this moment.
+    pub fn send_street(&self, cars: Vec<RawCar>, people: Vec<Raw>) {
+        let out = Out::Street(cars, people);
+        let _ = self.out.try_send((self.shared.now(), out));
+    }
+
+    /// Reaches the other side, or they are gone.
+    pub fn tell(&self, event: &Event) {
+        if self.connected() && !locked(&self.shared.outbox).add(event) {
+            self.shared
+                .counts
+                .lost_events
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// What the other side told since the last time, in order.
+    pub fn events(&self) -> Vec<Event> {
+        locked(&self.shared.inbox).take()
+    }
+
+    pub fn tell_shots(&self, shots: impl IntoIterator<Item = Shot>) {
+        let mut out = locked(&self.shared.shots_out);
+        let room = MOST_SHOTS.saturating_sub(out.len());
+        out.extend(shots.into_iter().take(room));
+    }
+
+    pub fn shots(&self) -> Vec<Shot> {
+        std::mem::take(&mut *locked(&self.shared.shots_in))
+    }
+
+    /// The people and cars that belong to the friend `friend` gave last, `None`
+    /// when the host says nothing about them.
+    pub fn street(&self, near: impl Fn([f32; 3]) -> bool) -> Option<(Vec<ShownCar>, Vec<Shown>)> {
+        let time = self.playback().shown()?;
+        let mut stage = locked(&self.shared.stage);
+        stage.go(time);
+        stage
+            .is_told()
+            .then(|| (stage.cars(&near), stage.people(&near)))
     }
 
     /// The other player as they are to be shown now.
@@ -289,6 +358,23 @@ impl Shared {
         }
     }
 
+    /// Events that are new or were not answered, and the last shots.
+    fn flush(&self) {
+        let shots = std::mem::take(&mut *locked(&self.shots_out));
+        if !self.connected() {
+            locked(&self.outbox).clear();
+            return;
+        }
+        let events = locked(&self.outbox).send(Instant::now());
+        if let Some((first, count, data)) = events {
+            let data = &data;
+            self.say(&Packet::Events { first, count, data });
+        }
+        if !shots.is_empty() {
+            self.say(&Packet::Shots(&pack_shots(&shots)));
+        }
+    }
+
     fn greet(&self, to: SocketAddr) {
         let greeting = locked(&self.seal).greet();
         if let Some(bytes) = greeting {
@@ -297,8 +383,9 @@ impl Shared {
     }
 }
 
-fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
+fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
     let mut number = 0u32;
+    let mut teller = Teller::default();
     let mut greeted: Option<Instant> = None;
     let mut asked = Instant::now();
     loop {
@@ -332,7 +419,8 @@ fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
                 shared.say(&want);
             }
         }
-        let (sent, player) = match players.recv_timeout(ASK_EVERY) {
+        shared.flush();
+        let (sent, out) = match players.recv_timeout(ASK_EVERY) {
             Ok(p) => p,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -340,10 +428,21 @@ fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
         if !shared.connected() {
             continue;
         }
-        let bytes = wire::pack(&player);
+        if shared.anew.swap(false, Ordering::Relaxed) {
+            teller = Teller::default();
+        }
+        let (bytes, street) = match out {
+            Out::Player(player) => (wire::pack(&player), false),
+            Out::Street(cars, people) => {
+                let people = people.into_iter().map(Seen::from).collect();
+                let cars = cars.into_iter().map(SeenCar::from).collect();
+                (crowd::pack(&teller.tell(cars, people)), true)
+            }
+        };
         let count = bytes.len().div_ceil(wire::PART) as u8;
         for (index, data) in bytes.chunks(wire::PART).enumerate() {
             shared.say(&Packet::Part {
+                street,
                 number,
                 sent,
                 index: index as u8,
@@ -352,7 +451,9 @@ fn send(shared: &Shared, players: &Receiver<(u64, Player)>) {
             });
         }
         number = number.wrapping_add(1);
-        shared.counts.sent_players.fetch_add(1, Ordering::Relaxed);
+        let c = &shared.counts;
+        let count = if street { &c.streets } else { &c.sent_players };
+        count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -360,6 +461,7 @@ fn receive(shared: &Shared) {
     let c = &shared.counts;
     let mut buffer = [0u8; 2048];
     let mut parts = Assembler::default();
+    let mut streets = Assembler::default();
     loop {
         // Windows also reports here that the other side is not there yet.
         let Ok((len, from)) = shared.socket.recv_from(&mut buffer) else {
@@ -373,7 +475,12 @@ fn receive(shared: &Shared) {
                     // They started again: their clock did too.
                     *locked(&shared.found) = Some(from);
                     parts = Assembler::default();
+                    streets = Assembler::default();
                     *locked(&shared.playback) = Playback::default();
+                    *locked(&shared.stage) = Stage::default();
+                    locked(&shared.outbox).clear();
+                    *locked(&shared.inbox) = Inbox::default();
+                    shared.anew.store(true, Ordering::Relaxed);
                 }
                 if answer {
                     shared.greet(from);
@@ -409,7 +516,52 @@ fn receive(shared: &Shared) {
             Some(Packet::Saves { id, size }) => shared.offered(id, size),
             Some(Packet::Want { id, first, more }) => shared.give(id, first, more),
             Some(Packet::Piece { id, index, data }) => shared.piece(id, index, data),
+            Some(Packet::Events { first, count, data }) => {
+                let next = locked(&shared.inbox).add(first, count, data);
+                match next {
+                    Some(next) => shared.say(&Packet::Got(next)),
+                    None => {
+                        c.refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Some(Packet::Got(next)) => locked(&shared.outbox).got(next),
+            Some(Packet::Shots(data)) => match read_shots(data) {
+                Some(shots) => {
+                    let mut all = locked(&shared.shots_in);
+                    // The game may be loading and take none for a while.
+                    if all.len() < 4 * MOST_SHOTS {
+                        all.extend(shots);
+                    }
+                }
+                None => {
+                    c.refused.fetch_add(1, Ordering::Relaxed);
+                }
+            },
             Some(Packet::Part {
+                street: true,
+                number,
+                sent,
+                index,
+                count,
+                data,
+            }) => {
+                let whole = streets.add(number, sent, index, count, data);
+                let Some((sent, bytes)) = whole.filter(|_| !shared.host) else {
+                    continue;
+                };
+                match crowd::unpack(&bytes) {
+                    Some(news) => {
+                        c.streets.fetch_add(1, Ordering::Relaxed);
+                        locked(&shared.stage).add(sent, news);
+                    }
+                    None => {
+                        c.refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Some(Packet::Part {
+                street: false,
                 number,
                 sent,
                 index,

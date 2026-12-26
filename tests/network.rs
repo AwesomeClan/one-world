@@ -1,10 +1,15 @@
-use one_world::car::{self, Car};
+use one_world::car::{self, Car, Lamps};
+use one_world::crowd::{
+    self, CarNews, Held, Moves, News, PersonNews, Raw, RawCar, Seen, SeenCar, Stage, Teller,
+};
+use one_world::fight::{Blast, Event, Hit, Hurt, MINE, Shot, YOURS};
 use one_world::link::Link;
 use one_world::playback::Playback;
 use one_world::seal::{self, Key, Opened, Refused, Seal};
 use one_world::setup;
 use one_world::skeleton::Source;
-use one_world::wire::{self, Assembler, Packet, Player};
+use one_world::wire::{self, Actor, Assembler, Clothes, Film, Packet, Player, Thing};
+use one_world::world::{Act, Follow, Weather, World};
 use one_world::{Order, clock_apart, read_order};
 use std::net::UdpSocket;
 use std::sync::atomic::Ordering;
@@ -44,6 +49,9 @@ fn walker(seconds: f64) -> Player {
             (1500.0 + 5.0 * round.sin()) as f32,
             2.5,
         ],
+        lean: None,
+        health: 255,
+        burning: false,
         heading: ((round + 3.0).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI) as f32,
         car: None,
         seat: None,
@@ -56,6 +64,12 @@ fn walker(seconds: f64) -> Player {
                 .collect(),
             base_bones: bones as usize,
         },
+        parts: None,
+        clothes: Clothes::default(),
+        things: Vec::new(),
+        world: None,
+        shot: None,
+        dark: false,
     }
 }
 
@@ -65,6 +79,261 @@ fn car(id: u32, place: [f32; 3], turn: [f32; 4]) -> Car {
         model: 0x1234_5678_9ABC,
         place,
         turn: car::normal(turn).unwrap(),
+        look: [0; 19],
+        hurt: Hurt::default(),
+        lamps: Lamps::default(),
+    }
+}
+
+#[test]
+fn everything_arrives_as_it_was() {
+    let mut p = walker(1.0);
+    let mut c = car(9, [1.0, 2.0, 3.0], [0.0, 0.0, 0.6, 0.8]);
+    c.look = std::array::from_fn(|i| i as u32 * 77);
+    c.lamps = Lamps {
+        horn: true,
+        radio: 0x4AEC_77DA,
+        dirt: [15, 3],
+        on: 1 << 63 | 5,
+        siren: 5,
+        engine: true,
+    };
+    c.hurt = Hurt {
+        parts: [200, 3, 0],
+        tyres: 0b10_0001,
+        windows: 0b1000_0001,
+        wrecked: true,
+        burning: false,
+    };
+    (p.lean, p.health) = (Some([0.6, 0.0, 0.0, 0.8]), 17);
+    p.car = Some(c);
+    // A long car: a wheel 14 metres behind the middle.
+    let mut parts = p.body.clone();
+    parts.pose[3][4] = -14.0;
+    p.parts = Some(parts);
+    p.clothes = Clothes {
+        items: (0..255).map(|i| [i, i * 3]).collect(),
+        marks: (1..65).map(|i| [i, 2, 3]).collect(),
+    };
+    p.things = (1..=24)
+        .map(|id| Thing {
+            id,
+            model: 0x1234_5678_9ABC,
+            place: [id as f32, 2.0, 3.0],
+            turn: [0.0, 0.0, 0.0, 1.0],
+        })
+        .collect();
+    p.world = Some(World {
+        weather: Some(weather(0.25)),
+        pace: 0.5,
+        goal: vec![b'x'; 511],
+        stars: 6,
+    });
+    let bytes = wire::pack(&p);
+    println!("the most there is: {} bytes", bytes.len());
+    assert!(bytes.len() <= 26 * wire::PART);
+    let got = wire::unpack(&bytes).unwrap();
+    // In a scene there is the friend's pose in place of the car's parts.
+    let mut scene = p.clone();
+    scene.shot = Some(shot(1.0, 0.2));
+    let bytes = wire::pack(&scene);
+    assert!(bytes.len() <= 26 * wire::PART);
+    let seen = wire::unpack(&bytes).unwrap();
+    assert!(seen.parts.is_none());
+    let (seen, was) = (seen.shot.unwrap(), scene.shot.unwrap());
+    assert_eq!(
+        (seen.place, seen.turn, seen.wide),
+        (was.place, was.turn, was.wide)
+    );
+    let (seen, was) = (seen.you.unwrap(), was.you.unwrap());
+    assert_eq!((seen.place, seen.heading), (was.place, was.heading));
+    assert!(seen.lean.is_none() && seen.body.base_bones == was.body.base_bones);
+    let bad = |change: &dyn Fn(&mut Film)| {
+        let mut p = p.clone();
+        let mut film = shot(1.0, 0.2);
+        change(&mut film);
+        p.shot = Some(film);
+        wire::unpack(&wire::pack(&p)).is_none()
+    };
+    assert!(bad(&|s| s.wide = 0.0) && bad(&|s| s.turn[1] = f32::NAN));
+    assert_eq!((got.car, &got.clothes), (p.car, &p.clothes));
+    assert_eq!((&got.things, &got.world), (&p.things, &p.world));
+    let lean = got.lean.unwrap();
+    assert!((lean[0] - 0.6).abs() < 1e-3 && (lean[3] - 0.8).abs() < 1e-3);
+    assert_eq!(got.health, 17);
+    let far = got.parts.unwrap().pose[got.body.slots[3] as usize][4];
+    assert!((far + 14.0).abs() < 0.001, "{far}");
+    // Cut off anywhere it is no player.
+    for end in 0..bytes.len() {
+        assert!(wire::unpack(&bytes[..end]).is_none(), "{end}");
+    }
+    p.things[0].turn = [0.0; 4];
+    assert!(wire::unpack(&wire::pack(&p)).is_none());
+}
+
+fn weather(part: f32) -> Weather {
+    Weather {
+        from: 11,
+        to: 22,
+        part,
+    }
+}
+
+#[test]
+fn a_broken_world_is_refused() {
+    let with = |change: &dyn Fn(&mut World)| {
+        let mut world = World {
+            weather: Some(weather(0.5)),
+            ..World::default()
+        };
+        change(&mut world);
+        let mut p = walker(1.0);
+        p.world = Some(world);
+        wire::unpack(&wire::pack(&p)).is_some()
+    };
+    assert!(with(&|_| {}));
+    assert!(!with(&|w| w.pace = -0.1));
+    assert!(!with(&|w| w.pace = f32::NAN));
+    assert!(!with(&|w| w.stars = 7));
+    assert!(!with(&|w| w.weather = Some(weather(1.5))));
+    assert!(!with(&|w| w.goal = b"go\0there".to_vec()));
+}
+
+/// The guest's world becomes the host's, stays so, and is given back.
+#[test]
+fn the_world_follows_the_host() {
+    let mut follow = Follow::default();
+    let own = Weather {
+        from: 5,
+        to: 5,
+        part: 0.0,
+    };
+    let mut here = World {
+        weather: Some(own),
+        ..World::default()
+    };
+    let mut run = |host: Option<&World>, here: &mut World| {
+        let acts = follow.step(host, here);
+        for act in &acts {
+            match act {
+                Act::Weather(w) => here.weather = Some(*w),
+                Act::Pace(p) => here.pace = *p,
+                Act::Goal(g) => here.goal = g.clone(),
+                Act::NoGoal => here.goal.clear(),
+                Act::FreeWeather => {}
+                Act::Stars(s) => here.stars = *s,
+            }
+        }
+        (acts.len(), follow.is_idle())
+    };
+    assert_eq!(run(None, &mut here), (0, true));
+    let mut host = World {
+        weather: Some(weather(0.3)),
+        pace: 0.4,
+        goal: b"Get in the car".to_vec(),
+        stars: 3,
+    };
+    assert_eq!(run(Some(&host), &mut here), (4, false));
+    assert_eq!(here, host);
+    assert_eq!(run(Some(&host), &mut here), (0, false), "once is enough");
+    // The guest's own story wants something else.
+    (here.weather, here.pace) = (Some(own), 1.0);
+    assert_eq!(run(Some(&host), &mut here), (2, false));
+    assert_eq!(here, host);
+    host.weather = Some(weather(0.305));
+    assert_eq!(run(Some(&host), &mut here).0, 0, "not for every drop");
+    host.weather = Some(weather(0.4));
+    host.goal.clear();
+    assert_eq!(run(Some(&host), &mut here).0, 2);
+    assert_eq!(here, host);
+    // The police go on and on, but the game is asked once a second.
+    here.stars = 1;
+    assert_eq!(run(Some(&host), &mut here).0, 0, "asked just now");
+    host.stars = 2;
+    assert_eq!(run(Some(&host), &mut here).0, 1);
+    // Nobody to follow any more: normal speed, its own weather, no police.
+    assert_eq!(run(None, &mut here), (3, true));
+    assert_eq!((here.pace, here.stars), (1.0, 0));
+    assert_eq!(run(None, &mut here), (0, true));
+    // Not into a game that has no weather yet.
+    here.weather = None;
+    (host.pace, host.stars) = (1.0, 0);
+    assert_eq!(run(Some(&host), &mut here), (0, true));
+}
+
+fn shot(x: f32, turn: f32) -> Film {
+    let actor = walker(0.0);
+    Film {
+        place: [x, 0.0, 2.0],
+        turn: [0.0, 0.0, turn],
+        wide: 50.0,
+        you: Some(Actor {
+            place: [x + 5.0, 0.0, 1.0],
+            heading: 3.1,
+            lean: None,
+            body: actor.body,
+        }),
+    }
+}
+
+/// The camera of a scene glides, and jumps where it is cut.
+#[test]
+fn a_scene_is_seen_smoothly() {
+    let at = |x: f32, turn: f32| {
+        let mut p = Playback::default();
+        for i in 0..60u64 {
+            let mut player = walker(0.0);
+            // The other end of the circle comes in the middle of a move.
+            let first = shot(0.0, 3.1);
+            player.shot = Some(if i < 58 { first } else { shot(x, turn) });
+            p.add(i * 33_333, i * 33_333, player);
+        }
+        let mut seen = Vec::new();
+        for ms in 1700..2050u64 {
+            seen.extend(p.at(ms * 1000).and_then(|p| p.shot));
+        }
+        seen
+    };
+    use std::f32::consts::TAU;
+    let glides = at(0.5, 3.2 - TAU);
+    let between = |s: &&Film| s.place[0] > 0.1 && s.place[0] < 0.4;
+    let middle: Vec<&Film> = glides.iter().filter(between).collect();
+    assert!(!middle.is_empty());
+    for shot in middle {
+        assert!((3.1..3.21).contains(&shot.turn[2]), "{:?}", shot.turn);
+        let you = shot.you.as_ref().unwrap();
+        assert!((you.place[0] - 5.0 - shot.place[0]).abs() < 1e-3);
+    }
+    for (x, turn) in [(4.0, 3.1), (0.5, 1.0)] {
+        let cut = at(x, turn);
+        let whole = |s: &Film| [0.0, x].contains(&s.place[0]) && [3.1, turn].contains(&s.turn[2]);
+        assert!(cut.iter().all(whole), "a cut");
+    }
+}
+
+/// A bottle in the hand of someone who walks stays there between two moments.
+#[test]
+fn things_go_along() {
+    let with = |t: f64| {
+        let mut p = walker(t);
+        let [x, y, z] = p.place;
+        p.things = vec![Thing {
+            id: 4,
+            model: 1,
+            place: [x + 0.4, y, z + 1.0],
+            turn: [0.0, 0.0, 0.0, 1.0],
+        }];
+        p
+    };
+    let mut p = Playback::default();
+    for i in 0..60u64 {
+        p.add(i * 33_333, i * 33_333, with(i as f64 / 30.0));
+        let Some(shown) = p.at(i * 33_333 + 11_000) else {
+            continue;
+        };
+        let (thing, body) = (shown.things[0].place, shown.place);
+        assert!((thing[0] - body[0] - 0.4).abs() < 0.001);
+        assert!((thing[1] - body[1]).abs() < 0.001);
     }
 }
 
@@ -141,6 +410,7 @@ fn a_player_survives_the_trip() {
 #[test]
 fn broken_packets_are_refused() {
     let part = Packet::Part {
+        street: false,
         number: 1,
         sent: 2,
         index: 0,
@@ -426,7 +696,7 @@ fn talk(from: &Link, to: &Link, place: f32) -> Option<Player> {
     seen
 }
 
-fn wait_for(what: &str, ready: impl Fn() -> bool) {
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
         assert!(start.elapsed() < Duration::from_secs(6), "{what}");
@@ -695,4 +965,314 @@ fn a_fast_car_drives_smoothly() {
     }
     println!("off the road {off:.2} m, steps {least:.2} to {most:.2} m, 1.00 is right");
     assert!(off < 0.3 && most < 1.3 && least > 0.7);
+}
+
+/// The parents of the walker's bones: a chain with branches.
+fn parents() -> Vec<i16> {
+    (0..560)
+        .map(|i| if i == 0 { -1 } else { (i - 1) / 2 })
+        .collect()
+}
+
+const GUN: Held = Held {
+    model: 0x77,
+    place: [0.3, 0.4, 1.1],
+    turn: [0.0, 0.0, 0.0, 1.0],
+};
+
+/// A car whose wheels turn, near enough to be seen.
+fn rolls(car: Car, seconds: f64, away: f32) -> RawCar {
+    let mut body = walker(0.0).body;
+    body.base_bones = 60;
+    body.slots.truncate(60);
+    for wheel in [40, 42, 44, 46] {
+        let half = seconds as f32 * 30.0;
+        body.pose[wheel][..4].copy_from_slice(&[half.sin(), 0.0, 0.0, half.cos()]);
+    }
+    let parents = parents()[..60].to_vec();
+    let parts = (away <= 60.0).then_some((body, parents));
+    RawCar { car, away, parts }
+}
+
+fn passer(id: u32, seconds: f64, away: f32) -> Raw {
+    let who = walker(seconds);
+    Raw {
+        seen: Seen {
+            id: 0x6_0000 | id,
+            place: [who.place[0] + away, who.place[1], who.place[2]],
+            heading: who.heading,
+            lean: (id == 3).then_some([0.6, 0.0, 0.0, 0.8]),
+            dead: id == 3,
+            seat: id.is_multiple_of(5).then_some((0x4_0001, 0)),
+            model: 0xABCD,
+            clothes: Clothes {
+                items: (0..30).map(|i| [i, id]).collect(),
+                marks: vec![[1, 2, 3]; 4],
+            },
+            held: (id == 2).then_some(GUN),
+            burning: id == 4,
+            joints: Vec::new(),
+            away,
+        },
+        body: who.body,
+        parents: parents(),
+    }
+}
+
+fn street_at(teller: &mut Teller, people: u32, cars: u32, seconds: f64) -> Vec<u8> {
+    let cars = (0..cars).map(|i| {
+        let mut car = car(
+            0x4_0000 | i,
+            [i as f32 * 3.0, seconds as f32 * 20.0, 1.0],
+            [0.0, 0.0, 0.1, 1.0],
+        );
+        car.hurt.burning = i == 3;
+        car.lamps.on = i as u64;
+        // A few of them are near, the others only stand for themselves.
+        SeenCar::from(rolls(car, seconds, 10.0 + i as f32 * 20.0))
+    });
+    let people = (0..people).map(|i| passer(i, seconds, 2.0 + i as f32 * 2.0));
+    crowd::pack(&teller.tell(cars.collect(), people.map(Seen::from).collect()))
+}
+
+#[test]
+fn a_street_over_a_bad_line() {
+    let (mut teller, mut stage, mut dice) = (Teller::default(), Stage::default(), Dice(99));
+    let (mut most, mut sum) = (0, 0);
+    let messages = 200u64;
+    for n in 0..messages {
+        let seconds = n as f64 * 0.055;
+        // They stand still at the end: everything settles.
+        let bytes = street_at(&mut teller, 40, 40, seconds.min(5.5));
+        most = most.max(bytes.len());
+        sum += bytes.len();
+        assert!(bytes.len() <= 26 * wire::PART, "{} bytes", bytes.len());
+        if dice.roll() > 0.05 {
+            let news = crowd::unpack(&bytes).expect("what we send is understood");
+            stage.add(1_000_000 + n * 55_000, news);
+        }
+        stage.go(1_000_000.0 + n as f64 * 55_000.0);
+    }
+    println!(
+        "a street message: {} bytes on average, {most} at most",
+        sum as u64 / messages
+    );
+    let (cars, people) = (stage.cars(|_| true), stage.people(|_| true));
+    assert_eq!((cars.len(), people.len()), (40, 40));
+    assert_eq!(cars[7].car.model, 0x1234_5678_9ABC);
+    let shown = |n: usize| cars[n].joints.is_some();
+    assert!(
+        shown(0) && shown(2) && !shown(3),
+        "only parts that are near"
+    );
+    assert!(cars.iter().any(|c| c.car.lamps.on == 3));
+    let fires: Vec<u32> = cars.iter().map(|c| c.car.hurt.burning.into()).collect();
+    assert_eq!((fires[3], fires.iter().sum()), (1, 1));
+    let mut worst = 0.0f32;
+    for (i, shown) in people.iter().enumerate() {
+        let truth = Seen::from(passer(i as u32, 5.5, 2.0 + i as f32 * 2.0));
+        assert_eq!((shown.seat, shown.model), (truth.seat, truth.model));
+        assert_eq!((shown.dead, shown.lean.is_some()), (i == 3, i == 3));
+        assert_eq!(*shown.clothes, truth.clothes);
+        let gun = |h: Option<Held>| h.map(|h| (h.model, h.place));
+        assert_eq!(gun(shown.held), gun(truth.held));
+        assert_eq!(shown.burning, truth.burning);
+        let joints = shown.joints.as_ref().expect("all of the body came");
+        let got = one_world::skeleton::assembled(joints, &parents());
+        let right = walker(5.5).body;
+        for bone in 0..right.base_bones {
+            let (Ok(a), Ok(b)) = (
+                usize::try_from(got.slots[bone]),
+                usize::try_from(right.slots[bone]),
+            ) else {
+                assert_eq!(got.slots[bone] < 0, right.slots[bone] < 0);
+                continue;
+            };
+            let off = (4..7).map(|k| (got.pose[a][k] - right.pose[b][k]).abs());
+            // Those far away may be a little off.
+            if i == 0 {
+                worst = off.fold(worst, f32::max);
+            }
+        }
+    }
+    println!("the nearest one's bones are off by {worst} m at most");
+    assert!(worst < 0.25, "{worst}");
+
+    // Whoever is not told about is gone, and silence ends all of it.
+    let end = 1_000_000 + messages * 55_000;
+    let bytes = street_at(&mut teller, 3, 0, 5.5);
+    stage.add(end, crowd::unpack(&bytes).unwrap());
+    stage.go(end as f64 + 80_000.0);
+    assert_eq!(
+        (stage.cars(|_| true).len(), stage.people(|_| true).len()),
+        (0, 3)
+    );
+    stage.go(end as f64 + 3_000_000.0);
+    assert!(!stage.is_told());
+}
+
+#[test]
+fn people_and_cars_move_smoothly() {
+    let mut stage = Stage::default();
+    let news = |n: u64| News {
+        cars: vec![CarNews {
+            id: 0x4_0001,
+            place: [n as f32, 0.0, 0.0],
+            turn: [0.0, 0.0, 0.0, 1.0],
+            what: Some((5, [0; 19])),
+            hurt: Hurt::default(),
+            lamps: Lamps::default(),
+            pose: Moves::default(),
+        }],
+        people: vec![PersonNews {
+            id: 0x6_0001,
+            place: [0.0, n as f32 * 0.1, 0.0],
+            heading: 1.0,
+            lean: None,
+            dead: false,
+            seat: None,
+            what: Some((6, Clothes::default())),
+            held: None,
+            burning: false,
+            pose: Moves {
+                bones: 1,
+                total: 1,
+                ..Moves::default()
+            },
+        }],
+    };
+    for n in 0..10 {
+        stage.add(1_000_000 + n * 50_000, news(n));
+    }
+    let mut last = None;
+    for ms in 0..300u64 {
+        stage.go(1_120_000.0 + ms as f64 * 1000.0);
+        let x = stage.cars(|_| true)[0].car.place[0];
+        if let Some(before) = last {
+            let step: f32 = x - before;
+            assert!((step - 0.02).abs() < 2e-3, "{step} at {ms}");
+        }
+        last = Some(x);
+        let shown = &stage.people(|_| true)[0];
+        assert!((shown.place[1] - x * 0.1).abs() < 1e-3);
+        assert!(shown.joints.is_none(), "one bone is still missing");
+    }
+}
+
+#[test]
+fn a_broken_street_is_refused() {
+    let bytes = street_at(&mut Teller::default(), 6, 3, 0.0);
+    assert!(crowd::unpack(&bytes).is_some());
+    for len in (0..bytes.len()).step_by(7) {
+        assert!(crowd::unpack(&bytes[..len]).is_none(), "{len}");
+    }
+    let mut dice = Dice(5);
+    for _ in 0..20_000 {
+        let mut broken = bytes.clone();
+        for _ in 0..3 {
+            let at = (dice.roll() * broken.len() as f64) as usize;
+            broken[at] = (dice.roll() * 256.0) as u8;
+        }
+        let Some(news) = crowd::unpack(&broken) else {
+            continue;
+        };
+        assert!(news.cars.iter().all(|c| crowd::is_car(c.id)));
+        assert!(news.people.iter().all(|p| crowd::is_person(p.id)));
+        let mut stage = Stage::default();
+        stage.add(1, news);
+        stage.go(1e5);
+        for p in stage.people(|_| true) {
+            assert!(p.place.iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn the_street_goes_to_the_guest_only() {
+    let (a, b) = (socket(), socket());
+    let at_a = a.local_addr().unwrap();
+    let host = Link::start(a, None, KEY, 1, true).unwrap();
+    let guest = Link::start(b, Some(at_a), KEY, 1, false).unwrap();
+    wait_for("connected", || host.connected() && guest.connected());
+    let run = |from: &Link, to: &Link| {
+        for n in 0..90 {
+            from.send(walker(0.0));
+            if n % 3 == 0 {
+                from.send_street(
+                    vec![rolls(
+                        car(0x4_0002, [1.0; 3], [0.0, 0.0, 0.0, 1.0]),
+                        0.0,
+                        5.0,
+                    )],
+                    (0..2).map(|i| passer(i, 0.0, 3.0)).collect(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(16));
+            to.friend();
+        }
+        to.street(|_| true)
+    };
+    let (cars, people) = run(&host, &guest).expect("the guest hears of it");
+    assert_eq!((cars.len(), people.len()), (1, 2));
+    assert!(people.iter().all(|p| p.joints.is_some()));
+    assert!(cars[0].joints.is_some(), "its wheels too");
+    assert!(run(&guest, &host).is_none(), "the host does not listen");
+}
+
+#[test]
+fn hits_arrive_once_and_in_order() {
+    let (a, b) = (socket(), socket());
+    let at_a = a.local_addr().unwrap();
+    let host = Link::start(a, None, KEY, 1, true).unwrap();
+    let guest = Link::start(b, Some(at_a), KEY, 1, false).unwrap();
+    wait_for("connected", || host.connected() && guest.connected());
+    let hit = |n: u32| {
+        Event::Hit(Hit {
+            victim: YOURS,
+            attacker: MINE,
+            amount: n as f32,
+            weapon: 7,
+            bone: 8,
+            flags: 9,
+        })
+    };
+    let mut sent = vec![
+        Event::Blast(Blast {
+            kind: 3,
+            place: [1.0, 2.0, 3.0],
+            scale: 1.0,
+            shake: 0.5,
+            heard: true,
+            unseen: false,
+            owner: MINE,
+        }),
+        Event::Loss(9, Hurt::default()),
+    ];
+    sent.extend((0..300).map(hit));
+    let mut got = Vec::new();
+    for some in sent.chunks(40) {
+        some.iter().for_each(|e| guest.tell(e));
+        std::thread::sleep(Duration::from_millis(20));
+        got.extend(host.events());
+    }
+    wait_for("all of them", || {
+        got.extend(host.events());
+        got.len() >= sent.len()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    got.extend(host.events());
+    assert!(got == sent, "{} of {}", got.len(), sent.len());
+    let shot = Shot {
+        shooter: MINE,
+        from: [1.0, 2.0, 3.0],
+        to: [50.0, 2.0, 3.0],
+        weapon: 5,
+    };
+    host.tell_shots([shot; 3]);
+    let mut shots = Vec::new();
+    wait_for("shots", || {
+        shots.extend(guest.shots());
+        shots.len() == 3
+    });
+    assert_eq!(shots, [shot; 3]);
 }

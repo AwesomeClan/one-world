@@ -1,8 +1,10 @@
 //! The cars both have. Whoever drives a car, or drove it last, says where it
 //! is; the other game shows it there, with its own car or with a copy.
 
-use crate::car::{Car, Seat, WHEEL, place_of, turn_of};
+use crate::car::{Car, PRESET, Seat, WHEEL, place_of, turn_of};
+use crate::fight::Looks;
 use crate::hook::{self, Handle};
+use crate::street::Street;
 use crate::wire::Player;
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,8 @@ const GONE: f32 = 250.0;
 /// Before getting in or out is asked for once more.
 const AGAIN: Duration = Duration::from_millis(1500);
 /// A car that was ordered and did not come.
+/// How often it is looked at how damaged our car is.
+const LOOK: Duration = Duration::from_millis(100);
 const LATE: Duration = Duration::from_secs(10);
 
 struct Known {
@@ -20,12 +24,15 @@ struct Known {
     /// Made by the mod.
     copy: bool,
     frozen: bool,
+    /// The ready-made look the friend's car had last.
+    preset: Option<u32>,
 }
 
 /// What has to be done in the game, in this order.
 pub enum Work {
     GetOut(*const u8),
     Freeze(Handle, bool),
+    Paint(Handle, u32),
     Drive(*const u8, Car, Vec<*const u8>),
     Sit(Handle, Handle, i8),
     Delete(Handle),
@@ -39,6 +46,7 @@ impl Work {
             match self {
                 Work::GetOut(person) => hook::get_out(person),
                 Work::Freeze(car, on) => hook::freeze(car, on),
+                Work::Paint(car, preset) => hook::paint(car, preset),
                 Work::Drive(vehicle, to, riders) => hook::drive(vehicle, &to, &riders),
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
                 Work::Delete(car) => hook::delete_car(car),
@@ -64,6 +72,7 @@ pub struct Garage {
     /// A model this game would not make.
     refused: Option<u64>,
     number: u32,
+    looks: Looks,
     moved_seat: Option<Instant>,
     /// Ride along with the friend, asked for by the player.
     pub ride: bool,
@@ -76,6 +85,9 @@ unsafe impl Send for Garage {}
 pub struct Shared {
     pub car: Option<Car>,
     pub seat: Option<Seat>,
+    /// `car` in this game, and the one the friend moves; null for none.
+    pub ours: usize,
+    pub theirs: usize,
     /// The friend's body is in a car or on the way into or out of one: it must
     /// not be put on its feet.
     pub seated: bool,
@@ -101,20 +113,39 @@ impl Garage {
         self.list.is_empty() && self.ordered.is_none()
     }
 
+    /// The cars of the two players, for the street.
+    pub fn cars(&self) -> Vec<(u32, Handle, *const u8)> {
+        let cars = self.list.iter().filter(|k| !k.vehicle.is_null());
+        cars.map(|k| (k.id, k.handle, k.vehicle)).collect()
+    }
+
+    pub fn id_of(&self, vehicle: *const u8) -> Option<u32> {
+        self.list
+            .iter()
+            .find(|k| k.vehicle == vehicle)
+            .map(|k| k.id)
+    }
+
+    pub fn is_copy(&self, vehicle: *const u8) -> bool {
+        self.list.iter().any(|k| k.copy && k.vehicle == vehicle)
+    }
+
     fn by_id(&self, id: u32) -> Option<&Known> {
         self.list.iter().find(|k| k.id == id)
     }
 
-    /// Numbers of the two sides never meet, nor those of an earlier start.
+    /// For cars of the guest's own game. Numbers of the two sides never meet,
+    /// nor those of an earlier start: the host's say it is a car, these a kind
+    /// that does not exist.
     fn new_number(&mut self, host: bool) -> u32 {
         if self.number == 0 {
             let time = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_secs() as u32);
-            self.number = time << 8 | u32::from(host);
+            self.number = time << 5 | u32::from(host);
         }
         self.number = self.number.wrapping_add(2);
-        self.number
+        self.number & 0x1_FFFF | 0x3E_0000 | (self.number >> 17 & 0x3FF) << 22
     }
 
     /// The car of someone and their seat, once they sit.
@@ -139,8 +170,10 @@ impl Garage {
         body: Option<Someone>,
         friend: Option<&Player>,
         sight: f32,
+        street: &mut Street,
     ) -> Shared {
         let mut out = Shared::default();
+        unsafe { street.refresh() };
         let theirs = friend.and_then(|f| f.car);
         for (id, handle) in hook::made() {
             self.ordered.take_if(|o| o.0 == id);
@@ -152,6 +185,7 @@ impl Garage {
                     vehicle: std::ptr::null(),
                     copy: true,
                     frozen: false,
+                    preset: None,
                 });
             } else {
                 out.work.push(Work::Delete(handle));
@@ -165,15 +199,27 @@ impl Garage {
         let mine = me.and_then(|m| unsafe { self.sits(m) });
         if let Some((vehicle, seat)) = mine.filter(|_| friend.is_some()) {
             let id = match self.list.iter().find(|k| k.vehicle == vehicle) {
-                Some(k) => k.id,
+                Some(k) => Some(k.id),
+                // The host tells where it is: nothing to say about it.
+                None if !host && seat != WHEEL => unsafe { street.id_of(host, vehicle) },
+                None => None,
+            };
+            let id = match id {
+                Some(id) => id,
                 None => {
-                    let id = self.new_number(host);
+                    let known = unsafe { street.id_of(host, vehicle) };
+                    let id = known.unwrap_or_else(|| self.new_number(host));
+                    let copy = !host && known.is_some();
+                    if copy {
+                        street.give(id);
+                    }
                     self.list.push(Known {
                         id,
                         handle: unsafe { hook::handle(vehicle) },
                         vehicle,
-                        copy: false,
-                        frozen: false,
+                        copy,
+                        frozen: copy,
+                        preset: None,
                     });
                     id
                 }
@@ -193,13 +239,22 @@ impl Garage {
 
         let here = me.map(|m| place_of(&unsafe { hook::matrix(m.person) }));
         let near = |place, most| here.is_some_and(|h| apart(h, place) <= most);
-        unsafe { self.order(theirs.filter(|c| near(c.place, sight)), &mut out) };
+        unsafe {
+            self.order(
+                host,
+                theirs.filter(|c| near(c.place, sight)),
+                street,
+                &mut out,
+            )
+        };
 
         // The friend's body, before any car goes away under it.
         let sits = body.and_then(|b| unsafe { self.sits(b) });
         let inside = body.is_some_and(|b| !unsafe { hook::vehicle_of(b.id) }.is_null());
-        let wanted =
-            their_seat.and_then(|(id, seat)| self.by_id(id).map(|k| (k.vehicle, k.handle, seat)));
+        let wanted = their_seat.and_then(|(id, seat)| match self.by_id(id) {
+            Some(k) => Some((k.vehicle, k.handle, seat)),
+            None => unsafe { street.find(host, id) }.map(|(h, v)| (v, h, seat)),
+        });
         let shown = friend.is_some_and(|f| near(f.place, sight));
         if let Some(body) = body.filter(|_| shown) {
             match wanted {
@@ -207,6 +262,16 @@ impl Garage {
                     out.seated = true;
                     let taken = mine == Some((vehicle, seat));
                     if sits != Some((vehicle, seat)) && !taken && again(&mut self.moved_seat) {
+                        // Whoever of the street has the seat loses it.
+                        let riders = unsafe { street.riders(host, vehicle) };
+                        out.work.extend(
+                            riders
+                                .into_iter()
+                                .filter(|r| host && *r != body.person)
+                                .filter(|r| me.is_none_or(|m| m.person != *r))
+                                .filter(|r| unsafe { hook::seat_of(*r) } == i32::from(seat))
+                                .map(Work::GetOut),
+                        );
                         out.work.push(Work::Sit(body.handle, car, seat));
                     }
                 }
@@ -253,11 +318,24 @@ impl Garage {
                 out.work.push(Work::Freeze(known.handle, known.frozen));
             }
             if let Some(to) = to {
-                let riders = [(me, mine), (body, sits)]
+                out.theirs = known.vehicle as usize;
+                let preset = to.look[PRESET];
+                if known.preset.replace(preset) != Some(preset)
+                    && preset != 0
+                    && unsafe { hook::look(known.vehicle) }[PRESET] != preset
+                {
+                    out.work.push(Work::Paint(known.handle, preset));
+                }
+                let mut riders: Vec<*const u8> = [(me, mine), (body, sits)]
                     .into_iter()
                     .filter(|r| r.1.is_some_and(|s| s.0 == known.vehicle))
                     .filter_map(|r| r.0.map(|p| p.person))
                     .collect();
+                for rider in unsafe { street.riders(host, known.vehicle) } {
+                    if !riders.contains(&rider) {
+                        riders.push(rider);
+                    }
+                }
                 out.work.push(Work::Drive(known.vehicle, to, riders));
             }
         }
@@ -270,20 +348,30 @@ impl Garage {
             let used = friend.is_some() && drove == Some(k.id)
                 || theirs.is_some_and(|c| c.id == k.id && near(c.place, GONE))
                 || their_seat.is_some_and(|s| s.0 == k.id) && shown;
-            if !used && !occupied && k.copy {
+            if !used
+                && !occupied
+                && k.copy
+                && !street.take_back(k.id, k.handle, k.vehicle, unsafe { hook::model(k.handle) })
+            {
                 gone.push(Work::Delete(k.handle));
             }
             used || occupied
         });
         out.work.extend(gone);
 
-        out.car = self.drove.and_then(|id| self.by_id(id)).map(|k| {
+        let looks = &mut self.looks;
+        let driven = |k: &&Known| drove == Some(k.id);
+        out.car = self.list.iter().find(driven).map(|k| {
             let matrix = unsafe { hook::matrix(k.vehicle) };
+            out.ours = k.vehicle as usize;
             Car {
                 id: k.id,
                 model: unsafe { hook::model(k.handle) },
                 place: place_of(&matrix),
                 turn: turn_of(&matrix),
+                look: unsafe { hook::look(k.vehicle) },
+                hurt: looks.at(k.id, LOOK, || unsafe { hook::car_hurt(k.handle) }),
+                lamps: unsafe { hook::lamps(k.vehicle) },
             }
         });
         // Without the car the other side could do nothing with a seat in it.
@@ -292,16 +380,35 @@ impl Garage {
     }
 
     /// Has the friend's car made here when it is missing.
-    unsafe fn order(&mut self, car: Option<Car>, out: &mut Shared) {
+    unsafe fn order(
+        &mut self,
+        host: bool,
+        car: Option<Car>,
+        street: &mut Street,
+        out: &mut Shared,
+    ) {
         let Some(car) = car.filter(|c| self.by_id(c.id).is_none()) else {
             return;
         };
+        // One of the street that the friend drives now.
+        if let Some((handle, vehicle)) = unsafe { street.find(host, car.id) } {
+            street.give(car.id);
+            self.list.push(Known {
+                id: car.id,
+                handle,
+                vehicle,
+                copy: !host,
+                frozen: !host,
+                preset: None,
+            });
+            return;
+        }
         if self.refused == Some(car.model) || self.ordered.is_some_and(|o| o.1.elapsed() < LATE) {
             return;
         }
         let [_, forward, ..] = crate::car::moved(&[[0.0; 4]; 4], car.place, car.turn);
         let heading = (-forward[0]).atan2(forward[1]);
-        if unsafe { hook::order_car(car.id, car.model, car.place, heading) } {
+        if unsafe { hook::order_car(car.id, &car, heading) } {
             self.ordered = Some((car.id, Instant::now()));
             out.news
                 .push(format!("making the friend's car {:x}", car.model));

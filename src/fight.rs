@@ -1,0 +1,901 @@
+//! Who may hurt whom, and what of it the other side has to hear. The host's
+//! game decides about its people and cars, and each player's own game about
+//! that player; whoever moves a car decides about its damage.
+
+use crate::broken::{Broke, Moved};
+use crate::doors::Order;
+use crate::map::Change;
+use crate::marks::{MOST_CHANGES, Mark};
+use crate::skeleton::apart;
+use crate::talk::{MOST_CAST, MOST_LINE, Talk};
+use crate::trains::{self, Train};
+use crate::wire::Reader;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Somebody or something in a message: nobody, the player who sends it, the
+/// one who gets it, or else the number the street has them by.
+pub const NOBODY: u32 = 0;
+pub const MINE: u32 = 1;
+pub const YOURS: u32 = 2;
+
+const MOST_PLACE: f32 = 30_000.0;
+/// More than any weapon does at once.
+const MOST_HARM: f32 = 100_000.0;
+/// Kinds of explosions; the game has far fewer.
+const MOST_KIND: i32 = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub victim: u32,
+    pub attacker: u32,
+    /// Before armour and all that the victim's game works out.
+    pub amount: f32,
+    pub weapon: u32,
+    /// The game's number for the bone's name, 0 for none.
+    pub bone: u32,
+    pub flags: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blast {
+    pub kind: i32,
+    pub place: [f32; 3],
+    pub scale: f32,
+    pub shake: f32,
+    pub heard: bool,
+    pub unseen: bool,
+    pub owner: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shot {
+    pub shooter: u32,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub weapon: u32,
+}
+
+/// How a car is: body, engine and tank, 255 when whole, which tyres are flat
+/// and which windows out. Also used for how much worse it got.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hurt {
+    pub parts: [u8; 3],
+    pub tyres: u8,
+    pub windows: u8,
+    pub wrecked: bool,
+    pub burning: bool,
+}
+
+impl Default for Hurt {
+    fn default() -> Self {
+        Hurt {
+            parts: [255; 3],
+            tyres: 0,
+            windows: 0,
+            wrecked: false,
+            burning: false,
+        }
+    }
+}
+
+impl Hurt {
+    /// What happened between `self` and `now`; `None` when it is nothing bad.
+    pub fn loss(&self, now: &Hurt) -> Option<Hurt> {
+        let loss = Hurt {
+            parts: [0, 1, 2].map(|i| self.parts[i].saturating_sub(now.parts[i])),
+            tyres: now.tyres & !self.tyres,
+            windows: now.windows & !self.windows,
+            wrecked: now.wrecked && !self.wrecked,
+            burning: now.burning && !self.burning,
+        };
+        let more = loss.wrecked || loss.burning || loss.tyres != 0 || loss.windows != 0;
+        let any = more || loss.parts.iter().any(|p| *p > 0);
+        any.then_some(loss)
+    }
+
+    pub fn after(&self, loss: &Hurt) -> Hurt {
+        Hurt {
+            parts: [0, 1, 2].map(|i| self.parts[i].saturating_sub(loss.parts[i])),
+            tyres: self.tyres | loss.tyres,
+            windows: self.windows | loss.windows,
+            wrecked: self.wrecked || loss.wrecked,
+            burning: self.burning || loss.burning,
+        }
+    }
+
+    pub fn pack(&self) -> [u8; 6] {
+        let [a, b, c] = self.parts;
+        let how = u8::from(self.wrecked) | u8::from(self.burning) << 1;
+        [a, b, c, self.tyres, self.windows, how]
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> Option<Hurt> {
+        let [a, b, c, tyres, windows, how] = r.take()?;
+        (how < 4).then_some(Hurt {
+            parts: [a, b, c],
+            tyres,
+            windows,
+            wrecked: how & 1 != 0,
+            burning: how & 2 != 0,
+        })
+    }
+}
+
+/// What must arrive, once and in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Hit(Hit),
+    Blast(Blast),
+    /// Something of ours made a car of theirs worse by this much.
+    Loss(u32, Hurt),
+    /// What the host's story does with the friend: into a seat, to a place
+    /// (they themselves, or the car they drive), and how well they are.
+    Sit(u32, i8),
+    Go {
+        car: bool,
+        place: [f32; 3],
+        heading: Option<f32>,
+    },
+    Health(u8),
+    /// Something of the host's world set the friend on fire.
+    Burn,
+    /// A marker on the host's map, by the host's number, and one that is gone.
+    Mark(u32, Mark),
+    NoMark(u32),
+    /// The host's story did something with a door; the number counts up.
+    Door(u32, Order),
+    /// How far one of us has pushed a door open, in hundredths.
+    Swing(u64, i8),
+    /// The money of Jason and of Lucia in the host's game.
+    Cash([i64; 2]),
+    /// What a mission of the host does with its music.
+    Music(u32),
+    /// Something that is said in the host's game, and one that is over.
+    Talk(Talk),
+    NoTalk(u32),
+    /// The host's scripts changed the map.
+    Map(Change),
+    /// Somebody said something, outside of conversations.
+    Words(u32, u32),
+    /// A station of the host's: where its song is, and how long that is.
+    Song(u32, [f32; 2]),
+    /// A train of the host's.
+    Train(Train),
+    /// Blood on somebody.
+    Blood(u32, Blood),
+    /// Something hit a pane of glass.
+    Glass(Glass),
+    /// How marked, sweaty and wet (three times) somebody looks, in hundredths.
+    Marked(u32, [u8; 5]),
+    /// Something of the world broke.
+    Broke(Broke),
+    /// Something of the world was pushed and lies still again.
+    Moved(Moved),
+}
+
+/// In seconds; some stations play one mix for hours.
+const LONGEST_SONG: f32 = 86_400.0;
+
+fn number(r: &mut Reader) -> Option<u32> {
+    r.take().map(u32::from_le_bytes)
+}
+
+fn floats(out: &mut Vec<u8>, values: &[f32]) {
+    values.iter().for_each(|v| out.extend(v.to_le_bytes()));
+}
+
+fn spot(r: &mut Reader) -> Option<[f32; 3]> {
+    Some([
+        r.float(MOST_PLACE)?,
+        r.float(MOST_PLACE)?,
+        r.float(MOST_PLACE)?,
+    ])
+}
+
+impl Event {
+    pub fn pack(&self, out: &mut Vec<u8>) {
+        match self {
+            Event::Hit(h) => {
+                out.push(0);
+                for v in [h.victim, h.attacker, h.weapon, h.bone] {
+                    out.extend(v.to_le_bytes());
+                }
+                floats(out, &[h.amount]);
+                out.extend(h.flags.to_le_bytes());
+            }
+            Event::Blast(b) => {
+                out.push(1);
+                out.extend(b.kind.to_le_bytes());
+                out.extend(b.owner.to_le_bytes());
+                floats(out, &b.place);
+                floats(out, &[b.scale, b.shake]);
+                out.push(u8::from(b.heard) | u8::from(b.unseen) << 1);
+            }
+            Event::Loss(car, loss) => {
+                out.push(2);
+                out.extend(car.to_le_bytes());
+                out.extend(loss.pack());
+            }
+            Event::Sit(car, seat) => {
+                out.push(3);
+                out.extend(car.to_le_bytes());
+                out.push(*seat as u8);
+            }
+            Event::Go {
+                car,
+                place,
+                heading,
+            } => {
+                out.push(4);
+                out.push(u8::from(*car) | u8::from(heading.is_some()) << 1);
+                floats(out, place);
+                floats(out, &[heading.unwrap_or(0.0)]);
+            }
+            Event::Health(to) => out.extend([5, *to]),
+            Event::Burn => out.push(6),
+            Event::Mark(id, mark) => {
+                out.push(7);
+                for v in [*id, mark.style, mark.label, mark.sprite] {
+                    out.extend(v.to_le_bytes());
+                }
+                floats(out, &[mark.scale, mark.round]);
+                floats(out, &mark.place);
+                out.push(mark.changes.len() as u8);
+                for v in &mark.changes {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+            Event::NoMark(id) => {
+                out.push(8);
+                out.extend(id.to_le_bytes());
+            }
+            Event::Map(change) => {
+                let [f, g] = change.flags;
+                out.push(15);
+                out.push(change.what);
+                out.push(u8::from(f) | u8::from(g) << 1);
+                out.extend(change.a.to_le_bytes());
+                out.extend(change.b.to_le_bytes());
+                floats(out, &change.place);
+                floats(out, &[change.round]);
+            }
+            Event::Blood(who, blood) => {
+                out.push(21);
+                out.extend(who.to_le_bytes());
+                out.extend(blood.pack.to_le_bytes());
+                floats(out, &blood.how);
+                let [a, b, c] = blood.flags.map(u8::from);
+                out.push(a | b << 1 | c << 2);
+            }
+            Event::Glass(glass) => {
+                out.push(23);
+                out.push(glass.how);
+                floats(out, &glass.pane);
+                floats(out, &glass.at);
+                floats(out, &glass.push);
+            }
+            Event::Marked(who, level) => {
+                out.push(22);
+                out.extend(who.to_le_bytes());
+                out.extend(level);
+            }
+            Event::Train(train) => {
+                out.push(20);
+                out.extend(train.id.to_le_bytes());
+                out.extend(train.kind.to_le_bytes());
+                floats(out, &train.place);
+                floats(out, &[train.heading, train.speed]);
+            }
+            Event::Song(station, song) => {
+                out.push(19);
+                out.extend(station.to_le_bytes());
+                floats(out, song);
+            }
+            Event::Words(who, words) => {
+                out.push(17);
+                out.extend(who.to_le_bytes());
+                out.extend(words.to_le_bytes());
+            }
+            Event::Moved(moved) => {
+                out.push(18);
+                out.extend(moved.model.to_le_bytes());
+                floats(out, &moved.from);
+                floats(out, &moved.place);
+                out.extend(crate::wire::pack_turn(moved.turn).to_le_bytes());
+            }
+            Event::Broke(broke) => {
+                out.push(16);
+                out.extend(broke.model.to_le_bytes());
+                floats(out, &broke.place);
+                out.extend(broke.off.to_le_bytes());
+            }
+            Event::Talk(talk) => {
+                let cast = &talk.cast[..talk.cast.len().min(MOST_CAST)];
+                out.push(13);
+                out.extend(talk.id.to_le_bytes());
+                out.extend(talk.line.to_le_bytes());
+                out.push(cast.len() as u8);
+                for (role, who) in cast {
+                    out.extend(role.to_le_bytes());
+                    out.extend(who.to_le_bytes());
+                }
+            }
+            Event::NoTalk(id) => {
+                out.push(14);
+                out.extend(id.to_le_bytes());
+            }
+            Event::Music(which) => {
+                out.push(12);
+                out.extend(which.to_le_bytes());
+            }
+            Event::Cash(amounts) => {
+                out.push(11);
+                amounts.iter().for_each(|a| out.extend(a.to_le_bytes()));
+            }
+            Event::Swing(door, open) => {
+                out.push(10);
+                out.extend(door.to_le_bytes());
+                out.push(*open as u8);
+            }
+            Event::Door(number, order) => {
+                out.push(9);
+                out.extend(number.to_le_bytes());
+                out.extend(order.door.to_le_bytes());
+                out.push(order.what);
+                for v in order.with {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> Option<Event> {
+        match r.byte()? {
+            0 => {
+                let [victim, attacker, weapon, bone] = r.words()?;
+                let amount = r.float(MOST_HARM)?;
+                let flags = u64::from_le_bytes(r.take()?);
+                (amount >= 0.0 && victim != NOBODY).then_some(Event::Hit(Hit {
+                    victim,
+                    attacker,
+                    amount,
+                    weapon,
+                    bone,
+                    flags,
+                }))
+            }
+            1 => {
+                let kind = i32::from_le_bytes(r.take()?);
+                let owner = u32::from_le_bytes(r.take()?);
+                let place = spot(r)?;
+                let (scale, shake) = (r.float(100.0)?, r.float(100.0)?);
+                let how = r.byte().filter(|b| *b < 4)?;
+                ((0..MOST_KIND).contains(&kind)).then_some(Event::Blast(Blast {
+                    kind,
+                    place,
+                    scale,
+                    shake,
+                    heard: how & 1 != 0,
+                    unseen: how & 2 != 0,
+                    owner,
+                }))
+            }
+            2 => {
+                let car = u32::from_le_bytes(r.take()?);
+                let loss = Hurt::read(r)?;
+                (car != 0).then_some(Event::Loss(car, loss))
+            }
+            3 => {
+                let car = u32::from_le_bytes(r.take()?);
+                let seat = r.byte()? as i8;
+                (car != 0 && (-1..=31).contains(&seat)).then_some(Event::Sit(car, seat))
+            }
+            4 => {
+                let how = r.byte().filter(|b| *b < 4)?;
+                let place = spot(r)?;
+                let heading = r.float(10.0)?;
+                Some(Event::Go {
+                    car: how & 1 != 0,
+                    place,
+                    heading: (how & 2 != 0).then_some(heading),
+                })
+            }
+            5 => Some(Event::Health(r.byte()?)),
+            6 => Some(Event::Burn),
+            7 => {
+                let [id, style, label, sprite] = [number(r)?, number(r)?, number(r)?, number(r)?];
+                let [scale, round] = [r.float(100.0)?, r.float(30_000.0)?];
+                let place = [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?];
+                let count = r.byte().map(usize::from).filter(|c| *c <= MOST_CHANGES)?;
+                let changes = (0..count).map(|_| number(r)).collect::<Option<_>>()?;
+                (style != 0 && scale >= 0.0 && round >= 0.0).then_some(())?;
+                Some(Event::Mark(
+                    id,
+                    Mark {
+                        style,
+                        label,
+                        sprite,
+                        changes,
+                        scale,
+                        round,
+                        place,
+                    },
+                ))
+            }
+            8 => Some(Event::NoMark(number(r)?)),
+            9 => {
+                let id = number(r)?;
+                let order = Order {
+                    door: u64::from_le_bytes(r.take()?),
+                    what: r.byte()?,
+                    with: r.words()?,
+                };
+                order.is_good().then_some(Event::Door(id, order))
+            }
+            13 => {
+                let id = number(r)?;
+                let line = u16::from_le_bytes(r.take()?);
+                let count = r.byte().map(usize::from).filter(|c| *c <= MOST_CAST)?;
+                let one = |_| Some((number(r)?, number(r)?));
+                let cast = (0..count).map(one).collect::<Option<_>>()?;
+                (id != 0 && line <= MOST_LINE).then_some(Event::Talk(Talk { id, line, cast }))
+            }
+            14 => Some(Event::NoTalk(number(r)?)),
+            21 => {
+                let who = number(r)?;
+                let pack = number(r)?;
+                let how = [r.float(1000.0)?, r.float(1000.0)?];
+                let flags = r.byte().filter(|b| *b < 8)?;
+                let flags = [1, 2, 4].map(|bit| flags & bit != 0);
+                Some(Event::Blood(who, Blood { pack, how, flags }))
+            }
+            23 => {
+                let how = r.byte()?;
+                Some(Event::Glass(Glass {
+                    how,
+                    pane: spot(r)?,
+                    at: spot(r)?,
+                    push: [r.float(1e6)?, r.float(1e6)?, r.float(1e6)?],
+                }))
+            }
+            22 => {
+                let who = number(r)?;
+                let mut looks = [0; 5];
+                for level in &mut looks {
+                    *level = r.byte().filter(|l| *l <= 100)?;
+                }
+                Some(Event::Marked(who, looks))
+            }
+            20 => {
+                let train = Train {
+                    id: number(r)?,
+                    kind: number(r)?,
+                    place: spot(r)?,
+                    heading: r.float(7.0)?,
+                    speed: r.float(trains::FASTEST)?,
+                };
+                (train.kind != 0).then_some(Event::Train(train))
+            }
+            19 => Some(Event::Song(
+                number(r)?,
+                [r.float(LONGEST_SONG)?, r.float(LONGEST_SONG)?],
+            )),
+            17 => Some(Event::Words(number(r)?, number(r)?)),
+            18 => {
+                let moved = Moved {
+                    model: u64::from_le_bytes(r.take()?),
+                    from: spot(r)?,
+                    place: spot(r)?,
+                    turn: crate::wire::unpack_turn(u64::from_le_bytes(r.take()?)),
+                };
+                (moved.model != 0).then_some(Event::Moved(moved))
+            }
+            16 => {
+                let model = u64::from_le_bytes(r.take()?);
+                let place = spot(r)?;
+                let off = u64::from_le_bytes(r.take()?);
+                let broke = Broke { model, place, off };
+                (model != 0 && off != 0).then_some(Event::Broke(broke))
+            }
+            15 => {
+                let what = r.byte()?;
+                let flags = r.byte().filter(|f| *f < 4)?;
+                let change = Change {
+                    what,
+                    flags: [flags & 1 != 0, flags & 2 != 0],
+                    a: u64::from_le_bytes(r.take()?),
+                    b: u64::from_le_bytes(r.take()?),
+                    place: spot(r)?,
+                    round: r.float(1_000.0)?,
+                };
+                change.is_good().then_some(Event::Map(change))
+            }
+            12 => Some(Event::Music(u32::from_le_bytes(r.take()?))),
+            11 => {
+                let amounts = [i64::from_le_bytes(r.take()?), i64::from_le_bytes(r.take()?)];
+                let good = amounts.iter().all(|a| (0..crate::cash::MOST).contains(a));
+                good.then_some(Event::Cash(amounts))
+            }
+            10 => {
+                let door = u64::from_le_bytes(r.take()?);
+                let open = r.byte()? as i8;
+                (door != 0 && (-100..=100).contains(&open)).then_some(Event::Swing(door, open))
+            }
+            _ => None,
+        }
+    }
+}
+
+const SHOT_BYTES: usize = 32;
+/// Shots in one message.
+pub const MOST_SHOTS: usize = crate::wire::PART / SHOT_BYTES;
+
+pub fn pack_shots(shots: &[Shot]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in &shots[..shots.len().min(MOST_SHOTS)] {
+        out.extend(s.shooter.to_le_bytes());
+        out.extend(s.weapon.to_le_bytes());
+        floats(&mut out, &s.from);
+        floats(&mut out, &s.to);
+    }
+    out
+}
+
+pub fn read_shots(bytes: &[u8]) -> Option<Vec<Shot>> {
+    let mut r = Reader(bytes);
+    let mut shots = Vec::new();
+    while !r.0.is_empty() {
+        let [shooter, weapon] = r.words()?;
+        shots.push(Shot {
+            shooter,
+            weapon,
+            from: spot(&mut r)?,
+            to: spot(&mut r)?,
+        });
+        if shots.len() > MOST_SHOTS {
+            return None;
+        }
+    }
+    Some(shots)
+}
+
+/// Events wait here until the other side has them.
+#[derive(Default)]
+pub struct Outbox {
+    next: u32,
+    waiting: VecDeque<(u32, Vec<u8>)>,
+    /// The first that never went out.
+    fresh: u32,
+    sent: Option<Instant>,
+}
+
+/// More than this can't be waiting: nobody is listening.
+const MOST_WAITING: usize = 1024;
+const RESEND: Duration = Duration::from_millis(100);
+/// Events in one message, so that their number fits.
+const MOST_TOGETHER: usize = 64;
+
+impl Outbox {
+    /// False when there are too many already.
+    pub fn add(&mut self, event: &Event) -> bool {
+        if self.waiting.len() >= MOST_WAITING {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        event.pack(&mut bytes);
+        self.waiting.push_back((self.next, bytes));
+        self.next = self.next.wrapping_add(1);
+        true
+    }
+
+    /// The other side has all before `next`.
+    pub fn got(&mut self, next: u32) {
+        let first = self.next.wrapping_sub(self.waiting.len() as u32);
+        let done = next.wrapping_sub(first) as usize;
+        if done <= self.waiting.len() {
+            self.waiting.drain(..done);
+        }
+    }
+
+    /// Nobody is there. The numbers go on, so that the other side can tell old
+    /// events from new ones when they are back.
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+        self.fresh = self.next;
+    }
+
+    /// What is to be sent now: the number of the first event, how many, and
+    /// their bytes.
+    pub fn send(&mut self, now: Instant) -> Option<(u32, u8, Vec<u8>)> {
+        let first = self.waiting.front()?.0;
+        let news = self.fresh != self.next;
+        let late = self.sent.is_none_or(|t| now - t >= RESEND);
+        if !news && !late {
+            return None;
+        }
+        self.sent = Some(now);
+        self.fresh = self.next;
+        let (mut out, mut count) = (Vec::new(), 0);
+        for (_, bytes) in self.waiting.iter().take(MOST_TOGETHER) {
+            if out.len() + bytes.len() > crate::wire::PART {
+                break;
+            }
+            out.extend(bytes);
+            count += 1;
+        }
+        Some((first, count, out))
+    }
+}
+
+/// The other end of an `Outbox`.
+#[derive(Default)]
+pub struct Inbox {
+    next: u32,
+    list: Vec<Event>,
+}
+
+impl Inbox {
+    /// The number to answer with, `None` when the message is broken.
+    pub fn add(&mut self, first: u32, count: u8, bytes: &[u8]) -> Option<u32> {
+        let mut r = Reader(bytes);
+        let events: Vec<Event> = (0..count)
+            .map(|_| Event::read(&mut r))
+            .collect::<Option<_>>()?;
+        if !r.0.is_empty() {
+            return None;
+        }
+        // Behind the first: those between were given up by the sender.
+        let ahead = first.wrapping_sub(self.next) < 1 << 31;
+        let known = if ahead {
+            0
+        } else {
+            self.next.wrapping_sub(first)
+        };
+        if known <= u32::from(count) {
+            self.list.extend_from_slice(&events[known as usize..]);
+            self.next = first.wrapping_add(count.into());
+        }
+        Some(self.next)
+    }
+
+    pub fn take(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.list)
+    }
+}
+
+/// One of this game: where it is in memory, and the game's own number for it.
+pub type One = (usize, u32);
+
+/// Who is who in this frame, for hits that come at any time.
+#[derive(Clone, Default)]
+pub struct Front {
+    pub host: bool,
+    pub me: One,
+    /// The car we drive.
+    pub car: One,
+    pub friend: One,
+    pub friend_car: One,
+    /// Everybody the host decides about, with the host's number.
+    pub copies: HashMap<usize, u32>,
+    /// The same by this game's own numbers, cars too.
+    pub numbers: HashMap<u32, u32>,
+    /// The street is the host's now.
+    pub live: bool,
+}
+
+/// A hit on a pane of glass: where the pane is, what kind of hit the game says
+/// it was, where, and which way it went.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glass {
+    pub pane: [f32; 3],
+    pub how: u8,
+    pub at: [f32; 3],
+    pub push: [f32; 3],
+}
+
+impl Glass {
+    /// The same hit, seen in both games.
+    pub fn is_same(&self, other: &Glass) -> bool {
+        apart(self.pane, other.pane) < 0.1 && apart(self.at, other.at) < 0.3
+    }
+}
+
+/// One of the game's ready-made sets of wounds and stains, with the numbers it
+/// was asked for; 0 for all of it washed off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blood {
+    pub pack: u32,
+    pub how: [f32; 2],
+    pub flags: [bool; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verdict {
+    Pass,
+    Refuse,
+    /// Not here: the other side's game decides.
+    Tell {
+        victim: u32,
+        attacker: u32,
+    },
+}
+
+/// The game's number for no entity.
+pub const NONE: u32 = 0x1_FFFF;
+
+impl Front {
+    fn is(&self, one: One, number: u32) -> bool {
+        one.0 != 0 && one.1 == number
+    }
+
+    /// `blast`: something blew up near them just now.
+    pub fn judge(&self, victim: usize, attacker: u32, blast: bool) -> Verdict {
+        let nobody = attacker & NONE == NONE;
+        let by_me = !nobody && (self.is(self.me, attacker) || self.is(self.car, attacker));
+        let by_friend =
+            !nobody && (self.is(self.friend, attacker) || self.is(self.friend_car, attacker));
+        if victim != 0 && victim == self.friend.0 {
+            // The guest's game knows no better than the host's own word.
+            let told = self.host && !by_me && (blast || !nobody && !by_friend);
+            return match told {
+                true => Verdict::Tell {
+                    victim: YOURS,
+                    attacker: if nobody || by_friend {
+                        NOBODY
+                    } else {
+                        attacker
+                    },
+                },
+                false => Verdict::Refuse,
+            };
+        }
+        // The friend's explosions are real in the host's game, but the players
+        // do not hurt each other.
+        if by_friend && self.host && blast && victim != self.me.0 {
+            return Verdict::Pass;
+        }
+        // Bullets that are only shown: the real hit comes as a message.
+        if by_friend || self.numbers.contains_key(&attacker) {
+            return Verdict::Refuse;
+        }
+        match self.copies.get(&victim) {
+            Some(id) if by_me => Verdict::Tell {
+                victim: *id,
+                attacker: MINE,
+            },
+            Some(_) => Verdict::Refuse,
+            None => Verdict::Pass,
+        }
+    }
+}
+
+/// What was going on just now, to tell real damage to a car from what comes
+/// of moving copies about.
+#[derive(Default)]
+pub struct Causes {
+    shots: Vec<(Instant, [f32; 3], [f32; 3])>,
+    blasts: Vec<(Instant, [f32; 3])>,
+}
+
+const JUST_NOW: Duration = Duration::from_millis(1200);
+/// Metres from a car's middle to a bullet's way, and to an explosion.
+const PASSES: f32 = 5.0;
+const BLOWS: f32 = 25.0;
+
+/// From a place to the line between two others.
+fn from_line(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let way = [0, 1, 2].map(|i| b[i] - a[i]);
+    let long: f32 = way.iter().map(|v| v * v).sum();
+    let along: f32 = (0..3).map(|i| (p[i] - a[i]) * way[i]).sum();
+    let part = if long > 0.0 {
+        (along / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    apart(p, [0, 1, 2].map(|i| a[i] + way[i] * part))
+}
+
+impl Causes {
+    pub fn shot(&mut self, now: Instant, from: [f32; 3], to: [f32; 3]) {
+        self.shots.push((now, from, to));
+    }
+
+    pub fn blast(&mut self, now: Instant, place: [f32; 3]) {
+        self.blasts.push((now, place));
+    }
+
+    pub fn forget(&mut self, now: Instant) {
+        self.shots.retain(|s| now - s.0 < JUST_NOW);
+        self.blasts.retain(|b| now - b.0 < JUST_NOW);
+    }
+
+    pub fn near(&self, car: [f32; 3]) -> bool {
+        self.shots.iter().any(|s| from_line(car, s.1, s.2) < PASSES)
+            || self.blasts.iter().any(|b| apart(b.1, car) < BLOWS)
+    }
+}
+
+/// How cars are, looked at now and then: it takes a dozen calls for each.
+#[derive(Default)]
+pub struct Looks(HashMap<u32, (Instant, Hurt)>);
+
+impl Looks {
+    /// The last look at it, or a new one when that is older than `most`.
+    pub fn at(&mut self, car: u32, most: Duration, look: impl FnOnce() -> Hurt) -> Hurt {
+        match self.0.get(&car) {
+            Some((when, hurt)) if when.elapsed() < most => *hurt,
+            _ => {
+                let hurt = look();
+                self.0.insert(car, (Instant::now(), hurt));
+                hurt
+            }
+        }
+    }
+
+    pub fn last(&self, car: u32) -> Option<Hurt> {
+        self.0.get(&car).map(|l| l.1)
+    }
+
+    pub fn age(&self, car: u32) -> Duration {
+        self.0.get(&car).map_or(Duration::MAX, |l| l.0.elapsed())
+    }
+
+    pub fn keep(&mut self, cars: impl Fn(u32) -> bool) {
+        self.0.retain(|id, _| cars(*id));
+    }
+}
+
+/// Cars the other side moves, as they are damaged here.
+#[derive(Default)]
+pub struct Dents(HashMap<u32, Dent>);
+
+struct Dent {
+    told: Hurt,
+    /// At the last look; `None` right after it was changed.
+    own: Option<Hurt>,
+}
+
+/// What a look at one car leads to.
+#[derive(Debug, Default, PartialEq)]
+pub struct Mend {
+    pub set: Option<Hurt>,
+    pub tell: Option<Hurt>,
+}
+
+/// Parts that come back a little different from what was set.
+const ROUNDED: u8 = 2;
+
+impl Dents {
+    /// `ours`: something of this game may have done it.
+    pub fn look(&mut self, car: u32, told: Hurt, now: Hurt, ours: bool) -> Mend {
+        let dent = self.0.entry(car).or_insert(Dent {
+            told: now,
+            own: Some(now),
+        });
+        let news = std::mem::replace(&mut dent.told, told) != told;
+        let own = dent.own.replace(now).unwrap_or(now);
+        let loss = own.loss(&now);
+        let tell = loss.filter(|_| ours);
+        // Told of something new, or damage that nobody did.
+        let wrong = news || (loss.is_some() && tell.is_none());
+        let apart = (0..3).any(|i| told.parts[i].abs_diff(now.parts[i]) > ROUNDED)
+            || told.tyres != now.tyres
+            || told.windows != now.windows
+            || told.burning != now.burning
+            || told.wrecked && !now.wrecked;
+        // What was just told is not in their word yet.
+        let set = (wrong && apart).then(|| match &tell {
+            Some(loss) => told.after(loss),
+            None => told,
+        });
+        if set.is_some() {
+            dent.own = None;
+        }
+        Mend { set, tell }
+    }
+
+    pub fn keep(&mut self, cars: impl Fn(u32) -> bool) {
+        self.0.retain(|id, _| cars(*id));
+    }
+}

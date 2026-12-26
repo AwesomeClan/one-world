@@ -211,12 +211,12 @@ fn rotation(b: &Bone) -> [f32; 4] {
     [b[0], b[1], b[2], b[3]]
 }
 
-fn back([x, y, z, w]: [f32; 4]) -> [f32; 4] {
+pub(crate) fn back([x, y, z, w]: [f32; 4]) -> [f32; 4] {
     [-x, -y, -z, w]
 }
 
 /// The turn `b`, then `a`.
-fn times([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
+pub(crate) fn times([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
     [
         aw * bx + ax * bw + ay * bz - az * by,
         aw * by - ax * bz + ay * bw + az * bx,
@@ -233,6 +233,11 @@ pub struct Source {
     pub base_bones: usize,
 }
 
+/// Metres between two places.
+pub fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
 /// A position in metres. The last lane of the game's vector holds two signed
 /// 16-bit numbers of 32-metre squares for x and y.
 pub fn metres(v: [f32; 4]) -> [f32; 3] {
@@ -242,4 +247,133 @@ pub fn metres(v: [f32; 4]) -> [f32; 3] {
         v[1] + f32::from((cell >> 16) as i16) * 32.0,
         v[2],
     ]
+}
+
+/// How a bone stands to the next one up that has a matrix of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Joint {
+    pub turn: [f32; 4],
+    pub place: [f32; 3],
+}
+
+fn slot_of(slots: &[i16], bone: usize, len: usize) -> Option<usize> {
+    let slot = usize::try_from(*slots.get(bone)?).ok()?;
+    (slot < len).then_some(slot)
+}
+
+/// The first bone upwards from `bone` that `known` says yes to.
+fn above(bone: usize, parents: &[i16], known: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut up = bone;
+    for _ in 0..parents.len() {
+        let next = usize::try_from(*parents.get(up)?).ok()?;
+        if next == up {
+            return None;
+        }
+        up = next;
+        if known(up) {
+            return Some(up);
+        }
+    }
+    None
+}
+
+/// The body's bones without those of clothes, each as it stands to the one
+/// above. Little of that changes from moment to moment.
+pub fn joints(body: &Body) -> Vec<Option<Joint>> {
+    let at = |bone: usize| slot_of(body.slots, bone, body.pose.len()).map(|s| &body.pose[s]);
+    (0..body.base_bones)
+        .map(|bone| {
+            let own = at(bone)?;
+            let place = [own[4], own[5], own[6]];
+            let up = above(bone, body.parents, |b| {
+                b < body.base_bones && at(b).is_some()
+            });
+            let Some(up) = up.and_then(at) else {
+                return Some(Joint {
+                    turn: rotation(own),
+                    place,
+                });
+            };
+            let undo = back(rotation(up));
+            let away = [place[0] - up[4], place[1] - up[5], place[2] - up[6], 0.0];
+            let moved = times(times(undo, away), back(undo));
+            Some(Joint {
+                turn: times(undo, rotation(own)),
+                place: [moved[0], moved[1], moved[2]],
+            })
+        })
+        .collect()
+}
+
+/// The reverse of `joints`.
+pub fn assembled(joints: &[Option<Joint>], parents: &[i16]) -> Source {
+    let mut done: Vec<Option<Bone>> = vec![None; joints.len()];
+    let mut way = Vec::new();
+    for bone in 0..joints.len() {
+        let mut next = Some(bone).filter(|b| joints[*b].is_some());
+        while let Some(b) = next.filter(|b| done[*b].is_none() && way.len() <= joints.len()) {
+            way.push(b);
+            next = above(b, parents, |up| up < joints.len() && joints[up].is_some());
+        }
+        while let Some(b) = way.pop() {
+            let Some(joint) = joints[b] else { continue };
+            let up = above(b, parents, |up| up < joints.len() && joints[up].is_some())
+                .and_then(|up| done[up]);
+            let mut out: Bone = [0.0; FLOATS];
+            out[8..].fill(1.0);
+            let (turn, place) = match up {
+                Some(up) => {
+                    let turn = rotation(&up);
+                    let [x, y, z] = joint.place;
+                    let moved = times(times(turn, [x, y, z, 0.0]), back(turn));
+                    let place = [up[4] + moved[0], up[5] + moved[1], up[6] + moved[2]];
+                    (times(turn, joint.turn), place)
+                }
+                None => (joint.turn, joint.place),
+            };
+            out[..4].copy_from_slice(&turn);
+            out[4..7].copy_from_slice(&place);
+            done[b] = Some(out);
+        }
+    }
+    let mut pose = Vec::new();
+    let slots = done
+        .iter()
+        .map(|bone| match bone {
+            Some(bone) => {
+                pose.push(*bone);
+                (pose.len() - 1) as i16
+            }
+            None => -1,
+        })
+        .collect();
+    Source {
+        pose,
+        slots,
+        base_bones: joints.len(),
+    }
+}
+
+/// Where something that stands so to `whose` is.
+pub fn put_to(
+    whose: ([f32; 3], [f32; 4]),
+    place: [f32; 3],
+    turn: [f32; 4],
+) -> ([f32; 3], [f32; 4]) {
+    let [x, y, z] = place;
+    let away = times(times(whose.1, [x, y, z, 0.0]), back(whose.1));
+    let place = [0, 1, 2].map(|i| whose.0[i] + away[i]);
+    (place, times(whose.1, turn))
+}
+
+/// The reverse of `put_to`.
+pub fn seen_from(
+    whose: ([f32; 3], [f32; 4]),
+    place: [f32; 3],
+    turn: [f32; 4],
+) -> ([f32; 3], [f32; 4]) {
+    let undo = back(whose.1);
+    let [x, y, z] = [0, 1, 2].map(|i| place[i] - whose.0[i]);
+    let away = times(times(undo, [x, y, z, 0.0]), whose.1);
+    ([away[0], away[1], away[2]], times(undo, turn))
 }

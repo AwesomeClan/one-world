@@ -4,37 +4,68 @@
 //!
 //! F6 turns it on and off, F7 goes to the friend, F8 gets into their car.
 
+pub mod battle;
+pub mod broken;
 pub mod car;
+pub mod cash;
+pub mod crowd;
+pub mod doors;
+pub mod effect;
+pub mod fight;
 pub mod garage;
 pub mod hook;
 pub mod link;
+pub mod map;
+pub mod marks;
 pub mod playback;
+pub mod props;
 pub mod saves;
 pub mod seal;
 pub mod setup;
 pub mod skeleton;
+pub mod stand_in;
+pub mod story;
+pub mod street;
+pub mod talk;
+pub mod trains;
+pub mod wardrobe;
 pub mod wire;
+pub mod world;
 
 use car::{Car, Seat};
 use garage::{Garage, Someone, Work};
 use link::Link;
 use skeleton::{Body, Bone, Skeleton, Source};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use wire::Player;
+use street::{Scene, Street};
+use wardrobe::Wardrobe;
+use wire::{Clothes, Player, Thing};
+use world::{Act, Follow, World};
 
 /// Farther away the friend is not shown: nothing is loaded there.
 const IN_SIGHT: f32 = 150.0;
+/// Once the host's street is shown it stays up to here.
+const STREET_ENDS: f32 = 200.0;
+/// Up to here people move smoothly between two messages.
+const SMOOTH: f32 = 40.0;
 /// Moves from here on are another kind for the game.
+/// The longest the screen is black for the host's story.
+const DARKEST: Duration = Duration::from_secs(20);
 const FAR: f32 = 20.0;
 /// A player not drawn for this long is somewhere between two places.
 const FRESH: Duration = Duration::from_millis(500);
 /// How long a change of characters or a new body may take before asking again.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// Before the friend gets another body.
+const SURE: Duration = Duration::from_secs(1);
+/// The same while a change of characters is on its way.
+const CHANGING: Duration = Duration::from_secs(5);
 /// How far the clocks may be apart, in seconds of the game's day.
 const CLOCK_APART: u32 = 90;
 
@@ -52,6 +83,10 @@ struct Target {
     /// Where the last move put them.
     put: Option<([f32; 3], f32)>,
     pose: Source,
+    /// On their feet, with nothing of their own to do.
+    still: bool,
+    /// Made for the friend.
+    own: bool,
 }
 
 /// A pose in place of the game's.
@@ -59,6 +94,35 @@ struct Posed {
     skeleton: usize,
     own: Vec<Bone>,
     written: Vec<Bone>,
+}
+
+/// One of the host's people.
+#[derive(Default)]
+struct Passer {
+    joints: Option<Arc<crowd::Joints>>,
+    /// The body put together from those joints.
+    pose: Option<(Arc<crowd::Joints>, Source)>,
+    posed: Option<Posed>,
+}
+
+impl Passer {
+    /// Puts them into their pose for the picture; says whether it fits.
+    ///
+    /// # Safety
+    /// The skeleton is alive.
+    unsafe fn show(&mut self, skel: &Skeleton, at: usize) -> bool {
+        if let Some(joints) = &self.joints
+            && self
+                .pose
+                .as_ref()
+                .is_none_or(|p| !Arc::ptr_eq(&p.0, joints))
+        {
+            let parents = unsafe { skel.parents() };
+            self.pose = Some((joints.clone(), skeleton::assembled(joints, &parents)));
+        }
+        let pose = self.pose.as_ref().map(|p| &p.1);
+        unsafe { pose_as(skel, at, &mut self.posed, pose) == Some(true) }
+    }
 }
 
 /// Smallest things kept about a row of distances.
@@ -96,6 +160,11 @@ struct Counts {
     /// Frames in a car.
     seated: u32,
     posed: u32,
+    /// The same for the friend's car.
+    car_posed: u32,
+    /// The same for people of the street, and those without a pose.
+    passers: u32,
+    passers_not: u32,
     other_body: u32,
     errors: u32,
 }
@@ -104,21 +173,56 @@ struct Counts {
 struct State {
     /// The player's place, and when it was drawn.
     player: Option<([f32; 3], Instant)>,
-    /// The player went out for this frame.
-    sent: bool,
+    /// The player as drawn last, not sent yet: place, heading, pose.
+    drawn: Option<([f32; 3], f32, Source)>,
     played: u32,
     clock: u32,
     /// Our car and seat, for the friend.
     car: Option<Car>,
     seat: Option<Seat>,
+    /// Our car in memory, only to be recognised, and its parts when it was
+    /// drawn last.
+    ours: usize,
+    parts: Option<Source>,
+    /// The same for the friend's.
+    theirs: usize,
+    their_parts: Option<Source>,
+    clothes: Clothes,
     target: Option<Target>,
     posed: Option<Posed>,
+    car_posed: Option<Posed>,
+    /// The host's people here, by the number of their body.
+    street: HashMap<u32, Passer>,
+    /// The street is the host's.
+    street_live: bool,
     counts: Counts,
     asked_switch: Option<Instant>,
+    effect: effect::Effect,
+    stand_in: stand_in::StandIn,
+    follow: Follow,
+    /// The friend has a body of their own, not the other main character's.
+    apart: bool,
+    /// Since when there is nobody to change to.
+    no_one: Option<Instant>,
+    /// Since when it should be the other way round.
+    unlike: Option<Instant>,
+    /// The log says already that no change is possible.
+    no_change: bool,
     /// Since when both are there and a character is played.
     ready: Option<Instant>,
     asked_body: Option<Instant>,
     set_clock: Option<Instant>,
+    /// What the story does with the friend's body.
+    led: story::Led,
+    /// The friend's body has a part in a scene here, and how it was drawn.
+    actor: Option<u32>,
+    acted: Option<wire::Actor>,
+    /// Since when the host's story has our screen black, and whether that was
+    /// long enough.
+    dark: Option<(Instant, bool)>,
+    /// How the host's scene has us.
+    acts: Option<Source>,
+    acts_posed: Option<Posed>,
     /// Why the friend is not to be seen, for the log.
     hidden: &'static str,
 }
@@ -143,6 +247,11 @@ fn degrees_apart(a: f32, b: f32) -> f32 {
 }
 
 /// The id of an entity that is a person.
+unsafe fn car_id(entity: *const u8) -> Option<u32> {
+    let kind = unsafe { entity.add(0x30).read() };
+    (kind == 2).then(|| unsafe { entity.add(0x9C).cast::<u32>().read() })
+}
+
 unsafe fn person_id(entity: *const u8) -> Option<u32> {
     let (kind, id) = unsafe {
         (
@@ -165,7 +274,9 @@ unsafe fn heading_of(entity: *const u8) -> f32 {
 
 /// In place of the game's function: one entity, about to be drawn.
 unsafe extern "system" fn drawn(drawable: *const u8, flags: u8) {
-    if !drawable.is_null() && std::panic::catch_unwind(|| unsafe { look(drawable) }).is_err() {
+    if !drawable.is_null()
+        && std::panic::catch_unwind(|| hook::busy(|| unsafe { look(drawable) })).is_err()
+    {
         failed();
     }
     unsafe { hook::draw(drawable, flags) }
@@ -175,7 +286,7 @@ unsafe fn look(drawable: *const u8) {
     let on = ON.load(Ordering::Relaxed);
     let mut guard = state();
     let st = guard.get_or_insert_default();
-    if !on && st.posed.is_none() {
+    if !on && st.posed.is_none() && st.car_posed.is_none() && st.acts_posed.is_none() {
         return;
     }
     let at = unsafe { hook::skeleton(drawable) };
@@ -184,35 +295,64 @@ unsafe fn look(drawable: *const u8) {
     };
     // The skeleton points at the matrix inside its entity.
     let entity = unsafe { skel.parent.sub(0x40) };
+    if on && entity as usize == st.ours {
+        st.parts = Some(unsafe { source_of(&skel) });
+    }
+    let theirs = entity as usize == st.theirs;
+    if theirs
+        || st
+            .car_posed
+            .as_ref()
+            .is_some_and(|p| p.skeleton == at as usize)
+    {
+        let parts = st.their_parts.as_ref().filter(|_| on && theirs);
+        if unsafe { pose_as(&skel, at as usize, &mut st.car_posed, parts) } == Some(true) {
+            st.counts.car_posed += 1;
+        }
+        return;
+    }
+    if on && let Some(car) = unsafe { car_id(entity) }.and_then(|id| st.street.get_mut(&id)) {
+        if unsafe { car.show(&skel, at as usize) } {
+            st.counts.car_posed += 1;
+        }
+        return;
+    }
     let Some(id) = (unsafe { person_id(entity) }) else {
         return;
     };
     let place = unsafe { place_of(entity) };
     if unsafe { hook::is_player(id) } {
-        if on
-            && !std::mem::replace(&mut st.sent, true)
-            && let Some(link) = LINK.get()
-        {
-            link.send(Player {
-                place,
-                heading: unsafe { heading_of(entity) },
-                car: st.car,
-                seat: st.seat,
-                character: st.played,
-                clock: st.clock,
-                body: Source {
-                    pose: unsafe { skel.pose() },
-                    slots: unsafe { skel.slots() },
-                    base_bones: skel.base_bones,
-                },
-            });
+        if on && st.drawn.is_none() {
+            let heading = unsafe { heading_of(entity) };
+            st.drawn = Some((place, heading, unsafe { source_of(&skel) }));
         }
         st.player = Some((place, Instant::now()));
         // Someone who became the player keeps the game's pose.
         st.posed.take_if(|p| p.skeleton == at as usize);
+        let acts = st.acts.as_ref().filter(|_| on);
+        unsafe { pose_as(&skel, at as usize, &mut st.acts_posed, acts) };
         return;
     }
 
+    if on && st.actor == Some(id) {
+        // The scene moves them. A pose of the friend's may still be there.
+        unsafe { pose_as(&skel, at as usize, &mut st.posed, None) };
+        st.acted = Some(wire::Actor {
+            place,
+            heading: unsafe { heading_of(entity) },
+            lean: car::lean_of(&unsafe { hook::matrix(entity) }),
+            body: unsafe { source_of(&skel) },
+        });
+        return;
+    }
+    if let Some(passer) = st.street.get_mut(&id).filter(|_| on) {
+        if unsafe { passer.show(&skel, at as usize) } {
+            st.counts.passers += 1;
+        } else {
+            st.counts.passers_not += 1;
+        }
+        return;
+    }
     let target = st.target.as_ref().filter(|t| on && t.id == id);
     if let Some((put, turned)) = target.and_then(|t| t.put) {
         st.counts.drawn.add(flat(put, place));
@@ -220,19 +360,44 @@ unsafe fn look(drawable: *const u8) {
             .drawn_turned
             .add(degrees_apart(turned, unsafe { heading_of(entity) }));
     }
-    let posed = st.posed.take_if(|p| p.skeleton == at as usize);
-    if posed.is_none() && target.is_none() {
-        return;
+    let pose = target.map(|t| &t.pose);
+    match unsafe { pose_as(&skel, at as usize, &mut st.posed, pose) } {
+        Some(true) => st.counts.posed += 1,
+        Some(false) => st.counts.other_body += 1,
+        None => {}
+    }
+}
+
+/// # Safety
+/// The skeleton is alive.
+unsafe fn source_of(skel: &Skeleton) -> Source {
+    Source {
+        pose: unsafe { skel.pose() },
+        slots: unsafe { skel.slots() },
+        base_bones: skel.base_bones,
+    }
+}
+
+/// Puts something into another pose for the picture, or back into its own.
+/// Says whether the pose fits, if there is one.
+///
+/// # Safety
+/// The skeleton is alive.
+unsafe fn pose_as(
+    skel: &Skeleton,
+    at: usize,
+    posed: &mut Option<Posed>,
+    to: Option<&Source>,
+) -> Option<bool> {
+    let before = posed.take_if(|p| p.skeleton == at);
+    if before.is_none() && to.is_none() {
+        return None;
     }
     let now = unsafe { skel.pose() };
     // Still the last write: the game made no new pose, use the old one.
-    let own = match posed {
+    let own = match before {
         Some(p) if skeleton::same(&p.written, &now) => p.own,
         _ => now,
-    };
-    let Some(target) = target else {
-        unsafe { skel.write(&own) };
-        return;
     };
     let (slots, parents) = unsafe { (skel.slots(), skel.parents()) };
     let body = Body {
@@ -241,42 +406,42 @@ unsafe fn look(drawable: *const u8) {
         parents: &parents,
         base_bones: skel.base_bones,
     };
-    match skeleton::transfer(&body, &target.pose) {
-        Some(t) => {
-            unsafe { skel.write(&t.pose) };
-            st.counts.posed += 1;
-            st.posed = Some(Posed {
-                skeleton: at as usize,
-                own,
-                written: t.pose,
-            });
-        }
-        None => {
-            unsafe { skel.write(&own) };
-            st.counts.other_body += 1;
-        }
-    }
+    let Some(new) = to.and_then(|to| skeleton::transfer(&body, to)) else {
+        unsafe { skel.write(&own) };
+        return to.map(|_| false);
+    };
+    unsafe { skel.write(&new.pose) };
+    *posed = Some(Posed {
+        skeleton: at,
+        own,
+        written: new.pose,
+    });
+    Some(true)
 }
 
-/// The game opened its saves: from now on they stay as they are.
+/// The game may read its saves: from now on they stay as they are.
 static SAVES_OPEN: Mutex<bool> = Mutex::new(false);
 /// Nothing newer is on its way from the host.
 static SAVES_SETTLED: AtomicBool = AtomicBool::new(false);
 /// The longest the game's start is held for the host's save.
 const HOLD: Duration = Duration::from_secs(20);
 
-/// In place of the game's set-up of its saves.
-unsafe extern "system" fn before_saves() {
+/// Before the game's first scripts, long before a save can be loaded: waits for
+/// one that is on its way. After that the files stay as they are.
+fn hold_for_saves() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let start = Instant::now();
     while !SAVES_SETTLED.load(Ordering::Acquire) && start.elapsed() < HOLD {
         std::thread::sleep(Duration::from_millis(10));
     }
     *SAVES_OPEN.lock().unwrap_or_else(PoisonError::into_inner) = true;
     say(&format!(
-        "the game opens its saves, held for {:.1} s",
+        "the game runs its scripts, held for {:.1} s; saves stay as they are now",
         start.elapsed().as_secs_f32()
     ));
-    unsafe { hook::saves() }
 }
 
 /// How far joining by itself has come: 0 waits for both, 1 is on, 2 is done.
@@ -327,20 +492,21 @@ unsafe fn join() {
 
 /// In place of the game's step: its scripts, then ours, so ours is the last word.
 unsafe extern "system" fn after_scripts() {
+    hold_for_saves();
     unsafe { hook::scripts() };
     let own = || unsafe {
         join();
         orders();
     };
-    if std::panic::catch_unwind(own).is_err() {
+    if std::panic::catch_unwind(|| hook::busy(own)).is_err() {
         failed();
     }
     // Our lock is free again before any of the game's functions run: those may
     // draw someone at once.
-    match std::panic::catch_unwind(|| unsafe { next_steps() }) {
+    match std::panic::catch_unwind(|| hook::busy(|| unsafe { next_steps() })) {
         Ok(steps) => {
             for step in steps {
-                unsafe { step.run() };
+                hook::busy(|| unsafe { step.run() });
             }
         }
         Err(_) => failed(),
@@ -352,13 +518,37 @@ enum Step {
         person: *const u8,
         to: [f32; 3],
         heading: f32,
+        lean: Option<[f32; 4]>,
         far: bool,
     },
     Protect(hook::Handle, bool),
+    StandStill(hook::Handle),
+    OwnLife(hook::Handle),
+    /// Lives again, in case they died as the friend.
+    Revive(hook::Handle),
+    /// Hits, shots and damage, after everybody is where they belong.
+    Battle(battle::Scene),
+    /// The camera of the host's scene.
+    Film(Option<([f32; 3], [f32; 3], f32)>),
+    Dark(bool),
+    Peace,
     Car(Work),
     Bring(usize),
+    Body(stand_in::Make),
+    Sweep(hook::Handle, hook::Handle),
+    Sky([f32; 3], [f32; 3]),
+    Down,
+    StopEffect,
     Switch(u32),
     Clock(u32),
+    World(Act),
+    /// The host's street.
+    Street(Vec<crowd::ShownCar>, Vec<crowd::Shown>, Scene),
+    /// The friend's things.
+    Things(Vec<Thing>),
+    /// Clothes: us, and the friend's body, whether it was made for them, and
+    /// what they wear.
+    Dress(Option<Someone>, Option<(Someone, bool, Clothes)>),
 }
 
 impl Step {
@@ -371,16 +561,79 @@ impl Step {
                     person,
                     to,
                     heading,
+                    lean,
                     far,
-                } => hook::place(person, to, heading, far),
+                } => {
+                    hook::place(person, to, heading, far);
+                    if let Some(lean) = lean {
+                        hook::lay(person, to, lean);
+                    }
+                }
                 Step::Protect(who, on) => hook::protect(who, on),
+                Step::StandStill(who) => hook::stand_still(who),
+                Step::OwnLife(who) => {
+                    hook::own_life(who);
+                    hook::show_gun(who, true);
+                }
+                Step::Revive(who) => {
+                    let person = hook::person(who);
+                    if !person.is_null() && hook::dead(person) {
+                        hook::set_health(person, who, 255);
+                    }
+                }
+                Step::Battle(mut scene) => {
+                    scene.cars = their_cars();
+                    (scene.copies, scene.car_copies) = with_street(|s| {
+                        s.refresh();
+                        (s.copies(), s.car_copies())
+                    });
+                    if let Some(link) = LINK.get() {
+                        with_battle(|b| b.step(link, &scene));
+                    }
+                }
+                Step::Film(shot) => hook::film(shot),
+                Step::Dark(on) => hook::set_dark(on),
+                Step::Peace => with_battle(|b| b.stop(LINK.get())),
                 Step::Car(work) => work.run(),
                 Step::Bring(character) => hook::bring(character),
+                Step::Body(work) => work.run(),
+                Step::Sweep(from, to) => hook::sweep(from, to),
+                Step::Sky(from, to) => hook::sky(from, to),
+                Step::Down => hook::come_down(),
+                Step::StopEffect => hook::stop_effect(),
                 Step::Switch(name) => {
                     say(&format!("changing to {}", name_of(name)));
                     hook::switch(name);
                 }
                 Step::Clock(clock) => hook::set_clock(clock),
+                Step::World(act) => match act {
+                    Act::Weather(to) => hook::set_weather(to),
+                    Act::FreeWeather => hook::free_weather(),
+                    Act::Pace(pace) => hook::set_pace(pace),
+                    Act::Goal(words) => hook::show_goal(&words),
+                    Act::NoGoal => hook::hide_goal(),
+                    Act::Stars(to) => hook::set_stars(to),
+                },
+                Step::Street(cars, people, scene) => {
+                    let poses = with_street(|s| s.show(&cars, &people, &scene));
+                    let mut guard = state();
+                    let st = guard.get_or_insert_default();
+                    st.street
+                        .retain(|id, _| poses.iter().any(|(own, _)| own == id));
+                    for (own, joints) in poses {
+                        st.street.entry(own).or_default().joints = joints;
+                    }
+                }
+                Step::Things(things) => with_props(|p| p.show(&things)),
+                Step::Dress(me, friend) => {
+                    let friend = friend.as_ref().map(|(who, own, on)| (*who, *own, on));
+                    let clothes = WARDROBE
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert_default()
+                        .step(me, friend);
+                    state().get_or_insert_default().clothes = clothes;
+                }
             }
         }
     }
@@ -410,6 +663,55 @@ fn waited(since: &mut Option<Instant>) -> bool {
 
 /// Only the scripts step takes it, so the game may draw meanwhile.
 static GARAGE: Mutex<Option<Garage>> = Mutex::new(None);
+static WARDROBE: Mutex<Option<Wardrobe>> = Mutex::new(None);
+static PROPS: Mutex<Option<props::Props>> = Mutex::new(None);
+
+fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
+    let mut props = PROPS.lock().unwrap_or_else(PoisonError::into_inner);
+    act(props.get_or_insert_default())
+}
+
+static STREET: Mutex<Option<Street>> = Mutex::new(None);
+
+fn with_street<T>(act: impl FnOnce(&mut Street) -> T) -> T {
+    let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
+    act(street.get_or_insert_default())
+}
+
+static BATTLE: Mutex<Option<battle::Battle>> = Mutex::new(None);
+
+fn with_battle<T>(act: impl FnOnce(&mut battle::Battle) -> T) -> T {
+    let mut battle = BATTLE.lock().unwrap_or_else(PoisonError::into_inner);
+    act(battle.get_or_insert_default())
+}
+
+/// The cars of the two players in this game.
+fn their_cars() -> Vec<(u32, hook::Handle, *const u8)> {
+    let garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    garage.as_ref().map(Garage::cars).unwrap_or_default()
+}
+
+/// The host tells about everyone and every car around the two players.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn tell_street(
+    link: &Link,
+    me: Option<Someone>,
+    body: Option<Someone>,
+    cars: [usize; 2],
+    friend: &Player,
+) {
+    let mut spots = vec![friend.place];
+    spots.extend(me.map(|m| unsafe { place_of(m.person) }));
+    let not = [me, body].map(|p| p.map_or(std::ptr::null(), |p| p.person));
+    let mut garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let garage = garage.get_or_insert_default();
+    let told = with_street(|s| unsafe { s.tell(garage, not, cars, &spots) });
+    if let Some((cars, people)) = told {
+        link.send_street(cars, people);
+    }
+}
 
 unsafe fn share_cars(
     me: Option<Someone>,
@@ -418,10 +720,12 @@ unsafe fn share_cars(
 ) -> garage::Shared {
     let mut garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
     let host = HOST.load(Ordering::Relaxed);
+    let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
+    let street = street.get_or_insert_default();
     let shared = unsafe {
         garage
             .get_or_insert_default()
-            .step(host, me, body, friend, IN_SIGHT)
+            .step(host, me, body, friend, IN_SIGHT, street)
     };
     for line in &shared.news {
         say(&format!("cars: {line}"));
@@ -440,9 +744,231 @@ unsafe fn someone(person: *const u8) -> Option<Someone> {
     Some(Someone { person, id, handle })
 }
 
+/// The gun of somebody in the host's street, as a thing of its own. Another
+/// model is another thing.
+fn gun_of(who: &crowd::Shown) -> Option<Thing> {
+    let held = who.held?;
+    let whose = street::stance(who.place, who.heading, who.lean);
+    let (place, turn) = skeleton::put_to(whose, held.place, held.turn);
+    let model = (held.model ^ held.model >> 32) as u32;
+    Some(Thing {
+        id: (who.id.wrapping_mul(0x9E37_79B1) ^ model) | GUNS,
+        model: held.model,
+        place,
+        turn,
+    })
+}
+
+/// Set in the numbers of those; the friend counts their own things from 1.
+const GUNS: u32 = 1 << 31;
+
+/// Whose body the friend has: the other main character's while the story lets
+/// us have them, or else one of their own.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn body_of(
+    friend: Option<&Player>,
+    facts: &hook::Facts,
+    real: Option<Someone>,
+) -> (Option<Someone>, Vec<stand_in::Make>) {
+    let mut guard = state();
+    let st = guard.get_or_insert_default();
+    let here = st.player.filter(|p| p.1.elapsed() < FRESH).map(|p| p.0);
+    let friend = friend.filter(|_| hook::other_than(facts.played).is_some());
+    let other = friend.is_some_and(|f| f.character != facts.played);
+    let apart = friend.is_some() && !(other && facts.available);
+    if apart == st.apart || friend.is_none() {
+        st.unlike = None;
+    } else {
+        // A moment, since the story changes its mind; longer while somebody is
+        // about to become the other one.
+        let wait = if apart && facts.available {
+            CHANGING
+        } else {
+            SURE
+        };
+        if st.unlike.get_or_insert_with(Instant::now).elapsed() >= wait {
+            st.apart = apart;
+            st.unlike = None;
+        }
+    }
+    let wanted = friend
+        .filter(|f| st.apart && here.is_some_and(|h| flat(f.place, h) <= IN_SIGHT))
+        .map(|f| (f.character, f.place));
+    let (own, work) = unsafe { st.stand_in.step(wanted) };
+    let body = if st.apart {
+        unsafe { someone(own) }
+    } else {
+        // One the story has just taken back is not picked up anew.
+        let keep = |b: &Someone| st.target.as_ref().is_some_and(|t| t.id == b.id);
+        real.filter(|b| other && (facts.available || keep(b)))
+    };
+    (body, work)
+}
+
+/// Makes us the other main character, with the game's own effect.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn change(
+    st: &mut State,
+    other: u32,
+    me: Option<Someone>,
+    real: Option<Someone>,
+    facts: &hook::Facts,
+) -> Option<Step> {
+    let (Some(me), Some(real)) = (me, real) else {
+        // Nobody to go to yet: they are brought in, and if that does not
+        // help, it goes without the effect.
+        if facts.character != 0 && st.no_one.get_or_insert_with(Instant::now).elapsed() < CHANGING {
+            return waited(&mut st.asked_body).then_some(Step::Bring(facts.character));
+        }
+        st.no_one = None;
+        return waited(&mut st.asked_switch).then_some(Step::Switch(other));
+    };
+    st.no_one = None;
+    if !waited(&mut st.asked_switch) {
+        return None;
+    }
+    let [from, to] = [me, real].map(|p| unsafe { place_of(p.person) });
+    let near = unsafe { hook::near_for_effect(from, to) };
+    st.effect.begin(other, near, Instant::now());
+    Some(if near {
+        Step::Sweep(me.handle, real.handle)
+    } else {
+        Step::Sky(from, to)
+    })
+}
+
+/// The host's scripts moved the friend's body: they are told, and until they
+/// follow, `friend` is as the story wants them.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn lead(friend: Option<&mut Player>, us: Option<&story::Us>, real: Option<Someone>) {
+    let told = hook::take_story();
+    let (Some(friend), Some(link)) = (friend, LINK.get()) else {
+        hook::set_partner(0, 0);
+        state().get_or_insert_default().led = story::Led::default();
+        return;
+    };
+    let now = Instant::now();
+    let orders: Vec<story::Order> = told
+        .into_iter()
+        .filter_map(|told| {
+            Some(match told {
+                hook::Told::Sit(car, seat) => {
+                    let car = car as *const u8;
+                    let garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+                    let known = garage.as_ref().and_then(|g| g.id_of(car));
+                    story::Order::Sit(known.or_else(|| unsafe { hook::number(car) })?, seat)
+                }
+                hook::Told::Go {
+                    car,
+                    place,
+                    heading,
+                } => story::Order::Go {
+                    car,
+                    place,
+                    heading,
+                },
+                hook::Told::Health(to) => story::Order::Health(to),
+                hook::Told::Failed => story::Order::Failed,
+                hook::Told::Over => story::Order::Over,
+            })
+        })
+        .collect();
+    let body = real.map(|r| unsafe { place_of(r.person) });
+    let mut guard = state();
+    let st = guard.get_or_insert_default();
+    for order in orders {
+        let event = st.led.hear(order, friend, now);
+        if event.is_some() || matches!(order, story::Order::Failed | story::Order::Over) {
+            say(&format!("the story: {order:?}"));
+        }
+        event.iter().for_each(|e| link.tell(e));
+    }
+    if let Some(event) = us.and_then(|us| st.led.bring(us, friend, now)) {
+        say("the story went on somewhere else, the friend is brought along");
+        link.tell(&event);
+    }
+    st.led.bend(friend, body, now);
+    // Listened to from now on. The friend's own body is nothing scripts know.
+    let person = real.filter(|_| !st.apart).map_or(0, |r| r.person as usize);
+    hook::set_partner(person, st.theirs);
+}
+
+/// Gives a body back to the game.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn release(target: &Target) -> Vec<Step> {
+    let mut steps = vec![Step::Protect(target.handle, false)];
+    // Whoever is played now is moved by their player.
+    if !target.own && !unsafe { hook::is_player(target.id) } {
+        steps.push(Step::Revive(target.handle));
+        steps.push(Step::OwnLife(target.handle));
+    }
+    steps
+}
+
+/// Follows the host's black screen, but not for ever.
+fn darken(ours: &mut Option<(Instant, bool)>, wanted: bool) -> Option<Step> {
+    match (&mut *ours, wanted) {
+        (None, true) => {
+            *ours = Some((Instant::now(), false));
+            Some(Step::Dark(true))
+        }
+        (Some((since, over)), true) if !*over && since.elapsed() >= DARKEST => {
+            *over = true;
+            Some(Step::Dark(false))
+        }
+        (Some((_, over)), false) => {
+            let over = *over;
+            *ours = None;
+            (!over).then_some(Step::Dark(false))
+        }
+        _ => None,
+    }
+}
+
+/// Makes this world like the host's, or gives it back to this game.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn follow(host: Option<&World>, me: Option<Someone>) -> Vec<Step> {
+    if host.is_none() && state().get_or_insert_default().follow.is_idle() {
+        return Vec::new();
+    }
+    let here = unsafe { hook::world([me, None]) };
+    let mut guard = state();
+    let acts = guard.get_or_insert_default().follow.step(host, &here);
+    acts.into_iter().map(Step::World).collect()
+}
+
 unsafe fn next_steps() -> Vec<Step> {
     let mut steps = Vec::new();
+    let busy = state().get_or_insert_default().effect.busy();
+    if busy {
+        // Also when it was turned off: the camera has to come back.
+        let view = unsafe { hook::effect() };
+        let mut st = state();
+        let acts = st.get_or_insert_default().effect.step(view, Instant::now());
+        steps.extend(acts.into_iter().map(|act| match act {
+            effect::Act::Change(name) => Step::Switch(name),
+            effect::Act::Down => Step::Down,
+            effect::Act::Stop => Step::StopEffect,
+        }));
+    }
     if !ON.load(Ordering::Relaxed) {
+        hook::hold_missions(false);
+        hook::set_partner(0, 0);
+        hook::take_story();
+        state().get_or_insert_default().led = story::Led::default();
+        steps.push(Step::Peace);
+        steps.push(Step::Film(None));
+        steps.extend(darken(&mut state().get_or_insert_default().dark, false));
         let left = GARAGE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -456,44 +982,250 @@ unsafe fn next_steps() -> Vec<Step> {
             steps.extend(cars.work.into_iter().map(Step::Car));
         }
         let before = state().get_or_insert_default().target.take();
-        steps.extend(before.map(|t| Step::Protect(t.handle, false)));
+        steps.extend(before.into_iter().flat_map(|t| unsafe { release(&t) }));
+        if with_street(|s| !s.is_empty()) {
+            let facts = unsafe { hook::facts() };
+            let [me, body] = [facts.me, facts.person].map(|p| unsafe { someone(p as _) });
+            let scene = Scene {
+                here: None,
+                me,
+                body,
+                other: std::ptr::null(),
+                cars: their_cars(),
+                live: false,
+            };
+            steps.push(Step::Street(Vec::new(), Vec::new(), scene));
+        }
+        let (_, work) = unsafe { state().get_or_insert_default().stand_in.step(None) };
+        steps.extend(work.into_iter().map(Step::Body));
+        steps.extend(unsafe { follow(None, someone(hook::facts().me as *const u8)) });
+        let mut guard = state();
+        let st = guard.get_or_insert_default();
+        (st.ours, st.theirs, st.drawn) = (0, 0, None);
+        (st.parts, st.their_parts) = (None, None);
+        (st.actor, st.acted, st.acts) = (None, None, None);
+        st.street_live = false;
+        let dressed = WARDROBE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|w| !w.is_idle());
+        if dressed {
+            steps.push(Step::Dress(None, None));
+        }
+        if with_props(|p| !p.is_idle()) {
+            steps.push(Step::Things(Vec::new()));
+        }
         return steps;
     }
     let facts = unsafe { hook::facts() };
-    let friend = LINK.get().and_then(Link::friend);
-    let person = facts.person as *const u8;
-    let id = if person.is_null() {
-        None
-    } else {
-        unsafe { person_id(person) }
-    };
-    let handle = id.map(|_| unsafe { hook::handle(person) });
+    let mut friend = LINK.get().and_then(Link::friend);
     let me = unsafe { someone(facts.me as *const u8) };
-    // The body of the one the friend plays, not of someone else.
-    let fits = |f: &&Player| hook::other_than(facts.played) == Some(f.character);
-    let body = unsafe { someone(person) }
-        .filter(|b| friend.as_ref().is_some_and(|f| fits(&f)) && !unsafe { hook::is_player(b.id) });
+    let real =
+        unsafe { someone(facts.person as *const u8) }.filter(|b| !unsafe { hook::is_player(b.id) });
+    let host = HOST.load(Ordering::Relaxed);
+    let mission = host && unsafe { hook::mission_runs() };
+    let us = me.map(|m| unsafe {
+        story::Us {
+            place: place_of(m.person),
+            heading: heading_of(m.person),
+            character: facts.played,
+            mission,
+        }
+    });
+    if host {
+        unsafe { lead(friend.as_mut(), us.as_ref(), real) };
+    }
+    let (body, work) = unsafe { body_of(friend.as_ref(), &facts, real) };
+    steps.extend(work.into_iter().map(Step::Body));
     let cars = unsafe { share_cars(me, body, friend.as_ref()) };
     steps.extend(cars.work.into_iter().map(Step::Car));
 
+    let mut told: Vec<_> = friend
+        .iter()
+        .filter_map(|f| f.car.map(|c| (c.id, c.hurt, c.lamps)))
+        .collect();
+    // A scene of the story: the host tells what it shows, and lets it have the
+    // friend's body; the guest sees it and stands where it has them.
+    let actors = [me, real].map(|a| a.map(|a| a.handle));
+    let filmed = (host && friend.is_some())
+        .then(|| unsafe { hook::filmed(actors) })
+        .flatten();
+    let mut props = match filmed {
+        Some((place, ..)) => unsafe { hook::scene_things(place) },
+        None => Vec::new(),
+    };
+    // What the host's people throw is the host's too.
+    props.extend(match me {
+        Some(_) if host => unsafe { hook::flying(None) },
+        Some(me) => unsafe { hook::flying(Some(me.person)) },
+        None => Vec::new(),
+    });
+    let things = with_props(|p| unsafe { p.ours(me, props) });
+    let mut world = host.then(|| unsafe { hook::world([me, real]) });
+    if let (Some(world), Some(us), Some(friend)) = (&mut world, &us, &friend) {
+        let goal = std::mem::take(&mut world.goal);
+        let mut guard = state();
+        let led = &mut guard.get_or_insert_default().led;
+        world.goal = led.goal(goal, us, name_of(us.character), friend.place);
+    }
+    let mut guns = Vec::new();
+    hook::hold_missions(!host && friend.is_some());
+    if !host {
+        let theirs = friend.as_ref().and_then(|f| f.world.as_ref());
+        steps.extend(unsafe { follow(theirs, me) });
+        let live = state().get_or_insert_default().street_live;
+        let here = me.map(|m| unsafe { place_of(m.person) });
+        let most = if live { STREET_ENDS } else { IN_SIGHT };
+        let near = |place, most| here.is_some_and(|h| flat(place, h) <= most);
+        let street = friend
+            .as_ref()
+            .filter(|f| near(f.place, most))
+            .and_then(|_| LINK.get()?.street(|place| near(place, SMOOTH)));
+        state().get_or_insert_default().street_live = street.is_some();
+        if street.is_some() || with_street(|s| !s.is_empty()) {
+            let live = street.is_some();
+            let (shown_cars, people) = street.unwrap_or_default();
+            told.extend(
+                shown_cars
+                    .iter()
+                    .map(|c| (c.car.id, c.car.hurt, c.car.lamps)),
+            );
+            guns = people.iter().filter_map(gun_of).collect();
+            let scene = Scene {
+                here,
+                me,
+                body,
+                other: facts.person as *const u8,
+                cars: their_cars(),
+                live,
+            };
+            steps.push(Step::Street(shown_cars, people, scene));
+        }
+    } else if let (Some(friend), Some(link)) = (&friend, LINK.get()) {
+        unsafe { tell_street(link, me, body, [cars.ours, cars.theirs], friend) };
+    }
+
+    let black = (filmed.is_some() || mission) && unsafe { hook::dark() };
+    let actor = real.filter(|r| {
+        filmed.is_some() && unsafe { hook::in_scene(r.handle) && hook::seat_of(r.person) < -1 }
+    });
+    let shot = friend
+        .as_ref()
+        .and_then(|f| f.shot.clone())
+        .filter(|_| !host);
+    if shot.is_some() || hook::films() {
+        let seen = shot.as_ref().map(|s| (s.place, s.turn, s.wide));
+        steps.push(Step::Film(seen));
+    }
+    let acts = shot.and_then(|s| s.you);
+    if let (Some(you), Some(me)) = (&acts, me) {
+        let from = unsafe { place_of(me.person) };
+        if cars.seat.is_some() {
+            steps.push(Step::Car(Work::GetOut(me.person)));
+        } else {
+            steps.push(Step::Move {
+                person: me.person,
+                to: you.place,
+                heading: you.heading,
+                lean: you.lean,
+                far: flat(from, you.place) >= FAR || (from[2] - you.place[2]).abs() >= FAR,
+            });
+        }
+    }
+
     let mut guard = state();
     let st = guard.get_or_insert_default();
-    st.sent = false;
+    let dark = !host && friend.as_ref().is_some_and(|f| f.dark);
+    steps.extend(darken(&mut st.dark, dark));
+    let actor = actor.filter(|_| !st.apart);
+    if st.actor != actor.map(|a| a.id) {
+        st.actor = actor.map(|a| a.id);
+        st.acted = None;
+    }
+    st.acts = acts.map(|a| a.body);
+    let you = st.acted.clone();
+    let shot = filmed.map(|(place, turn, wide)| wire::Film {
+        place,
+        turn,
+        wide,
+        you,
+    });
     st.played = facts.played;
     st.clock = facts.clock;
     (st.car, st.seat) = (cars.car, cars.seat);
+    if std::mem::replace(&mut st.ours, cars.ours) != cars.ours {
+        st.parts = None;
+    }
+    st.theirs = cars.theirs;
+    st.their_parts = friend.as_ref().and_then(|f| f.parts.clone());
+    let theirs = friend
+        .as_ref()
+        .map(|f| f.things.clone())
+        .unwrap_or_default();
+    // Here and not when drawn: the car, the things and the pose are all from
+    // the end of the last frame.
+    if let Some((place, heading, body)) = st.drawn.take()
+        && let Some(link) = LINK.get()
+    {
+        let (lean, health, burning) = me.map_or((None, 255, false), |m| unsafe {
+            let lean = car::lean_of(&hook::matrix(m.person));
+            let lean = lean.filter(|_| st.seat.is_none());
+            (lean, hook::health(m.person), hook::burning(m.handle))
+        });
+        link.send(Player {
+            place,
+            heading,
+            lean,
+            health,
+            burning,
+            car: st.car,
+            seat: st.seat,
+            character: st.played,
+            clock: st.clock,
+            body,
+            parts: st.parts.clone().filter(|_| st.car.is_some()),
+            clothes: st.clothes.clone(),
+            things,
+            world,
+            shot,
+            dark: black,
+        });
+    }
     st.counts.steps += 1;
+    let mut fight = battle::Scene {
+        things: with_props(|p| unsafe { p.all() }),
+        host,
+        live: st.street_live,
+        me,
+        body: None,
+        friend: friend.as_ref().map(|f| (f.place, f.health)),
+        burning: friend.as_ref().is_some_and(|f| f.burning),
+        ours: st.car.map(|c| c.id),
+        theirs: friend.as_ref().and_then(|f| f.car).map(|c| c.id),
+        cars: Vec::new(),
+        copies: Vec::new(),
+        car_copies: Vec::new(),
+        told,
+    };
 
     if let Some(friend) = &friend
         && !HOST.load(Ordering::Relaxed)
     {
         // The host has our character: ours is the other one now.
         if friend.character == facts.played
-            && facts.available
-            && let Some(other) = hook::other_than(facts.played)
-            && waited(&mut st.asked_switch)
+            && !facts.available
+            && !std::mem::replace(&mut st.no_change, true)
         {
-            steps.push(Step::Switch(other));
+            say("the story does not let you change characters now, you stay who you are");
+        }
+        st.no_change &= friend.character == facts.played;
+        if friend.character == facts.played
+            && facts.available
+            && !st.effect.busy()
+            && let Some(other) = hook::other_than(facts.played)
+        {
+            steps.extend(unsafe { change(st, other, me, real, &facts) });
         }
         if clock_apart(friend.clock, facts.clock) > CLOCK_APART && waited(&mut st.set_clock) {
             steps.push(Step::Clock(friend.clock));
@@ -501,19 +1233,24 @@ unsafe fn next_steps() -> Vec<Step> {
     }
 
     let here = st.player.filter(|p| p.1.elapsed() < FRESH).map(|p| p.0);
+    // They keep their clothes in a scene.
+    let acting = actor.zip(friend.as_ref().map(|f| f.clothes.clone()));
     let shown = match (friend, here) {
         (None, _) => Err("nothing comes from the friend"),
         (_, None) => Err("you are not in the world"),
-        (Some(f), _) if hook::other_than(facts.played) != Some(f.character) => {
-            Err("you both play the same character")
+        _ if acting.is_some() => Err("a scene of the story has the friend's body"),
+        _ if hook::other_than(facts.played).is_none() => {
+            Err("you play neither Jason nor Lucia right now")
         }
         (Some(f), Some(here)) if flat(f.place, here) > IN_SIGHT => {
             Err("the friend is far away, F7 goes there")
         }
-        (Some(f), _) => match (id, handle) {
-            (Some(id), Some(handle)) if !unsafe { hook::is_player(id) } => Ok((f, id, handle)),
+        (Some(f), _) => match body {
+            Some(body) => Ok((f, body)),
+            _ if f.character == facts.played && !st.apart => Err("you are changing characters"),
             _ => {
-                if facts.character != 0 && waited(&mut st.asked_body) {
+                let real = !st.apart && facts.available;
+                if real && facts.character != 0 && waited(&mut st.asked_body) {
                     steps.push(Step::Bring(facts.character));
                 }
                 Err("the game has no body for the friend yet")
@@ -524,16 +1261,36 @@ unsafe fn next_steps() -> Vec<Step> {
     let before = st.target.take();
     let same = shown
         .as_ref()
-        .is_ok_and(|s| before.as_ref().is_some_and(|t| t.id == s.1));
+        .is_ok_and(|s| before.as_ref().is_some_and(|t| t.id == s.1.id));
     if let Some(t) = before.as_ref().filter(|_| !same) {
-        steps.push(Step::Protect(t.handle, false));
+        // Not left behind at the wheel of the friend's car.
+        if let Some(real) = real.filter(|r| r.id == t.id && !t.still) {
+            steps.push(Step::Car(Work::GetOut(real.person)));
+        }
+        steps.extend(unsafe { release(t) });
     }
+    // Also those of a friend who is not shown: a dropped thing stays.
+    let near = |t: &&Thing| here.is_some_and(|h| flat(t.place, h) <= IN_SIGHT);
+    let things = theirs.iter().chain(&guns).filter(near).copied().collect();
+    steps.push(Step::Things(things));
+    let dressed = shown
+        .as_ref()
+        .ok()
+        .map(|(friend, body)| (*body, st.apart, friend.clothes.clone()))
+        .or(acting.map(|(body, clothes)| (body, false, clothes)));
+    steps.push(Step::Dress(me, dressed));
     match shown {
         Err(why) => st.hidden = why,
-        Ok((friend, id, handle)) => {
+        Ok((friend, Someone { person, id, handle })) => {
             st.hidden = "";
+            fight.body = Some((Someone { person, id, handle }, st.apart));
             if !same {
                 steps.push(Step::Protect(handle, true));
+            }
+            // Again after a car: getting out ended it.
+            let still = !cars.seated;
+            if still && !before.as_ref().is_some_and(|t| same && t.still) {
+                steps.push(Step::StandStill(handle));
             }
             if let Some((put, _)) = before.filter(|_| same).and_then(|t| t.put) {
                 st.counts.stride.add(flat(put, friend.place));
@@ -548,6 +1305,7 @@ unsafe fn next_steps() -> Vec<Step> {
                     person,
                     to: friend.place,
                     heading: friend.heading,
+                    lean: friend.lean,
                     far: flat(from, friend.place) >= FAR
                         || (from[2] - friend.place[2]).abs() >= FAR,
                 });
@@ -557,9 +1315,12 @@ unsafe fn next_steps() -> Vec<Step> {
                 handle,
                 put: (!cars.seated).then_some((friend.place, friend.heading)),
                 pose: friend.body,
+                still,
+                own: st.apart,
             });
         }
     }
+    steps.push(Step::Battle(fight));
     steps
 }
 
@@ -600,6 +1361,15 @@ pub fn read_order(line: &str) -> Option<Order> {
 }
 
 static ORDERS: Mutex<Vec<Order>> = Mutex::new(Vec::new());
+
+/// Takes us to a place that may have to be loaded.
+fn travel(to: [f32; 3]) {
+    ORDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Order::Go(to));
+}
+
 /// Since when the player is on the way to another place.
 static TRAVEL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -686,6 +1456,11 @@ fn say(line: &str) {
     static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
     let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
     if log.is_none() {
+        // The one from before stays: after a crash it says where.
+        let _ = std::fs::rename(
+            beside_dll("one-world.log"),
+            beside_dll("one-world-before.log"),
+        );
         *log = std::fs::File::create(beside_dll("one-world.log")).ok();
     }
     if let Some(file) = log.as_mut() {
@@ -711,7 +1486,12 @@ fn report(link: &Link, since: Duration) {
     } else {
         "NOT connected"
     };
-    say(&format!("{connected}, you play {}", name_of(played)));
+    let friend = link.friend().map(|f| name_of(f.character));
+    say(&format!(
+        "{connected}, you play {}, the friend {}",
+        name_of(played),
+        friend.unwrap_or("is not in the game")
+    ));
     if !hidden.is_empty() {
         say(&format!("  friend not shown: {hidden}"));
     }
@@ -726,12 +1506,43 @@ fn report(link: &Link, since: Duration) {
         ));
         say(&format!("  step per frame, m: {}", c.stride));
         say(&format!(
-            "  in the friend's pose {}, body does not fit {}",
-            c.posed, c.other_body
+            "  in the friend's pose {}, body does not fit {}, their car's parts {}",
+            c.posed, c.other_body, c.car_posed
+        ));
+    }
+    let (people, cars, removed) = with_street(|s| {
+        let (people, cars) = s.count();
+        (people, cars, std::mem::take(&mut s.removed))
+    });
+    if people + cars > 0 || removed > 0 {
+        say(&format!(
+            "  the host's street: {people} people, {cars} cars, {} times in their pose, {} not; {removed} of this game's own taken away",
+            c.passers, c.passers_not
+        ));
+    }
+    let fights = with_battle(|b| std::mem::take(&mut b.counts));
+    let all = [fights.hits, fights.shots, fights.blasts, fights.losses];
+    if all.iter().flatten().any(|n| *n > 0) {
+        let [hits, shots, blasts, losses] = all.map(|[out, back]| format!("{out} and {back}"));
+        say(&format!(
+            "  told and heard: hits {hits}, shots {shots}, explosions {blasts}, damaged cars {losses}"
+        ));
+    }
+    let refused = hook::refusals();
+    if refused > 0 {
+        say(&format!(
+            "  this game wanted to start a mission or event {refused} times, held back"
         ));
     }
     let n = link.counts();
     let per_second = |v: f32| v / since.as_secs_f32();
+    let streets = n.streets.swap(0, Ordering::Relaxed);
+    if streets > 0 {
+        say(&format!(
+            "  street messages a second: {:.0}",
+            per_second(streets as f32)
+        ));
+    }
     let (delay, guessed) = {
         let mut p = link.playback();
         (p.delay(), std::mem::take(&mut p.guessed))
@@ -749,6 +1560,10 @@ fn report(link: &Link, since: Duration) {
         "  there and back {} ms, shown {delay:.0} ms after arrival, guessed {guessed} frames",
         n.round_trip.load(Ordering::Relaxed) / 1000,
     ));
+    let lost = n.lost_events.load(Ordering::Relaxed);
+    if lost > 0 {
+        say(&format!("  hits and damage that never went out: {lost}"));
+    }
     let other = n.other_version.load(Ordering::Relaxed);
     if other != 0 {
         say(&format!(
@@ -894,7 +1709,11 @@ fn game_in_front() -> bool {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
-    say("one world 0.4.0, waiting for the game");
+    say(concat!(
+        "one world ",
+        env!("CARGO_PKG_VERSION"),
+        ", waiting for the game"
+    ));
     // Orders from an earlier start don't count.
     let mut file = std::fs::metadata(beside_dll("one-world.txt"))
         .and_then(|m| m.modified())
@@ -916,7 +1735,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         std::thread::sleep(Duration::from_millis(200));
     }
     // First, so that the game's start can wait for the host's save.
-    if let Err(e) = hook::install(base, drawn, after_scripts, before_saves) {
+    if let Err(e) = hook::install(base, drawn, after_scripts) {
         SAVES_SETTLED.store(true, Ordering::Release);
         say(&format!("not started: {e}"));
         return 0;
