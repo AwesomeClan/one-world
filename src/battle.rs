@@ -187,6 +187,7 @@ impl Battle {
             self.copies.clear();
             self.their_doors.clear();
             self.their_trains.clear();
+            self.obey.let_go();
             self.said
                 .stop()
                 .into_iter()
@@ -664,7 +665,9 @@ impl Battle {
                         unsafe { hook::explode(None, &blast, 0.0) };
                     }
                 }
-                Event::Sit(..) | Event::Go { .. } if !scene.host => self.obey.hear(&event),
+                Event::Sit(..) | Event::Go { .. } | Event::Flag(..) if !scene.host => {
+                    self.obey.hear(&event)
+                }
                 Event::Health(to) => {
                     if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null())
                         && !unsafe { hook::dead(me) }
@@ -672,7 +675,7 @@ impl Battle {
                         unsafe { hook::set_health(me, us.handle, to) };
                     }
                 }
-                Event::Sit(..) | Event::Go { .. } => {}
+                Event::Sit(..) | Event::Go { .. } | Event::Flag(..) => {}
                 Event::Burn => {
                     if let Some(us) = scene.me.filter(|_| !scene.host && !me.is_null()) {
                         unsafe { hook::set_burning(us.handle, true) };

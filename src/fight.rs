@@ -159,6 +159,9 @@ pub enum Event {
     Map(Change),
     /// Somebody said something, outside of conversations.
     Words(u32, u32),
+    /// Something the host's mission sets for both main characters; without a
+    /// value it is over.
+    Flag(u16, Option<bool>),
     /// A junction of the host's, and what its traffic lights do.
     Light(Light),
     /// What a station of the host's plays.
@@ -232,6 +235,11 @@ impl Event {
                 out.push(2);
                 out.extend(car.to_le_bytes());
                 out.extend(loss.pack());
+            }
+            Event::Flag(which, on) => {
+                out.push(25);
+                out.extend(which.to_le_bytes());
+                out.push(on.map_or(2, u8::from));
             }
             Event::Sit(car, seat) => {
                 out.push(3);
@@ -510,6 +518,16 @@ impl Event {
                     speed: r.float(trains::FASTEST)?,
                 };
                 (train.kind != 0).then_some(Event::Train(train))
+            }
+            25 => {
+                let which = u16::from_le_bytes(r.take()?);
+                let on = match r.byte()? {
+                    0 => Some(false),
+                    1 => Some(true),
+                    2 => None,
+                    _ => return None,
+                };
+                (which < crate::hook::FLAGS).then_some(Event::Flag(which, on))
             }
             24 => {
                 let [node, round, at] = [number(r)?, number(r)?, number(r)?];

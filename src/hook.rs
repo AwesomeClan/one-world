@@ -98,6 +98,13 @@ const MODEL: usize = 0xC5_1630;
 const SEAT: usize = 0x214_6820;
 /// Script functions: `(person, car, seat)`, `(thing, on)`, `(pointer to handle)`.
 const SIT: usize = 0x4BF_8EA0;
+/// Walks to a car and gets in: `(person, car, wait, seat, speed, how)`.
+const ENTER: usize = 0x4BF_A020;
+/// `(person, which, on)` and `(person, which) -> on`.
+const SET_FLAG: usize = 0x4BD_8670;
+const GET_FLAG: usize = 0x4BC_C150;
+/// There are no more of those than this.
+pub const FLAGS: u16 = 0x45C;
 const FREEZE: usize = 0x3C0_8A00;
 /// `fn(person) -> part` that deals with vehicles, and `fn(part, how)`: out of
 /// the car at once, as before someone is put into another one.
@@ -577,7 +584,28 @@ const THIS_THREAD: usize = 0x117_12A0;
 const THREAD_LIVES: usize = 0x446_9A40;
 
 /// The start of each function, so that another build is left alone.
-const EXPECTED: [(usize, &[u8]); 275] = [
+const EXPECTED: [(usize, &[u8]); 278] = [
+    (
+        ENTER,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x58, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5c, 0x48,
+        ],
+    ),
+    (
+        SET_FLAG,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3d, 0x48,
+        ],
+    ),
+    (
+        GET_FLAG,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3f, 0x48,
+        ],
+    ),
     (
         JUNCTION_BY,
         &[
@@ -4540,7 +4568,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 44;
+const HOOKS: usize = 46;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -4620,6 +4648,8 @@ fn fights() -> [Fight; HOOKS] {
         (SHOT, SHOT_BEGIN, shot as *const () as usize, &OWN_SHOT),
         (BLAST, BLAST_BEGIN, blast as *const () as usize, &OWN_BLAST),
         (SIT, 5, story::<0> as *const () as usize, &OWN_STORY[0]),
+        (ENTER, 6, enter as *const () as usize, &OWN_ENTER),
+        (SET_FLAG, 6, set_flag as *const () as usize, &OWN_SET_FLAG),
         (
             PUT_HEADING,
             6,
@@ -5365,6 +5395,10 @@ pub unsafe fn set_car_hurt([a, b]: Handle, from: &Hurt, to: &Hurt) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Told {
     Sit(usize, i8),
+    /// Told to walk there and get in; -2 is any seat.
+    Enter(Handle, i8),
+    /// Something a mission sets for both main characters, or no longer.
+    Flag(u16, Option<bool>),
     Go {
         car: bool,
         place: [f32; 3],
@@ -5376,6 +5410,8 @@ pub enum Told {
 }
 
 static OWN_STORY: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static OWN_ENTER: AtomicUsize = AtomicUsize::new(0);
+static OWN_SET_FLAG: AtomicUsize = AtomicUsize::new(0);
 static STORY: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 /// The friend's body and the car they drive, while the story is listened to.
 static PARTNER: AtomicUsize = AtomicUsize::new(0);
@@ -5385,7 +5421,7 @@ static PARTNER_CAR: AtomicUsize = AtomicUsize::new(0);
 static MISSIONS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
 const MOST_MISSIONS: usize = 16;
 /// Told in one frame; a script that says more than this repeats itself.
-const MOST_TOLD: usize = 64;
+const MOST_TOLD: usize = 512;
 
 /// Whose body and car the host's scripts move for the friend; 0 for nobody.
 pub fn set_partner(person: usize, car: usize) {
@@ -5412,6 +5448,16 @@ pub unsafe fn mission_runs() -> bool {
         .collect();
     let mut all = missions();
     all.retain(|k| !gone.contains(&k.0));
+    shared_flags().retain_mut(|f| {
+        if gone.contains(&f.thread) {
+            if f.told.is_some() {
+                tell_story(Told::Flag(f.which, None));
+            }
+            return false;
+        }
+        f.share();
+        true
+    });
     all.iter().any(|k| k.1)
 }
 
@@ -5446,6 +5492,132 @@ unsafe extern "system" fn hurt_by(asked: *mut Call) {
             (*asked).back.write(0);
         }
     }
+}
+
+fn tell_story(told: Told) {
+    let mut list = STORY.lock().unwrap_or_else(PoisonError::into_inner);
+    if list.len() < MOST_TOLD {
+        list.push(told);
+    }
+}
+
+/// Whether a script of a mission asks, and not the mod.
+unsafe fn by_mission(asked: *mut Call) -> Option<u32> {
+    if BY_MOD.get() || unsafe { (*asked).kind } < 0 || PARTNER.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let thread = unsafe { this_thread() };
+    missions().iter().any(|k| k.0 == thread).then_some(thread)
+}
+
+/// In place of `ENTER`. The friend walks themselves.
+unsafe extern "system" fn enter(asked: *mut Call) {
+    unsafe {
+        if by_mission(asked).is_some() {
+            let arg = |at: usize| (*asked).args.add(at).read();
+            let car = [arg(2), arg(3)];
+            if person([arg(0), arg(1)]) as usize == PARTNER.load(Ordering::Relaxed)
+                && let Ok(seat @ -2..) = i8::try_from(arg(5) as i32)
+                && !vehicle(car).is_null()
+            {
+                tell_story(Told::Enter(car, seat));
+            }
+        }
+        let own = OWN_ENTER.load(Ordering::Acquire);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked);
+    }
+}
+
+/// What a mission set for the friend's body and for our own player.
+struct SharedFlag {
+    thread: u32,
+    which: u16,
+    friend: Option<bool>,
+    ours: Option<bool>,
+    told: Option<bool>,
+}
+static SHARED_FLAGS: Mutex<Vec<SharedFlag>> = Mutex::new(Vec::new());
+const MOST_FLAGS: usize = 256;
+
+fn shared_flags() -> MutexGuard<'static, Vec<SharedFlag>> {
+    SHARED_FLAGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Nobody is there who knows of them any more.
+pub fn forget_flags() {
+    shared_flags().iter_mut().for_each(|f| f.told = None);
+}
+
+impl SharedFlag {
+    fn share(&mut self) {
+        // Once it is theirs too, only what is done to them counts.
+        let shared = self.told.is_some() || self.friend == self.ours;
+        if shared && self.friend.is_some() && self.told != self.friend {
+            self.told = self.friend;
+            tell_story(Told::Flag(self.which, self.friend));
+        }
+    }
+}
+
+/// In place of `SET_FLAG`. What is only for the partner is meant for one that
+/// the game itself moves; what our player gets as well is meant for players.
+unsafe extern "system" fn set_flag(asked: *mut Call) {
+    unsafe {
+        if let Some(thread) = by_mission(asked) {
+            let arg = |at: usize| (*asked).args.add(at).read();
+            let who = person([arg(0), arg(1)]);
+            let friend = who as usize == PARTNER.load(Ordering::Relaxed);
+            let which = arg(2) as u32;
+            if !who.is_null()
+                && which < FLAGS.into()
+                && (friend || is_player(who.add(0x9C).cast::<u32>().read()))
+            {
+                share_flag(thread, which as u16, friend, arg(3) as u32 != 0);
+            }
+        }
+        let own = OWN_SET_FLAG.load(Ordering::Acquire);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Call)>(own)(asked);
+    }
+}
+
+fn share_flag(thread: u32, which: u16, friend: bool, on: bool) {
+    let mut all = shared_flags();
+    let known = all
+        .iter()
+        .position(|f| (f.thread, f.which) == (thread, which));
+    let at = match known {
+        Some(at) => at,
+        None if all.len() >= MOST_FLAGS => return,
+        None => {
+            all.push(SharedFlag {
+                thread,
+                which,
+                friend: None,
+                ours: None,
+                told: None,
+            });
+            all.len() - 1
+        }
+    };
+    let flag = &mut all[at];
+    *(if friend {
+        &mut flag.friend
+    } else {
+        &mut flag.ours
+    }) = Some(on);
+    flag.share();
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn flag([a, b]: Handle, which: u16) -> bool {
+    unsafe { call(GET_FLAG, &mut [a, b, which.into()]) & 0xFF != 0 }
+}
+
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn put_flag([a, b]: Handle, which: u16, on: bool) {
+    unsafe { call(SET_FLAG, &mut [a, b, which.into(), on.into()]) };
 }
 
 /// In place of the script functions the story moves people with.

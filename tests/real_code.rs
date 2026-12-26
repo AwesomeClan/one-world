@@ -1591,6 +1591,20 @@ extern "system" fn horn(car: usize, how: u32, long: i32) {
 extern "system" fn no_horn(car: usize, _: u32) {
     HONKS.lock().unwrap().retain(|c| *c != car);
 }
+/// What is set for whom: person, which one, on.
+static FLAGS_SET: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+extern "system" fn put_flag(call: *const *const u64) {
+    let [who, _, which, on] = args::<4>(call);
+    let mut all = FLAGS_SET.lock().unwrap();
+    all.retain(|f| (f.0, f.1) != (who, which));
+    all.push((who, which, on));
+}
+extern "system" fn get_flag(call: *const *mut u64) {
+    let [who, _, which] = args::<3>(call.cast());
+    let all = FLAGS_SET.lock().unwrap();
+    let on = all.iter().find(|f| (f.0, f.1) == (who, which));
+    answer(call, on.map_or(0, |f| f.2 as u32));
+}
 /// The song of the only station, in seconds, and where it was moved.
 static SONG: Mutex<[f64; 2]> = Mutex::new([0.0; 2]);
 static SONG_MOVED: Mutex<Vec<(u64, f32)>> = Mutex::new(Vec::new());
@@ -1969,6 +1983,7 @@ fn the_friend_goes_along() {
         (0x51D_3B90, song_at as *const () as usize),
         (0x4FC_4550, song_long as *const () as usize),
         (0x4BF_97B0, move_song as *const () as usize),
+        (0x4BC_C150, get_flag as *const () as usize),
         (0x245_DDB0, pick_own as *const () as usize),
         (0x4E7_E0F0, data_by as *const () as usize),
         (0x4BF_3050, say_words as *const () as usize),
@@ -2069,7 +2084,17 @@ fn the_friend_goes_along() {
     }
     // Behind what the hooks moved: undoes the beginning, then these.
     GAME.store(game, SeqCst);
-    let undone: [(usize, &[u8], usize); 14] = [
+    let undone: [(usize, &[u8], usize); 16] = [
+        (
+            0x4BF_A020 + 6,
+            &[0x48, 0x83, 0xC4, 0x58, 0x5F, 0x5E],
+            nothing as *const () as usize,
+        ),
+        (
+            0x4BD_8670 + 6,
+            &[0x48, 0x83, 0xC4, 0x38, 0x5F, 0x5E],
+            put_flag as *const () as usize,
+        ),
         (
             0x245_DDB0 + 5,
             &[0x5B, 0x5F, 0x5E, 0x41, 0x5E],
@@ -3163,6 +3188,22 @@ fn the_friend_goes_along() {
             std::mem::take(&mut *LEVELS.lock().unwrap()),
             [(theirs, 0.75)]
         );
+        // What the host's mission sets for both, until it is over.
+        FLAGS_SET.lock().unwrap().clear();
+        let set = || {
+            let all = FLAGS_SET.lock().unwrap();
+            all.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>()
+        };
+        for (on, now) in [
+            (Some(true), 1),
+            (Some(false), 0),
+            (Some(true), 1),
+            (None, 0),
+        ] {
+            asks(Event::Flag(528, on));
+            calm();
+            assert_eq!(set(), [(528, now)], "{on:?}");
+        }
         // A junction goes on from where the host's is, by the game's own sums.
         {
             let junction = zeroed(0xD00);
@@ -4413,8 +4454,52 @@ fn the_friend_goes_along() {
         ask(0x446_4300, &mut [0]);
         ask(0x446_4340, &mut [0]);
         assert_eq!(take_story(), [Told::Failed, Told::Over]);
+        // It wants them in a car, and that is for them to do.
+        let gets_in = |who: u64, car: u64, seat: i32| {
+            ask(
+                0x4BF_A020,
+                &mut [who, 1, car, 1, 20_000, seat as u32 as u64, bits(2.0), 1],
+            );
+            take_story()
+        };
+        assert_eq!(
+            gets_in(who, van_handle, -1),
+            [Told::Enter([van_handle, 1], -1)]
+        );
+        assert_eq!(
+            gets_in(who, van_handle, -2),
+            [Told::Enter([van_handle, 1], -2)]
+        );
+        assert_eq!(gets_in(other.entity as u64, van_handle, -1), []);
+        assert_eq!(gets_in(who, 0, -1), []);
+        // What it sets for both of us, and not what is only for the partner.
+        let flags = |who: u64, which: u64, on: u64| {
+            ask(0x4BD_8670, &mut [who, 1, which, on]);
+            take_story()
+        };
+        assert_eq!(flags(who, 51, 1), [], "only them");
+        assert_eq!(flags(us, 528, 1), []);
+        assert_eq!(flags(other.entity as u64, 528, 1), []);
+        assert_eq!(flags(who, 528, 1), [Told::Flag(528, Some(true))]);
+        assert_eq!(flags(who, 528, 1), [], "again");
+        assert_eq!(flags(who, 51, 0), []);
+        assert_eq!(flags(us, 51, 0), [Told::Flag(51, Some(false))]);
+        assert_eq!(flags(who, 528, 0), [Told::Flag(528, Some(false))]);
+        assert_eq!(flags(who, 5000, 1), []);
+        // The friend comes back in the middle of it.
+        hook::forget_flags();
+        assert!(unsafe { hook::mission_runs() });
+        assert_eq!(take_story(), [Told::Flag(51, Some(false))]);
+        assert!(unsafe { hook::mission_runs() });
+        assert_eq!(take_story(), []);
+        flags(us, 528, 0);
         LIVE_THREADS.lock().unwrap().clear();
         assert!(!unsafe { hook::mission_runs() });
+        assert_eq!(
+            take_story(),
+            [Told::Flag(51, None), Told::Flag(528, None)],
+            "all is as before"
+        );
         set_partner(0, 0);
         DEAD.lock().unwrap().clear();
         HEALTHS.lock().unwrap().clear();

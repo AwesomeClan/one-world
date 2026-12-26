@@ -171,3 +171,55 @@ fn a_warning_before_the_mission_fails() {
     free.mission = false;
     assert_eq!(led.goal(own(), &free, "Jason", at(900.0)), own());
 }
+
+#[test]
+fn the_friend_gets_in_themselves() {
+    let mut led = Led::default();
+    let now = Instant::now();
+    let after = |s| now + Duration::from_secs(s);
+    let (car, place) = ([9, 1], Some([20.0, 0.0, 10.0]));
+    let own = || b"own".to_vec();
+    assert_eq!(led.hear(Order::Enter(7, -1, car), &friend(0.0), now), None);
+    assert_eq!(led.boards(), Some(car));
+    assert_eq!(
+        led.goal(own(), &us(0.0), "Jason", [0.0; 3]),
+        b"Get in the vehicle"
+    );
+    // On the way, however long that takes.
+    let board = |led: &mut Led, f: &Player, ours, s| led.board(f, place, ours, true, after(s));
+    assert_eq!(board(&mut led, &friend(0.0), None, 60), None);
+    assert_eq!(board(&mut led, &friend(18.0), None, 61), None);
+    led.hear(Order::Enter(7, -1, car), &friend(18.0), after(64));
+    assert_eq!(board(&mut led, &friend(18.0), None, 65), None);
+    assert_eq!(
+        board(&mut led, &friend(18.0), None, 66),
+        Some(Event::Sit(7, -1))
+    );
+    assert_eq!(led.boards(), None);
+    // In the wrong seat of the right car, and we are where they should be.
+    let mut led = Led::default();
+    let mut inside = friend(20.0);
+    inside.seat = Some((7, 2));
+    led.hear(Order::Enter(7, 0, car), &inside, now);
+    assert_eq!(board(&mut led, &inside, Some(0), 1), None);
+    assert_eq!(
+        board(&mut led, &inside, Some(0), 7),
+        Some(Event::Sit(7, -1))
+    );
+    // They did it themselves; any seat is good.
+    let mut led = Led::default();
+    led.hear(Order::Enter(7, -2, car), &friend(18.0), now);
+    assert_eq!(board(&mut led, &inside, None, 1), None);
+    assert_eq!(led.boards(), None);
+    led.hear(Order::Enter(7, -2, car), &inside, now);
+    assert_eq!(led.boards(), None, "already there");
+    // The car is gone, or the mission.
+    led.hear(Order::Enter(7, -1, car), &friend(18.0), now);
+    assert_eq!(led.board(&friend(18.0), None, None, true, after(9)), None);
+    assert_eq!(led.boards(), None);
+    let flag = Order::Flag(528, Some(true));
+    assert_eq!(
+        led.hear(flag, &friend(0.0), now),
+        Some(Event::Flag(528, Some(true)))
+    );
+}

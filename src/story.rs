@@ -6,6 +6,7 @@ use crate::fight::Event;
 use crate::garage::Someone;
 use crate::hook::{self, Handle};
 use crate::wire::Player;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// How long the friend's game may take to follow, with a place to load.
@@ -28,11 +29,20 @@ const TOGETHER: f32 = 25.0;
 /// first missions that fail for it do so at about 50 metres.
 const STRAYS: f32 = 40.0;
 const CLOSE: f32 = 30.0;
+/// The friend stands at the car they should get into for this long: the story
+/// does not wait for ever, they are put in.
+const BOARDS: Duration = Duration::from_secs(5);
+const AT_CAR: f32 = 8.0;
+/// The seat next to the driver.
+const BESIDE: i8 = 0;
 
 /// One thing a script of the host did, with the car's number for both games.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Order {
     Sit(u32, i8),
+    /// They should get into that car themselves; -2 is any seat.
+    Enter(u32, i8, Handle),
+    Flag(u16, Option<bool>),
     /// The friend, or the car they drive.
     Go {
         car: bool,
@@ -55,6 +65,8 @@ pub struct Led {
     /// For the friend themselves: a place or a seat, whichever came last.
     place: Option<(Instant, [f32; 3], Option<f32>)>,
     seat: Option<(Instant, u32, i8)>,
+    /// The car to get into, the seat, and since when they stand there.
+    enter: Option<(u32, i8, Handle, Option<Instant>)>,
     car: Option<(Instant, [f32; 3])>,
     health: Option<(Instant, u8)>,
     failed: bool,
@@ -78,8 +90,18 @@ impl Led {
     /// What to tell the friend about it.
     pub fn hear(&mut self, order: Order, friend: &Player, now: Instant) -> Option<Event> {
         match order {
+            Order::Enter(car, seat, handle) => {
+                let sits = |s: (u32, i8)| s.0 == car && (seat == -2 || s.1 == seat);
+                let again = self.enter.is_some_and(|e| (e.0, e.1) == (car, seat));
+                if !again && !friend.seat.is_some_and(sits) {
+                    self.enter = Some((car, seat, handle, None));
+                }
+                None
+            }
+            Order::Flag(which, on) => Some(Event::Flag(which, on)),
             Order::Sit(car, seat) => {
                 self.place = None;
+                self.enter = None;
                 let again = self.seat.is_some_and(|s| (s.1, s.2) == (car, seat));
                 if again || friend.seat == Some((car, seat)) {
                     return None;
@@ -103,6 +125,7 @@ impl Led {
                     return (!again).then_some(go);
                 }
                 self.seat = None;
+                self.enter = None;
                 let again = self.place.is_some_and(|p| flat(p.1, place) < SAME);
                 let there = friend.seat.is_none() && flat(friend.place, place) < SAME;
                 if again || there {
@@ -120,6 +143,7 @@ impl Led {
             }
             Order::Failed => {
                 self.failed = true;
+                self.enter = None;
                 None
             }
             Order::Over => {
@@ -128,6 +152,47 @@ impl Led {
                 None
             }
         }
+    }
+
+    /// The car the friend should get into.
+    pub fn boards(&self) -> Option<Handle> {
+        self.enter.map(|e| e.2)
+    }
+
+    /// Puts the friend into the car they stand at. `car` is where it is now,
+    /// `ours` the seat we have in it.
+    pub fn board(
+        &mut self,
+        friend: &Player,
+        car: Option<[f32; 3]>,
+        ours: Option<i8>,
+        mission: bool,
+        now: Instant,
+    ) -> Option<Event> {
+        let (id, seat, handle, since) = self.enter?;
+        let inside = friend.seat.filter(|s| s.0 == id).map(|s| s.1);
+        let Some(place) = car.filter(|_| mission) else {
+            self.enter = None;
+            return None;
+        };
+        if inside.is_some_and(|s| seat == -2 || s == seat) {
+            self.enter = None;
+            return None;
+        }
+        let near = flat(friend.place, place) < AT_CAR && (friend.place[2] - place[2]).abs() < 4.0;
+        let ready = friend.health != 0 && (inside.is_some() || friend.seat.is_none() && near);
+        let since = since.filter(|_| ready).unwrap_or(now);
+        self.enter = Some((id, seat, handle, ready.then_some(since)));
+        if now - since < BOARDS {
+            return None;
+        }
+        let taken = seat == -2 || ours == Some(seat);
+        let seat = match (taken, ours) {
+            (false, _) => seat,
+            (true, Some(BESIDE)) => -1,
+            (true, _) => BESIDE,
+        };
+        self.hear(Order::Sit(id, seat), friend, now)
     }
 
     /// Whether the friend is brought to us now: the story moves only one.
@@ -217,6 +282,9 @@ impl Led {
         if self.strays {
             return format!("Stay close to {name}").into_bytes();
         }
+        if self.enter.is_some() {
+            return b"Get in the vehicle".to_vec();
+        }
         own
     }
 }
@@ -228,6 +296,9 @@ pub struct Obey {
     drive: Option<(Instant, [f32; 3], Option<f32>)>,
     sit: Option<(Instant, u32, i8)>,
     tried: Option<Instant>,
+    /// What the mission wants set for us, and how it was before, by person.
+    flags: HashMap<u16, bool>,
+    before: HashMap<(Handle, u16), (bool, bool)>,
 }
 
 /// Between two tries.
@@ -251,9 +322,47 @@ impl Obey {
                 }
             }
             Event::Sit(car, seat) => (self.sit, self.go) = (Some((now, car, seat)), None),
+            Event::Flag(which, on) => {
+                match on {
+                    Some(on) => self.flags.insert(which, on),
+                    None => self.flags.remove(&which),
+                };
+                return;
+            }
             _ => return,
         }
         self.tried = None;
+    }
+
+    /// Everything as it was before the host's missions.
+    ///
+    /// # Safety
+    /// See `hook::set_clock`.
+    pub unsafe fn let_go(&mut self) {
+        self.flags.clear();
+        for ((who, which), (was, _)) in self.before.drain() {
+            unsafe { hook::put_flag(who, which, was) };
+        }
+    }
+
+    unsafe fn set_flags(&mut self, me: Handle) {
+        let wanted = &self.flags;
+        self.before.retain(|(who, which), (was, _)| {
+            let stays = wanted.contains_key(which);
+            if !stays {
+                unsafe { hook::put_flag(*who, *which, *was) };
+            }
+            stays
+        });
+        for (&which, &on) in wanted {
+            let known = self.before.get(&(me, which)).copied();
+            if known.is_some_and(|k| k.1 == on) {
+                continue;
+            }
+            let was = known.map_or_else(|| unsafe { hook::flag(me, which) }, |k| k.0);
+            unsafe { hook::put_flag(me, which, on) };
+            self.before.insert((me, which), (was, on));
+        }
     }
 
     /// `cars`: all shared cars here; `ours`: the one we drive.
@@ -266,6 +375,7 @@ impl Obey {
         cars: &[(u32, Handle, *const u8)],
         ours: Option<Handle>,
     ) {
+        unsafe { self.set_flags(me.handle) };
         let late = |since: Instant| since.elapsed() > PATIENCE;
         self.go.take_if(|g| late(g.0));
         self.sit.take_if(|s| late(s.0));

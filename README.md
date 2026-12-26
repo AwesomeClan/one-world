@@ -30,15 +30,17 @@ once while doing so and shared cars are barely tried. Make a manual save first.
 - Weather, slow motion, stars, trains, and things that break or get pushed around.
 - Story missions of the host: goals, markers, doors, music, talk with subtitles and
   cutscenes show on the guest's side too. The host's game runs the mission.
+- When a mission wants the guest in a car, they are told to get in, and are put in the
+  right seat if they stand at it for a few seconds.
 - Bank money (BucketMe) is shared: what the guest earns or spends there counts for the
   host too. Cash in the pocket is each player's own.
 
 **Nearly everything since 0.4.0 was only checked without the game running.** Expect
-crashes. Try it outside a mission first. New in 0.6.0: picking up each other's things,
-trains, traffic lights, songs, and the shared bank account. It does not connect to 0.5.0,
-so both of you have to update.
+crashes. Try it outside a mission first. New in 0.7.0:
+missions tell the guest to get into cars, and what a mission sets for both characters
+reaches both. It does not connect to 0.6.0 or older, so both of you have to update.
 
-Not in it yet: dents in cars. News, adverts and DJ talk on the radio can differ.
+Not in it yet: dents in cars, weapons a mission hands to the partner. News, adverts and DJ talk on the radio can differ.
 
 ## Install
 

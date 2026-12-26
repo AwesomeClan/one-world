@@ -851,10 +851,16 @@ unsafe fn change(
 ///
 /// # Safety
 /// In place of the game's scripts step.
-unsafe fn lead(friend: Option<&mut Player>, us: Option<&story::Us>, real: Option<Someone>) {
+unsafe fn lead(
+    friend: Option<&mut Player>,
+    us: Option<&story::Us>,
+    me: Option<Someone>,
+    real: Option<Someone>,
+) {
     let told = hook::take_story();
     let (Some(friend), Some(link)) = (friend, LINK.get()) else {
         hook::set_partner(0, 0);
+        hook::forget_flags();
         state().get_or_insert_default().led = story::Led::default();
         return;
     };
@@ -869,6 +875,17 @@ unsafe fn lead(friend: Option<&mut Player>, us: Option<&story::Us>, real: Option
                     let known = garage.as_ref().and_then(|g| g.id_of(car));
                     story::Order::Sit(known.or_else(|| unsafe { hook::number(car) })?, seat)
                 }
+                hook::Told::Enter(car, seat) => {
+                    let at = unsafe { hook::vehicle(car) };
+                    if at.is_null() {
+                        return None;
+                    }
+                    let garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+                    let known = garage.as_ref().and_then(|g| g.id_of(at));
+                    let id = known.or_else(|| unsafe { hook::number(at) })?;
+                    story::Order::Enter(id, seat, car)
+                }
+                hook::Told::Flag(which, on) => story::Order::Flag(which, on),
                 hook::Told::Go {
                     car,
                     place,
@@ -897,6 +914,19 @@ unsafe fn lead(friend: Option<&mut Player>, us: Option<&story::Us>, real: Option
     if let Some(event) = us.and_then(|us| st.led.bring(us, friend, now)) {
         say("the story went on somewhere else, the friend is brought along");
         link.tell(&event);
+    }
+    if let Some(car) = st.led.boards() {
+        let car = Some(unsafe { hook::vehicle(car) }).filter(|c| !c.is_null());
+        let ours = car.and_then(|car| unsafe {
+            let sits = me.filter(|m| hook::vehicle_of(m.id) == car)?;
+            i8::try_from(hook::seat_of(sits.person)).ok()
+        });
+        let place = car.map(|car| unsafe { place_of(car) });
+        let mission = us.is_some_and(|us| us.mission);
+        if let Some(event) = st.led.board(friend, place, ours, mission, now) {
+            say(&format!("the story waits for the friend: {event:?}"));
+            link.tell(&event);
+        }
     }
     st.led.bend(friend, body, now);
     // Listened to from now on. The friend's own body is nothing scripts know.
@@ -969,6 +999,7 @@ unsafe fn next_steps() -> Vec<Step> {
     if !ON.load(Ordering::Relaxed) {
         hook::hold_missions(false);
         hook::set_partner(0, 0);
+        hook::forget_flags();
         hook::take_story();
         state().get_or_insert_default().led = story::Led::default();
         steps.push(Step::Peace);
@@ -1042,7 +1073,7 @@ unsafe fn next_steps() -> Vec<Step> {
         }
     });
     if host {
-        unsafe { lead(friend.as_mut(), us.as_ref(), real) };
+        unsafe { lead(friend.as_mut(), us.as_ref(), me, real) };
     }
     let (body, work) = unsafe { body_of(friend.as_ref(), &facts, real) };
     steps.extend(work.into_iter().map(Step::Body));
