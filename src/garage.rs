@@ -573,7 +573,8 @@ impl Garage {
         unsafe { street.refresh() };
         let theirs = friend.and_then(|f| f.car);
         if !host && me.is_some() && friend.is_some() {
-            out.aim = street.aim_id(unsafe { hook::aimed_person() });
+            let at = unsafe { hook::aimed_person() };
+            out.aim = street.aim_id(at).or_else(|| crate::common::instead_of(at));
             if out.aim.is_none()
                 && let Some(me) = me
             {

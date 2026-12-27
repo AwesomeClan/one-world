@@ -44,10 +44,19 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
-New in 0.17.7. None of it has been tried in the game yet:
+New in 0.17.8. None of it has been tried in the game yet:
 
-- The name above your friend's head keeps up when the camera turns fast, and no longer
-  blinks.
+- In a shop where you both are during a mission, the guest only sees the host's clerks and
+  customers. Before, the guest's game had its own in the same place, and those caught the aim
+  and the bullets.
+- When the guest aims at somebody in a shop, the people around get scared or run at once.
+- The camera of a cutscene should show for the guest. If it does not, the log says why.
+- Close views, and cameras that stand still for long, are no longer sent as cutscenes.
+- The name above your friend's head is gone. "My name" in **F4** is still the name at your
+  health bar.
+
+New in 0.17.7:
+
 - Clerks put up their hands when the guest aims at them, also in a mission, and people who
   gave up stay scared.
 - What one of you takes out of a case, a till or a safe is gone for the other one too, also
@@ -90,13 +99,12 @@ If the game closes at the start with this version, put an empty file
 `one-world-no-code-log.txt` into the `mods` folder: it turns the counting of functions off. An
 empty file `one-world-placed-cars.txt` brings back the old way your friend's car is shown.
 
-It connects to 0.17.0 and later, but both of you need 0.17.7 for the new things. Not
+It connects to 0.17.0 and later, but both of you need 0.17.8 for the new things. Not
 tried in the real game yet.
 
 New in 0.17.2:
 
-- Pick your own name: **F4**, "My name". Your friend sees it above your head and at your
-  health bar.
+- Pick your own name: **F4**, "My name". Your friend sees it at your health bar.
 - A car from the other game pushes you away instead of going through you. It doesn't hurt yet.
 - The guest can take cars from the street with a normal press of **E** or **Y**: the driver is
   pulled out in both games.
@@ -369,7 +377,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.7`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.8`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

@@ -970,6 +970,8 @@ enum Step {
     Battle(battle::Scene),
     /// The camera of the host's scene.
     Film(Option<([f32; 3], [f32; 3], f32)>),
+    /// The guest gets ready for one.
+    Cameras,
     Dark(bool),
     Peace,
     Car(Work),
@@ -1055,6 +1057,7 @@ impl Step {
                     }
                 }
                 Step::Film(shot) => hook::film(shot),
+                Step::Cameras => hook::ready_cameras(),
                 Step::Dark(on) => hook::set_dark(on),
                 Step::Peace => with_battle(|b| b.stop(LINK.get())),
                 Step::Car(work) => work.run(),
@@ -1802,6 +1805,9 @@ unsafe fn next_steps() -> Vec<Step> {
         .filter(|_| !host);
     if !host {
         film_log::came(shot.as_ref().map(|s| s.place));
+        if friend.is_some() {
+            steps.push(Step::Cameras);
+        }
     }
     if shot.is_some() || hook::films() {
         let seen = shot.as_ref().map(|s| (s.place, s.turn, s.wide));
@@ -3079,40 +3085,6 @@ pub fn talk_heard(text: &str) {
     unsafe { hook::toast("Friend", &plain, 6.0) };
 }
 
-/// The friend's name above their head, on a thread of its own: it has to keep up
-/// with the picture.
-fn show_name(link: &'static Link) {
-    let mut screen = overlay::Overlay::for_name();
-    let file = beside_dll("one-world-friend-name.txt");
-    let other = bars::name(&file, HOST.load(Ordering::Relaxed));
-    loop {
-        // Use the same window for the focus check and for positioning.
-        let game = unsafe { GetForegroundWindow() };
-        let at = names::head().filter(|_| {
-            ON.load(Ordering::Relaxed)
-                && link.connected()
-                && !FILMED.load(Ordering::Relaxed)
-                && is_game_window(game)
-        });
-        let view = at.map(|_| overlay::View {
-            title: names::theirs(&other),
-            name: true,
-            ..overlay::View::default()
-        });
-        screen.spot = at.unwrap_or_default();
-        // SAFETY: this DLL, always from here.
-        unsafe {
-            let module = MODULE.load(Ordering::Relaxed) as _;
-            screen.show(module, game, view);
-        }
-        // Once for each picture that Windows puts together: moved at any other
-        // time the name would jump.
-        if at.is_none() || !overlay::next_picture() {
-            std::thread::sleep(Duration::from_millis(if at.is_some() { 5 } else { 16 }));
-        }
-    }
-}
-
 fn game_in_front() -> bool {
     is_game_window(unsafe { GetForegroundWindow() })
 }
@@ -3174,7 +3146,6 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     };
     diary::begin(HOST.load(Ordering::Relaxed));
     names::load();
-    std::thread::spawn(|| show_name(link));
     let mut saves = Saves::begin(link, shared);
     let role = if HOST.load(Ordering::Relaxed) {
         "host: you decide who plays whom"

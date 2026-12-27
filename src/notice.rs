@@ -120,8 +120,16 @@ impl Notices {
                 Some(who) => unsafe { hook::mood(who, me.handle, body) },
                 None => vec!["no handle".into()],
             };
-            let calm = mood.is_empty();
+            // Hands up because we told them to is no mood of the game.
+            let up = unsafe { hook::hook_world::hands_up(at) };
+            let calm = mood.is_empty() && !up;
             what.extend(mood);
+            if up {
+                what.push("hands up for us or the friend".into());
+            }
+            if !unsafe { hook::visible(at) } {
+                what.push("NOT SHOWN".into());
+            }
             let doing = unsafe { hook::doing(at) };
             let list = |all: &[u16]| {
                 let all: Vec<_> = all.iter().map(|k| format!("{k:x}")).collect();

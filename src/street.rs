@@ -301,6 +301,9 @@ pub struct Street {
     /// People of this game alone that the sweep has to leave, and how often it
     /// was tried to get rid of them.
     alone: HashMap<u32, u8>,
+    /// Customers of this game alone in a shop where the friend is too: the
+    /// friend's are there in their place.
+    aside: HashMap<u32, Handle>,
     meet: meet::Meet,
     /// People and cars of this game that went away.
     pub removed: u32,
@@ -951,6 +954,7 @@ impl Street {
             } else {
                 self.strangers.clear();
                 self.alone.clear();
+                self.customers_back(|_| false);
             }
             self.move_cars(&cars, scene);
             self.move_people(&people, scene);
@@ -1980,9 +1984,14 @@ impl Street {
             return;
         };
         let aimed = unsafe { hook::aimed_person() };
+        let friend = scene
+            .body
+            .map(|b| place_of(&unsafe { hook::matrix(b.person) }));
         let mut there = HashSet::new();
+        let mut together = HashSet::new();
         let not = |e: &&(u32, *const u8)| !ours.contains(&e.1) && !self.meet.is_own(e.0);
-        for (id, person) in all.iter().filter(not) {
+        let strangers: Vec<_> = all.iter().filter(not).collect();
+        for (id, person) in strangers {
             // Made just now, and not yet known as a copy.
             let model = unsafe { hook::entity_model(*person) };
             let comes = self.ordered.iter().any(|o| !o.car && o.model == model);
@@ -1992,7 +2001,7 @@ impl Street {
             there.insert(*id);
             let name = unsafe { hook::hook_world::name_of(*person) };
             let new = !self.alone.contains_key(id);
-            let tries = self.alone.entry(*id).or_insert(0);
+            self.alone.entry(*id).or_insert(0);
             if new {
                 let (why, held) = unsafe { hook::made_for(*person) };
                 let place = place_of(&unsafe { hook::matrix(*person) });
@@ -2005,7 +2014,15 @@ impl Street {
                 ));
                 continue;
             }
-            if name.is_some() || *tries >= TRIES {
+            if name.is_some() {
+                continue;
+            }
+            if unsafe { self.customer(*id, *person, friend) } {
+                together.insert(*id);
+                continue;
+            }
+            let tries = self.alone.entry(*id).or_insert(0);
+            if *tries >= TRIES {
                 continue;
             }
             // Asked only of those with a handle: whoever has a task from a
@@ -2041,6 +2058,52 @@ impl Street {
             ));
         }
         self.alone.retain(|id, _| there.contains(id));
+        unsafe { self.customers_back(|id| together.contains(&id)) };
+    }
+
+    /// A customer that a script of this game put into a shop. Is the friend there
+    /// too, only the friend's are to be seen. True when this one is out of the way.
+    unsafe fn customer(&mut self, id: u32, person: *const u8, friend: Option<[f32; 3]>) -> bool {
+        /// The friend's game has its shop full from about here. Further to end it,
+        /// so that nobody comes and goes.
+        const WITH: f32 = 40.0;
+        const NO_MORE: f32 = 60.0;
+        let known = self.aside.get(&id).copied();
+        let reach = if known.is_some() { NO_MORE } else { WITH };
+        let place = place_of(&unsafe { hook::matrix(person) });
+        unsafe {
+            if friend.is_none_or(|f| crate::skeleton::apart(f, place) > reach)
+                || !hook::vehicle_of(part_number(person)).is_null()
+                || !hook::hook_world::shops(person)
+            {
+                return false;
+            }
+            let Some(handle) = known.or_else(|| hook::spare_handle(person)) else {
+                return false;
+            };
+            if known.is_none() || hook::visible(person) {
+                hook::hook_world::put_aside(handle, true);
+            }
+            if known.is_none() {
+                self.aside.insert(id, handle);
+                crate::say(&format!(
+                    "street: {id} is a customer of our own shop, not shown: the friend's are here"
+                ));
+            }
+        }
+        true
+    }
+
+    /// Gives back the customers that do not have to stay aside.
+    unsafe fn customers_back(&mut self, stays: impl Fn(u32) -> bool) {
+        for (id, handle) in self.aside.extract_if(|id, _| !stays(*id)) {
+            if !unsafe { hook::person(handle) }.is_null() {
+                unsafe { hook::hook_world::put_aside(handle, false) };
+                crate::say(&format!(
+                    "street: {id}, a customer of our own shop, is back"
+                ));
+            }
+        }
     }
 
     /// Takes this game's own street away: only what it made by chance and no

@@ -47,6 +47,8 @@ pub struct Host {
     pub other: bool,
     pub we_act: bool,
     pub friend_acts: bool,
+    /// Asked only when neither of the two does.
+    pub others: bool,
     pub mission: bool,
     /// The friend is close enough for a scene neither of the two is in.
     pub near: bool,
@@ -81,10 +83,11 @@ pub fn host(is: Host, away: Option<f32>, shot: Option<(Place, Place, f32)>) {
         format!("; from {}, turned {}, {wide:.0} wide", at(place), at(turn))
     });
     crate::say(&format!(
-        "camera: {what}; we have a part: {}, the friend: {}, mission: {}, the friend is {} away, \
+        "camera: {what}; we have a part: {}, the friend: {}, others: {}, mission: {}, the friend is {} away, \
          near enough: {}{seen}; at {}",
         is.we_act,
         is.friend_acts,
+        is.others,
         is.mission,
         away.map_or("?".into(), |a| format!("{a:.0} m")),
         is.near,
@@ -141,15 +144,45 @@ pub fn came(place: Option<Place>) {
     }
 }
 
-/// The guest's game would not give us a camera.
-pub fn refused(id: Option<u32>) {
-    static TOLD: Mutex<Told<Option<u32>>> = Mutex::new(Told::new());
+/// The guest: the file that cameras are made from.
+pub fn file(there: bool, asked: bool) {
+    static TOLD: Mutex<Told<(bool, bool)>> = Mutex::new(Told::new());
     let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
-    if told.step(id, true, Instant::now()) {
+    if told.step((there, asked), asked, Instant::now()) {
+        let what = match (there, asked) {
+            (true, _) => "is there",
+            (_, true) => "was not there, asked for it",
+            _ => "is on its way",
+        };
+        crate::say(&format!("camera: the file for it {what}; at {}", clock()));
+    }
+}
+
+/// What the game needs to make a camera.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Needs {
+    pub on: bool,
+    pub file: bool,
+    pub kind: bool,
+    pub full: bool,
+}
+
+/// The guest's game would not give us a camera.
+pub fn refused(id: Option<u32>, needs: Needs) {
+    static TOLD: Mutex<Told<(Option<u32>, Needs)>> = Mutex::new(Told::new());
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if told.step((id, needs), true, Instant::now()) {
         let why = id.map_or("the game has none to ask".into(), |id| {
             format!("the game answered {id:08x}")
         });
-        crate::say(&format!("camera: NOT shown: {why}; at {}", clock()));
+        crate::say(&format!(
+            "camera: NOT shown: {why}; cameras on: {}, file there: {}, kind known: {}, no room: {}; at {}",
+            needs.on,
+            needs.file,
+            needs.kind,
+            needs.full,
+            clock()
+        ));
     }
 }
 

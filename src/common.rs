@@ -595,6 +595,13 @@ struct Clerks {
     held_up: HashMap<u32, (Handle, Instant)>,
     /// Dead over there, and so here.
     mourned: HashSet<u32>,
+    /// Who of ours that are not shown was stopped, and when last.
+    calmed: HashMap<u32, Instant>,
+    /// Whose copy of the friend's is not to be seen, since when, and whether the
+    /// log has it.
+    unseen: HashMap<u32, (Instant, bool)>,
+    /// The host's: who in a shop was scared by the friend's gun, and when.
+    panicked: HashMap<u32, Instant>,
     left_out: Vec<u32>,
     /// When each of those was in both games last.
     paired: HashMap<u32, Instant>,
@@ -605,6 +612,8 @@ const ABOUT: f32 = 60.0;
 /// Somebody our player had to do with stays ours for so long.
 const DEALT: Duration = Duration::from_secs(20);
 const PEOPLE: Duration = Duration::from_secs(2);
+/// One of ours that is not shown is stopped at most this often.
+const CALMED: Duration = Duration::from_millis(500);
 /// Ours may be gone for a moment: the friend's copy is not made that soon.
 const PAIRED: Duration = Duration::from_secs(3);
 
@@ -632,17 +641,99 @@ pub struct Scene {
     pub aim: Option<u32>,
 }
 
+/// Our player, as script functions want them.
+fn player(scene: &Scene) -> Handle {
+    scene.me.map_or(Handle::default(), |me| me.handle)
+}
+
+/// The guest's: whom of ours that are not shown the friend has under which
+/// number.
+static INSTEAD: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+/// Who of the friend's stands in the place of one of ours that is not shown. An
+/// aim can still find ours.
+pub fn instead_of(person: *const u8) -> Option<u32> {
+    let all = INSTEAD.lock().unwrap_or_else(PoisonError::into_inner);
+    all.iter().find(|p| p.0 == person as usize).map(|p| p.1)
+}
+
+/// The friend's body here.
+fn their_body(scene: &Scene) -> Handle {
+    scene.body.map_or(Handle::default(), |b| b.handle)
+}
+
 impl Clerks {
     /// Clerks as near as this to the one aimed at give up with them, in metres.
     const BESIDE: f32 = 10.0;
     /// So long after the last time the friend aimed at one of them.
     const STAY_UP: Duration = Duration::from_secs(20);
 
+    /// Everybody else in the shop sees the friend's gun too: who sees the friend
+    /// is scared stiff, who does not runs. Each of them once.
+    unsafe fn panic(&mut self, all: &[One], hit: &One, body: Handle, now: Instant) {
+        /// In metres from who is aimed at.
+        const NEAR: f32 = 15.0;
+        /// So long one is left alone after that.
+        const DONE: Duration = Duration::from_secs(30);
+        /// Not everybody in the same moment.
+        const AT_ONCE: usize = 2;
+        self.panicked.retain(|_, at| now - *at < DONE);
+        if body == Handle::default() {
+            return;
+        }
+        let mut many = 0;
+        for one in all.iter().filter(|o| o.ours && !o.dead) {
+            if many == AT_ONCE
+                || apart(one.place, hit.place) > NEAR
+                || self.panicked.contains_key(&one.id)
+                || unsafe { world::serves(one.person) || !world::shops(one.person) }
+            {
+                continue;
+            }
+            let Some(handle) = (unsafe { hook::spare_handle(one.person) }) else {
+                continue;
+            };
+            self.panicked.insert(one.id, now);
+            let what = unsafe {
+                let how = hook::manner(handle);
+                if !how.human {
+                    continue;
+                }
+                if how.kept {
+                    "is left alone, the mission has them"
+                } else if hook::upset(handle) || scared(one.person) {
+                    "was upset already"
+                } else if hook::can_notice(handle, body) {
+                    hook::intimidate(handle, body);
+                    "is scared"
+                } else {
+                    hook::flee(handle, body);
+                    "runs"
+                }
+            };
+            many += 1;
+            crate::say(&format!(
+                "robbery: {} in the shop {what}, for the friend's gun",
+                one.id
+            ));
+        }
+    }
+
     /// The host's clerks put up their hands for the friend's gun, also in a
     /// mission. They stay the host's, so both see the same.
-    unsafe fn hold_up(&mut self, ours: &[(u32, &One)], aim: Option<u32>, now: Instant) {
-        let hit = ours.iter().find(|(_, o)| Some(o.id) == aim && !o.dead);
-        if let Some((_, hit)) = hit.filter(|(_, o)| unsafe { world::serves(o.person) }) {
+    unsafe fn hold_up(
+        &mut self,
+        ours: &[(u32, &One)],
+        all: &[One],
+        (aim, body): (Option<u32>, Handle),
+        now: Instant,
+    ) {
+        let hit = all
+            .iter()
+            .find(|o| aim.is_some() && Some(o.id) == aim && o.ours && !o.dead)
+            .filter(|o| unsafe { world::shops(o.person) });
+        if let Some(hit) = hit {
+            unsafe { self.panic(all, hit, body, now) };
             for (name, one) in ours {
                 if one.dead || apart(one.place, hit.place) > Self::BESIDE {
                     continue;
@@ -689,9 +780,9 @@ impl Clerks {
         &mut self,
         link: &Link,
         [host, story]: [bool; 2],
-        aim: Option<u32>,
+        aim: (Option<u32>, Handle),
         all: &[One],
-        me: [f32; 3],
+        (player, me): (Handle, [f32; 3]),
         now: Instant,
     ) {
         /// Closer than this we ask what they are up to.
@@ -742,7 +833,7 @@ impl Clerks {
             self.told = Some((known, now));
         }
         if host {
-            unsafe { self.hold_up(&ours, aim, now) };
+            unsafe { self.hold_up(&ours, all, aim, now) };
         }
         if host && story {
             return;
@@ -773,13 +864,33 @@ impl Clerks {
             }
             unsafe {
                 if theirs && !one.dead {
+                    self.look(*name, all.iter().find(|o| !o.ours && o.id == their.id), now);
                     if self.hidden.get(name) != Some(&handle) {
                         crate::say(&format!(
                             "world: {name:08x} is the friend's now, ours is not shown"
                         ));
                         self.hidden.insert(*name, handle);
-                        world::show(handle, false);
-                        hook::protect(handle, true);
+                        world::put_aside(handle, true);
+                    } else {
+                        // The shop's script may show them or set them on us again.
+                        let seen = hook::visible(one.person);
+                        let before = self.calmed.get(name).copied();
+                        if (seen || hook::is_after(handle, player))
+                            && before.is_none_or(|at| now - at >= CALMED)
+                        {
+                            if before.is_none() {
+                                let did = if seen {
+                                    "was to be seen"
+                                } else {
+                                    "went for us"
+                                };
+                                crate::say(&format!(
+                                    "world: our own {name:08x} {did} again: put away"
+                                ));
+                            }
+                            self.calmed.insert(*name, now);
+                            world::put_aside(handle, true);
+                        }
                     }
                 } else {
                     left_out.push(their.id);
@@ -793,9 +904,16 @@ impl Clerks {
                 }
             }
         }
+        let instead = ours.iter().filter_map(|(name, one)| {
+            self.hidden.get(name)?;
+            let their = theirs.iter().find(|t| t.name == *name)?;
+            Some((one.person as usize, their.id))
+        });
+        *INSTEAD.lock().unwrap_or_else(PoisonError::into_inner) = instead.collect();
         let known = |name: &u32| theirs.iter().any(|t| t.name == *name);
         let alone = self.raised.extract_if(|name, _| !known(name));
         alone.for_each(|(_, handle)| unsafe { lower(handle) });
+        self.unseen.retain(|name, _| self.hidden.contains_key(name));
         let gone: Vec<u32> = self.hidden.keys().copied().collect();
         for name in gone.iter().filter(|n| theirs.iter().all(|t| t.name != **n)) {
             unsafe { self.back(*name) };
@@ -842,14 +960,39 @@ impl Clerks {
         }
     }
 
+    /// Ours is not shown, so the friend's has to be.
+    unsafe fn look(&mut self, name: u32, copy: Option<&One>, now: Instant) {
+        const LONG: Duration = Duration::from_secs(2);
+        if copy.is_some_and(|c| unsafe { hook::visible(c.person) }) {
+            self.unseen.remove(&name);
+            return;
+        }
+        let (since, told) = self.unseen.entry(name).or_insert((now, false));
+        if now - *since < LONG {
+            return;
+        }
+        let handle = copy.and_then(|c| unsafe { hook::spare_handle(c.person) });
+        if let Some(handle) = handle {
+            unsafe { world::show(handle, true) };
+        }
+        if !std::mem::replace(told, true) {
+            let what = match (copy, handle) {
+                (None, _) => "IS NOT HERE",
+                (_, None) => "is NOT SHOWN and has no handle",
+                _ => "was NOT SHOWN, now it is",
+            };
+            crate::say(&format!("world: the friend's {name:08x} {what}"));
+        }
+        *since = now;
+    }
+
     /// Shows ours again.
     unsafe fn back(&mut self, name: u32) {
         if let Some(handle) = self.hidden.remove(&name)
             && !unsafe { hook::person(handle) }.is_null()
         {
             unsafe {
-                world::show(handle, true);
-                hook::protect(handle, false);
+                world::put_aside(handle, false);
             }
         }
     }
@@ -864,6 +1007,10 @@ impl Clerks {
         if !std::mem::take(&mut self.left_out).is_empty() {
             crate::with_street(|s| s.leave_out(&[]));
         }
+        INSTEAD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         *self = Clerks::default();
     }
 }
@@ -1760,8 +1907,14 @@ impl Common {
                 let all = unsafe { people(scene.host, [me, body()], ours, friend) };
                 unsafe {
                     if is_on(CLERKS) {
-                        self.clerks
-                            .step(link, [scene.host, true], scene.aim, &all, ours, now);
+                        self.clerks.step(
+                            link,
+                            [scene.host, true],
+                            (scene.aim, their_body(scene)),
+                            &all,
+                            (player(scene), ours),
+                            now,
+                        );
                     }
                     if is_on(LOOT) {
                         self.searched.step(link, scene.host, &all, ours);
@@ -1786,8 +1939,14 @@ impl Common {
         let all = unsafe { people(scene.host, [me, body()], ours, friend) };
         unsafe {
             if is_on(CLERKS) {
-                self.clerks
-                    .step(link, [scene.host, false], scene.aim, &all, ours, now);
+                self.clerks.step(
+                    link,
+                    [scene.host, false],
+                    (scene.aim, their_body(scene)),
+                    &all,
+                    (player(scene), ours),
+                    now,
+                );
             } else {
                 self.clerks.stop();
             }

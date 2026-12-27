@@ -245,28 +245,12 @@ const SONGS: Duration = Duration::from_secs(2);
 const IN_TUNE: f32 = 0.7;
 const SONG_TRIES: u8 = 5;
 
-/// Where on the screen the name of somebody goes, if we are close enough.
-///
-/// # Safety
-/// The local player is current or null. On foot use the interpolated
-/// position used for drawing, before local physics can nudge the copy.
-unsafe fn above([x, y, z]: [f32; 3], me: *const u8) -> Option<[f32; 2]> {
-    /// Metres from the middle of somebody to over their hair.
-    const HAIR: f32 = 1.0;
-    const SEEN: f32 = 120.0;
-    unsafe {
-        let far = me.is_null() || apart(place_of(&hook::matrix(me)), [x, y, z]) > SEEN;
-        (!far).then(|| hook::on_screen([x, y, z + HAIR])).flatten()
-    }
-}
-
 impl Battle {
     /// Nothing is shared any more.
     ///
     /// # Safety
     /// See `hook::set_clock`.
     pub unsafe fn stop(&mut self, link: Option<&Link>) {
-        crate::names::no_head();
         hook::set_front(None);
         hook::free_map();
         if let Some(link) = link {
@@ -407,23 +391,6 @@ impl Battle {
                 let theirs = Some(their_car).filter(|c| *c != car);
                 let cars: Vec<_> = copies.chain(theirs).collect();
                 self.shove.step(me, &cars, their_car);
-            }
-            let label = (!their.is_null())
-                .then(|| {
-                    // Seated players move with the car. Its transform includes
-                    // the seat offset, which the network root may not have.
-                    let anchor = if hook::seat_of(their) >= i32::from(crate::car::WHEEL) {
-                        place_of(&hook::matrix(their))
-                    } else {
-                        friend
-                    };
-                    above(anchor, me)
-                })
-                .flatten();
-            if their.is_null() {
-                crate::names::no_head();
-            } else {
-                crate::names::head_at(label);
             }
             self.copies.step();
             self.their_doors.step();

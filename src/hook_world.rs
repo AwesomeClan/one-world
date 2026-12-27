@@ -200,12 +200,40 @@ pub unsafe fn serves(person: *const u8) -> bool {
     }
 }
 
+/// Whether they are in or right at a shop.
+///
+/// # Safety
+/// `person` is a person of this frame. See `set_clock`.
+pub unsafe fn shops(person: *const u8) -> bool {
+    const INSIDE: f32 = 20.0;
+    unsafe { store_near(crate::car::place_of(&matrix(person)), INSIDE).is_some() }
+}
+
 /// Shows somebody or not, as scripts do it. They stay where they are.
 ///
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn show([a, b]: Handle, on: bool) {
     unsafe { call(SEEN, &mut [a, b, on.into(), 0]) };
+}
+
+/// Takes somebody out of the way whom the friend's game has in their place, or
+/// gives them back. Not to be seen is not enough: they would still catch bullets
+/// and looks, and shoot themselves.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn put_aside(who: Handle, on: bool) {
+    unsafe {
+        show(who, !on);
+        super::protect(who, on);
+        super::freeze(who, on);
+        super::bump(who, !on);
+        match on {
+            true => super::stand_still(who),
+            false => lower_hands(who),
+        }
+    }
 }
 
 /// Whether nothing is left to take from this body.

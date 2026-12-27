@@ -292,8 +292,6 @@ const CARRIED: usize = 0x4BC_AD20;
 const COLLISION: usize = 0x3C1_34D0;
 /// `SET_ENTITY_VELOCITY(thing, speed)`.
 const SET_VELOCITY: usize = 0x3C1_4F10;
-/// `GET_SCREEN_COORD_FROM_WORLD_COORD(place, across, down)`.
-const ON_SCREEN: usize = 0x3C0_C570;
 /// Makes a list ready to be worn, and puts it on someone.
 const BUILD: usize = 0x277_3C10;
 const WEAR: usize = 0x277_82F0;
@@ -533,6 +531,17 @@ const CAMERA_SHOWN: usize = 0x3CD_3BA0;
 const MAKE_CAMERA: usize = 0x5A7_34C0;
 const USE_CAMERA: usize = 0x5A7_3410;
 const DROP_CAMERA: usize = 0x57F_3240;
+/// Whether a file with kinds of cameras is there or on its way, and to ask for
+/// one.
+const CAMERAS_THERE: usize = 0x3CD_3C60;
+const CAMERAS_COMING: usize = 0x3CD_3CC0;
+const LOAD_CAMERAS: usize = 0x3CD_4C30;
+/// `fn(name, 0) -> what the game knows of this kind of camera`, or nothing.
+const CAMERA_KIND: usize = 0x11C_5EA0;
+/// 1 while the game makes cameras at all.
+const CAMERAS_ON: usize = 0xAB7_F998;
+/// The room for cameras: how many fit is at +0xC, how many there are at +0x10.
+const CAMERA_ROOM: usize = 0x9A6_31F0;
 /// Who has all cameras of the scripts.
 const DIRECTOR: usize = 0x99F_ECF0;
 /// What scripts do with doors of buildings.
@@ -880,7 +889,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 448] = [
+const EXPECTED: [(usize, &[u8]); 451] = [
     (
         OF_MISSION,
         &[
@@ -3674,13 +3683,6 @@ const EXPECTED: [(usize, &[u8]); 448] = [
         ],
     ),
     (
-        ON_SCREEN,
-        &[
-            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
-            0x44, 0x48,
-        ],
-    ),
-    (
         TUNE_CAR,
         &[
             0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0xe8, 0x63, 0x45, 0xec, 0xff, 0x48,
@@ -3937,6 +3939,34 @@ const EXPECTED: [(usize, &[u8]); 448] = [
         &[
             0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89, 0xf1, 0xe8,
             0xde, 0xd0,
+        ],
+    ),
+    (
+        CAMERAS_THERE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x31, 0x48,
+        ],
+    ),
+    (
+        CAMERAS_COMING,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x31, 0x48,
+        ],
+    ),
+    (
+        LOAD_CAMERAS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x27, 0x48,
+        ],
+    ),
+    (
+        CAMERA_KIND,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05, 0xe4, 0x71, 0x99, 0x09, 0x48, 0x89,
+            0xd6, 0x41,
         ],
     ),
 ];
@@ -5619,28 +5649,6 @@ pub unsafe fn is_fixed(thing: *const u8) -> bool {
         let _lock = ScriptLock::take();
         body_of(thing).is_none_or(|body| fixed(body))
     }
-}
-
-/// Where on the screen a place in the world is, from 0 to 1, if it is on it.
-///
-/// # Safety
-/// See `set_clock`.
-pub unsafe fn on_screen([x, y, z]: [f32; 3]) -> Option<[f32; 2]> {
-    let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
-    let (mut across, mut down) = (0f32, 0f32);
-    let seen = unsafe {
-        call(
-            ON_SCREEN,
-            &mut [
-                xy,
-                z.to_bits().into(),
-                &raw mut across as u64,
-                &raw mut down as u64,
-            ],
-        )
-    };
-    let good = |v: f32| (0.0..=1.0).contains(&v);
-    (seen & 0xFF != 0 && good(across) && good(down)).then_some([across, down])
 }
 
 /// Puts a person somewhere who does not stand upright.
@@ -10720,8 +10728,8 @@ pub unsafe fn drop_mark(id: u32) {
 /// See `set_clock`.
 ///
 /// `story`: a mission of the story runs, and the friend is with us. Then it is
-/// also one when neither of the two has a part in it: in some the player only
-/// sits there while the others talk.
+/// also one when neither of the two has a part in it, but others do: in some the
+/// player only sits there while the others talk.
 ///
 /// `mission` and `away` are for the log: the mission runs, and how far the
 /// friend is.
@@ -10737,7 +10745,6 @@ pub unsafe fn filmed(
     let three = |b: [u64; 4]| [float(b[0]), float(b[0] >> 32), float(b[1])];
     unsafe {
         let [we_act, friend_acts] = actors.map(|a| a.is_some_and(|a| in_scene(a)));
-        let in_scene = we_act || friend_acts;
         let other = call(GAME_CAM, &mut [0]) & 0xFF == 0;
         let frames = if other {
             OTHER.load(Ordering::Relaxed).saturating_add(1)
@@ -10745,11 +10752,26 @@ pub unsafe fn filmed(
             0
         };
         OTHER.store(frames, Ordering::Relaxed);
-        let is = other && (in_scene || story && frames >= SURE);
+        // The other camera is not always a story: the game has close views of a
+        // case that is smashed or a last shot, and one that stands still for
+        // minutes while we sit somewhere. Without a part of the friend's it
+        // counts only while others act too and the camera does something.
+        let mut others = false;
+        if !other {
+            stands(None);
+        } else if !friend_acts {
+            let may = we_act && (mission || near) || !we_act && story && frames >= SURE;
+            let place = three(call_wide(FINAL_PLACE, &mut [0]));
+            let turn = three(call_wide(FINAL_TURN, &mut [TURN_ORDER]));
+            let stands = stands(Some([place, turn]));
+            others = may && !stands && others_act(place);
+        }
+        let is = other && (friend_acts || others);
         let mut told = crate::film_log::Host {
             other: is || other && frames >= SURE,
             we_act,
             friend_acts,
+            others,
             mission,
             near,
             chosen: is,
@@ -10770,6 +10792,50 @@ pub unsafe fn filmed(
         crate::film_log::host(told, away, Some((place, turn, wide)));
         (is && good).then_some((place, turn, wide))
     }
+}
+
+/// Whether the camera of a scene has not moved at all for longer than a shot of
+/// the story lasts. `None` when there is none.
+fn stands(view: Option<[[f32; 3]; 2]>) -> bool {
+    const LONG: Duration = Duration::from_secs(12);
+    static SINCE: Mutex<Option<([[f32; 3]; 2], Instant)>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(view) = view else {
+        *since = None;
+        return false;
+    };
+    let same = |old: &[[f32; 3]; 2]| apart(old[0], view[0]) < 0.02 && apart(old[1], view[1]) < 0.01;
+    match &*since {
+        Some((old, at)) if same(old) => at.elapsed() > LONG,
+        _ => {
+            *since = Some((view, Instant::now()));
+            false
+        }
+    }
+}
+
+/// Whether people around there have a part in a scene. Looked up a few times a
+/// second.
+unsafe fn others_act(place: [f32; 3]) -> bool {
+    const PEOPLE: usize = 3;
+    const REACH: f32 = 30.0;
+    const FRESH: Duration = Duration::from_millis(250);
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, is)) = last.filter(|l| l.0.elapsed() < FRESH) {
+        return is;
+    }
+    let is = unsafe { everyone(PEOPLE) }
+        .into_iter()
+        .any(|(_, who)| unsafe {
+            let there = crate::car::place_of(&matrix(who));
+            apart(there, place) < REACH && has_handle(who) && {
+                let who = handle(who);
+                who[0] != 0 && in_scene(who)
+            }
+        });
+    *last = Some((Instant::now(), is));
+    is
 }
 
 /// The order the scripts name the three turns in.
@@ -10793,6 +10859,48 @@ static FOCUSED: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 const FOCUS_MOVE: f32 = 5.0;
 /// The plain camera of the scripts.
 const PLAIN_CAMERA: u32 = 0x0192_86A9;
+/// The file scripts load before they make one, when they name no other. The
+/// guest's game runs no mission that would.
+const USUAL_CAMERAS: u32 = 0x39DD_20A5;
+
+/// Has the file for the host's scenes ready before the first one starts.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn ready_cameras() {
+    const AGAIN: Duration = Duration::from_secs(2);
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if asked.is_some_and(|a| a.elapsed() < AGAIN) {
+        return;
+    }
+    *asked = Some(Instant::now());
+    let is = |at| unsafe { call(at, &mut [USUAL_CAMERAS.into()]) & 0xFF != 0 };
+    let (there, coming) = (is(CAMERAS_THERE), is(CAMERAS_COMING));
+    let ask = !there && !coming;
+    if ask {
+        unsafe { call(LOAD_CAMERAS, &mut [USUAL_CAMERAS.into()]) };
+    }
+    crate::film_log::file(there, ask);
+}
+
+/// What the game needs to make one, for the log when it does not.
+///
+/// # Safety
+/// See `set_clock`.
+unsafe fn camera_needs() -> crate::film_log::Needs {
+    type Kind = unsafe extern "system" fn(u32, usize) -> usize;
+    let base = BASE.load(Ordering::Acquire);
+    unsafe {
+        let room = ((base + CAMERA_ROOM) as *const *const u32).read();
+        crate::film_log::Needs {
+            on: ((base + CAMERAS_ON) as *const u8).read() == 1,
+            file: call(CAMERAS_THERE, &mut [USUAL_CAMERAS.into()]) & 0xFF != 0,
+            kind: game::<Kind>(CAMERA_KIND)(PLAIN_CAMERA, 0) != 0,
+            full: room.is_null() || room.add(3).read() == room.add(4).read(),
+        }
+    }
+}
 /// Metres in one frame that are a cut.
 const CAMERA_CUT: f32 = 1.0;
 
@@ -10851,12 +10959,12 @@ pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
                 let _lock = ScriptLock::take();
                 let director = director();
                 if director.is_null() {
-                    crate::film_log::refused(None);
+                    crate::film_log::refused(None, camera_needs());
                     return;
                 }
                 let id = game::<Make>(MAKE_CAMERA)(director, PLAIN_CAMERA);
                 if id as i32 <= 0 {
-                    crate::film_log::refused(Some(id));
+                    crate::film_log::refused(Some(id), camera_needs());
                     return;
                 }
                 game::<With>(USE_CAMERA)(director, id);
