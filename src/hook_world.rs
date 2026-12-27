@@ -188,6 +188,18 @@ pub unsafe fn name_of(person: *const u8) -> Option<u32> {
     }
 }
 
+/// Whether they are a clerk: with a name of their own, in or at a shop.
+///
+/// # Safety
+/// `person` is a person of this frame. See `set_clock`.
+pub unsafe fn serves(person: *const u8) -> bool {
+    const AT_WORK: f32 = 20.0;
+    unsafe {
+        name_of(person).is_some_and(|name| ![JASON, LUCIA].contains(&name))
+            && store_near(crate::car::place_of(&matrix(person)), AT_WORK).is_some()
+    }
+}
+
 /// Shows somebody or not, as scripts do it. They stay where they are.
 ///
 /// # Safety
@@ -285,8 +297,8 @@ pub unsafe fn parts(store: &Store) -> [Vec<Part>; 2] {
     ]
 }
 
-/// `None` when there is no such case here.
-unsafe fn case_state(store: u32, which: u32) -> Option<i32> {
+/// A case or a safe, null when there is no such one here.
+unsafe fn part_of(store: u32, kind: u32, which: u32) -> *const u8 {
     type Find = unsafe extern "system" fn(*const u8, u32, u32) -> *const u8;
     unsafe {
         let base = BASE.load(Ordering::Acquire);
@@ -294,17 +306,160 @@ unsafe fn case_state(store: u32, which: u32) -> Option<i32> {
         let many = usize::from(((base + STORES_MANY) as *const u16).read());
         let list = ((base + STORES) as *const *const u8).read();
         if list.is_null() {
-            return None;
+            return std::ptr::null();
         }
         let one = (0..many)
             .map(|i| list.add(i * 16))
-            .find(|one| one.cast::<u32>().read() == store)?;
-        let one = one.add(8).cast::<*const u8>().read();
+            .find(|one| one.cast::<u32>().read() == store)
+            .map_or(std::ptr::null(), |one| {
+                one.add(8).cast::<*const u8>().read()
+            });
         if one.is_null() {
+            return one;
+        }
+        game::<Find>(STORE_PART)(one, kind, which)
+    }
+}
+
+/// `None` when there is no such case here.
+unsafe fn case_state(store: u32, which: u32) -> Option<i32> {
+    unsafe {
+        let case = part_of(store, CASES, which);
+        (!case.is_null()).then(|| case.add(CASE_STATE).cast::<i32>().read())
+    }
+}
+
+/// What lies in a case or a safe: the number of each thing, as `everyone` has
+/// them, and whether it was taken. The first 64, a safe marks no more.
+unsafe fn lying_in(part: *const u8, safe: bool) -> Vec<(u32, bool)> {
+    const MOST: usize = 64;
+    const THINGS: u32 = 4;
+    // How many, and where: a list of things for a safe, of places for a case.
+    let (many, list) = if safe { (0x10C, 0x110) } else { (0x11C, 0x120) };
+    const SAFE_TAKEN: usize = 0x118;
+    const THING: usize = 0x10;
+    const TAKEN: usize = 0x18;
+    unsafe {
+        let many = (part.add(many).cast::<u32>().read() as usize).min(MOST);
+        let list = part.add(list).cast::<*const u8>().read();
+        if list.is_null() {
+            return Vec::new();
+        }
+        let gone = part.add(SAFE_TAKEN).cast::<u64>().read();
+        (0..many)
+            .map(|i| {
+                if safe {
+                    let one = list.cast::<u32>().add(i).read();
+                    let number = one & 0x1_FFFF | THINGS << 17 | (one >> 17 & 0x3FF) << 22;
+                    return (number, gone >> i & 1 != 0);
+                }
+                let one = list.cast::<*const u8>().add(i).read();
+                if one.is_null() {
+                    return (0x1_FFFF, false);
+                }
+                let number = one.add(THING).cast::<u32>().read();
+                (number, one.add(TAKEN).read() & 1 != 0)
+            })
+            .collect()
+    }
+}
+
+/// Anything of the game's lists by its number, null when it is gone.
+unsafe fn thing_by(number: u32) -> *const u8 {
+    let (at, kind) = (number & 0x1_FFFF, (number >> 17 & 0x1F) as usize);
+    // The game has no more kinds than this.
+    if at == 0x1_FFFF || kind > 13 {
+        return std::ptr::null();
+    }
+    unsafe {
+        list_of(kind)
+            .filter(|l| l.used(at) == Some(number >> 22))
+            .map_or(std::ptr::null(), |l| l.first.add(at as usize * l.size))
+    }
+}
+
+/// Which things were taken out of a case or a safe, a bit for each. `None`
+/// when it is not here.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn taken_from(store: u32, safe: bool, which: u32) -> Option<u64> {
+    unsafe {
+        let part = part_of(store, if safe { SAFES } else { CASES }, which);
+        if part.is_null() {
             return None;
         }
-        let case = game::<Find>(STORE_PART)(one, CASES, which);
-        (!case.is_null()).then(|| case.add(CASE_STATE).cast::<i32>().read())
+        let _lock = ScriptLock::take();
+        let all = lying_in(part, safe);
+        let taken = all.iter().enumerate().filter(|(_, one)| one.1);
+        Some(taken.fold(0, |all, (i, _)| all | 1 << i))
+    }
+}
+
+/// Takes one thing out of a case or a safe by nobody, the way the game does it
+/// for a player: it is marked, and the alarm and the rest go on, but nobody gets
+/// it. False when it did not work.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn take_from(store: u32, safe: bool, which: u32, thing: usize) -> bool {
+    /// `(part, who, what, more things)`, the same place in the list of
+    /// functions of both.
+    type Take = unsafe extern "system" fn(*const u8, *const u8, *const u8, *const [u64; 2]);
+    const TAKE: usize = 0x210;
+    /// For the log of crashes only: both have this one.
+    const WHERE: [usize; 2] = [0x2DD_F270, 0x2DF_8410];
+    unsafe {
+        let part = part_of(store, if safe { SAFES } else { CASES }, which);
+        if part.is_null() {
+            return false;
+        }
+        let one = |at: usize| lying_in(part, safe).get(at).copied();
+        let Some((number, false)) = one(thing) else {
+            return false;
+        };
+        let what = thing_by(number);
+        if what.is_null() || !is_intact(what) {
+            return false;
+        }
+        let base = BASE.load(Ordering::Acquire);
+        let at = part.cast::<*const u8>().read().add(TAKE);
+        let at = at.cast::<usize>().read();
+        // Anything else is not what was read in the game's code.
+        if at != base + WHERE[usize::from(safe)] {
+            return false;
+        }
+        let more = [0u64; 2];
+        let whole = hook_catch::guarded(at - base, || {
+            let _lock = ScriptLock::take();
+            std::mem::transmute::<usize, Take>(at)(part, std::ptr::null(), what, &more);
+        });
+        whole && one(thing).is_some_and(|t| t.1)
+    }
+}
+
+/// A thing that the friend took and that still lies there goes away.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn clear_from(store: u32, safe: bool, which: u32, thing: usize) -> bool {
+    const THINGS: u8 = 4;
+    unsafe {
+        let part = part_of(store, if safe { SAFES } else { CASES }, which);
+        if part.is_null() {
+            return false;
+        }
+        let Some((number, true)) = lying_in(part, safe).get(thing).copied() else {
+            return false;
+        };
+        let what = thing_by(number);
+        if what.is_null() || !is_intact(what) || what.add(0x30).read() != THINGS {
+            return false;
+        }
+        hook_catch::guarded(REMOVE_OBJECT, || {
+            let _lock = ScriptLock::take();
+            game::<unsafe extern "system" fn(*const u8, u8)>(REMOVE_OBJECT)(what, 0);
+        })
     }
 }
 

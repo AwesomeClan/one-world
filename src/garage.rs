@@ -608,7 +608,11 @@ impl Garage {
                         place_of(&hook::matrix(target)),
                         place_of(&hook::matrix(source.person)),
                     ) < 18.
-                    && !hook::mission_runs()
+                    // Clerks put up their hands, see `common`.
+                    && !hook::hook_world::serves(target)
+                    // Nobody of the mission itself: its script would not know.
+                    && (!hook::mission_runs()
+                        || hook::by_chance(target) && !hook::manner(hook::handle(target)).kept)
                 {
                     hook::intimidate(hook::handle(target), source.handle);
                 }

@@ -73,84 +73,101 @@ pub fn theirs(other: &str) -> String {
     }
 }
 
-/// One update per game frame. Polling the overlay more often must not
-/// change the motion. Coordinates below are measured in a 1080p picture.
-const OLD: Duration = Duration::from_millis(110);
+/// The game may stand still for so long, and the name stays where it is.
+const OLD: Duration = Duration::from_millis(400);
+/// So long the head may be off the picture before the name goes: the game's
+/// answer can fail for a frame or two.
+const MISSED: Duration = Duration::from_millis(120);
+/// Coordinates below are measured in a 1080p picture.
 const SCALE: [f32; 2] = [1920., 1080.];
+/// What moves less than this shakes; more than this is followed at once.
+const SHAKES: f32 = 5.;
 
 #[derive(Clone, Copy)]
 struct Track {
     point: [f32; 2],
-    last: Instant,
-    jump: Option<[f32; 2]>,
-    pan: [f32; 2],
+    /// When we were told last, and when that was a place.
+    told: Instant,
+    seen: Instant,
 }
 
-fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
-    ((a[0] - b[0]) * SCALE[0]).hypot((a[1] - b[1]) * SCALE[1])
-}
-
+/// One for each frame of the game. Nothing is ever held back: a camera that
+/// turns fast is no mistake.
 fn update(track: &mut Option<Track>, next: [f32; 2], now: Instant) {
     if !next.iter().all(|v| (0.0..=1.0).contains(v)) {
-        *track = None;
+        miss(track, now);
         return;
     }
-    let Some(t) = track.as_mut().filter(|t| now.duration_since(t.last) < OLD) else {
-        *track = Some(Track {
-            point: next,
-            last: now,
-            jump: None,
-            pan: [0.; 2],
-        });
-        return;
-    };
-    let d = distance(t.point, next);
-    // Ignore a single wild projection. A camera cut or a fast pan
-    // is confirmed by the next frame in the same direction.
-    let delta = [next[0] - t.point[0], next[1] - t.point[1]];
-    let continuing = distance(delta, t.pan) < d * 0.65;
-    if d > 18. && !continuing {
-        let confirmed = t
-            .jump
-            .is_some_and(|p| distance(next, p) < d.max(distance(p, t.point)));
-        if confirmed {
-            let p = t.jump.unwrap_or(t.point);
-            t.pan = [next[0] - p[0], next[1] - p[1]];
-            t.point = next;
-            t.last = now;
-            t.jump = None;
-        } else {
-            t.jump = Some(next);
+    let point = match track.as_ref() {
+        Some(t) => {
+            let off = [next[0] - t.point[0], next[1] - t.point[1]];
+            let far = (off[0] * SCALE[0]).hypot(off[1] * SCALE[1]);
+            let part = (far / SHAKES).clamp(0.35, 1.);
+            [t.point[0] + off[0] * part, t.point[1] + off[1] * part]
         }
-        return;
+        None => next,
+    };
+    *track = Some(Track {
+        point,
+        told: now,
+        seen: now,
+    });
+}
+
+fn miss(track: &mut Option<Track>, now: Instant) {
+    if let Some(t) = track {
+        t.told = now;
     }
-    t.jump = None;
-    t.pan = delta;
-    let dt = now.duration_since(t.last).as_secs_f32();
-    t.last = now;
-    // Rest within a small radius, ease small movements and follow pans
-    // immediately. The lag is capped at three reference pixels.
-    if d <= 1.5 {
-        return;
-    }
-    let tau = 0.045 / (1. + (d / 6.).powi(2));
-    let fraction = (1. - (-dt / tau).exp()).max(1. - 3. / d);
-    for (v, target) in t.point.iter_mut().zip(next) {
-        *v += (target - *v) * fraction;
+    track.take_if(|t| now - t.seen >= MISSED);
+}
+
+/// `None` when the head is not on the picture right now.
+pub fn head_at(spot: Option<[f32; 2]>) {
+    let (mut track, now) = (locked(&SPOT), Instant::now());
+    match spot {
+        Some(point) => update(&mut track, point, now),
+        None => miss(&mut track, now),
     }
 }
 
-pub fn head_at(spot: Option<[f32; 2]>) {
-    let mut track = locked(&SPOT);
-    match spot {
-        Some(point) => update(&mut track, point, Instant::now()),
-        None => *track = None,
-    }
+/// Nobody is there to have a name.
+pub fn no_head() {
+    *locked(&SPOT) = None;
 }
 
 pub fn head() -> Option<[f32; 2]> {
     locked(&SPOT)
         .as_ref()
-        .filter(|t| t.last.elapsed() < OLD)
+        .filter(|t| t.told.elapsed() < OLD)
         .map(|t| t.point)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fast_turn_is_followed_at_once() {
+        let now = Instant::now();
+        let mut track = None;
+        for (i, x) in [0.2, 0.3, 0.25, 0.6].into_iter().enumerate() {
+            update(
+                &mut track,
+                [x, 0.5],
+                now + Duration::from_millis(33) * i as u32,
+            );
+            assert!((track.unwrap().point[0] - x).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn one_missed_frame_does_not_hide_it() {
+        let now = Instant::now();
+        let mut track = None;
+        update(&mut track, [0.5; 2], now);
+        miss(&mut track, now + Duration::from_millis(40));
+        assert!(track.is_some());
+        miss(&mut track, now + Duration::from_millis(200));
+        assert!(track.is_none());
+    }
 }

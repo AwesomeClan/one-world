@@ -103,6 +103,17 @@ unsafe extern "system" {
     fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, how: u32) -> i32;
 }
 
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
+}
+
+/// Waits until Windows has put the next picture together. False if it can't.
+pub fn next_picture() -> bool {
+    // SAFETY: takes nothing and only waits.
+    unsafe { DwmFlush() >= 0 }
+}
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(dc: Handle) -> Handle;

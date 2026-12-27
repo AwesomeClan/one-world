@@ -68,7 +68,7 @@ fn everyone_is_announced_once() {
             _ => false,
         };
         let now = start + Duration::from_millis(tenth * 100);
-        told.extend(visits.step(there, now).map(|v| (v, tenth)));
+        told.extend(visits.step(there, false, now).map(|v| (v, tenth)));
     }
     assert_eq!(told, [(Visit::Joined, 70), (Visit::Left, 680)]);
 }

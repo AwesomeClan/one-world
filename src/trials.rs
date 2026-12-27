@@ -280,8 +280,11 @@ pub unsafe fn frame(trip: bool) {
             hook::toast("One World", "Turned off after errors. F6 turns it on", 8.0);
         }
         if me.is_some() && ON.load(Ordering::Relaxed) {
-            let there = LINK.get().and_then(Link::friend).is_some();
-            if let Some(visit) = with(|t| t.visits.step(there, now)) {
+            // One who pauses or loads is quiet, and still there.
+            let link = LINK.get();
+            let there = link.and_then(Link::friend).is_some();
+            let on = link.is_some_and(Link::connected);
+            if let Some(visit) = with(|t| t.visits.step(there, on, now)) {
                 tell(visit, false);
             }
         }

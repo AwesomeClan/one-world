@@ -755,6 +755,8 @@ const PICKUP_PART: usize = 0xAD_FB80;
 /// game asks it for the prompt too. `how` is 1 for walking there, 7 by hand.
 const MAY_TAKE: usize = 0xD0_F490;
 const CREATE_PICKUP: usize = 0x4C1_2CA0;
+/// What a new item is put into, null while the game has none.
+const PICKUPS_READY: usize = 0xA5_4D90;
 const PICKUP_OBJECT: usize = 0x4C1_3B20;
 /// `BLOCK_PICKUP_FROM_PLAYER_COLLECTION`: the thing, on or off.
 const KEEP_FROM: usize = 0x4C1_7810;
@@ -878,7 +880,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 447] = [
+const EXPECTED: [(usize, &[u8]); 448] = [
     (
         OF_MISSION,
         &[
@@ -3930,6 +3932,13 @@ const EXPECTED: [(usize, &[u8]); 447] = [
             0x51, 0x48,
         ],
     ),
+    (
+        PICKUPS_READY,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89, 0xf1, 0xe8,
+            0xde, 0xd0,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -3941,6 +3950,7 @@ unsafe extern "system" {
         bytes: u32,
         needed: *mut u32,
     ) -> i32;
+    fn VirtualQuery(at: *const c_void, to: *mut [u64; 6], size: usize) -> usize;
     fn VirtualAlloc(at: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualProtect(at: *const c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn FlushInstructionCache(process: *mut c_void, at: *const c_void, size: usize) -> i32;
@@ -7043,14 +7053,71 @@ pub unsafe fn everyone(kind: usize) -> Vec<(u32, *const u8)> {
         let Some(list) = list_of(kind) else {
             return Vec::new();
         };
+        let mut memory = Memory::new();
         (0..list.count)
             .filter_map(|at| {
                 let used = list.used(at)?;
                 let number = at | (kind as u32) << 17 | used << 22;
                 let one = list.first.add(at as usize * list.size);
-                is_intact(one).then_some((number, one))
+                // The game marks a place as used before there is memory for it.
+                (memory.has(one as usize, list.size) && is_intact(one)).then_some((number, one))
             })
             .collect()
+    }
+}
+
+/// What of the game's memory can be read, as Windows says.
+#[derive(Default)]
+struct Memory {
+    bad: std::ops::Range<usize>,
+}
+
+thread_local! {
+    /// The stretches that were fine, and since when we know: asking takes long
+    /// for a big one, and the lists are gone through many times a frame.
+    static FINE: RefCell<(Option<Instant>, Vec<std::ops::Range<usize>>)> =
+        const { RefCell::new((None, Vec::new())) };
+}
+
+impl Memory {
+    fn new() -> Memory {
+        const KNOWN: Duration = Duration::from_secs(1);
+        FINE.with_borrow_mut(|(since, fine)| {
+            if since.is_none_or(|t| t.elapsed() >= KNOWN) {
+                *since = Some(Instant::now());
+                fine.clear();
+            }
+        });
+        Memory::default()
+    }
+
+    fn has(&mut self, at: usize, size: usize) -> bool {
+        self.readable(at) && self.readable(at + size - 1)
+    }
+
+    fn readable(&mut self, at: usize) -> bool {
+        const THERE: u32 = 0x1000;
+        const NOT_TO_READ: u32 = 0x101;
+        if FINE.with_borrow(|(_, fine)| fine.iter().any(|f| f.contains(&at))) {
+            return true;
+        }
+        if self.bad.contains(&at) {
+            return false;
+        }
+        let mut about = [0u64; 6];
+        // SAFETY: a plain question, with room for the answer.
+        if unsafe { VirtualQuery(at as _, &mut about, size_of_val(&about)) } == 0 {
+            return false;
+        }
+        let part = about[0] as usize..(about[0] + about[3]) as usize;
+        let (state, how) = (about[4] as u32, (about[4] >> 32) as u32);
+        let good = state == THERE && how != 0 && how & NOT_TO_READ == 0;
+        if good {
+            FINE.with_borrow_mut(|(_, fine)| fine.push(part));
+        } else {
+            self.bad = part;
+        }
+        good
     }
 }
 
@@ -11512,6 +11579,14 @@ pub unsafe fn order_item(id: u32, place: [f32; 3], item: &Gun) -> bool {
     let mut args = [0; 12];
     args[..6].copy_from_slice(&[item.kind.into(), x | y << 32, z, ONCE, many, 1]);
     unsafe {
+        // Without this the game makes half of one and then crashes.
+        let ready = {
+            let _lock = ScriptLock::take();
+            game::<unsafe extern "system" fn() -> usize>(PICKUPS_READY)() != 0
+        };
+        if !ready {
+            return false;
+        }
         let made = call_wide(CREATE_PICKUP, &mut args);
         if made[0] == 0 {
             return false;

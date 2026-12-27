@@ -1681,6 +1681,12 @@ impl Street {
                 "no human"
             } else if POLICE.contains(&how.group) {
                 "police"
+            } else if hook::hook_world::serves(person) {
+                // The friend's game knows nothing of their shop.
+                "a clerk"
+            } else if hook::surrendered(handle) || hook::hook_world::hands_up(person) {
+                // Over there they would forget that they are scared.
+                "gives up"
             } else if hook::upset(handle) && !(asked && how.flees) && !at_us {
                 if how.flees { "flees" } else { "fights" }
             } else if !asked && how.busy && !at_us {

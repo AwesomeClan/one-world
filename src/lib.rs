@@ -9,7 +9,6 @@ pub mod arms;
 pub mod bars;
 pub mod battle;
 pub mod boot;
-pub mod bridge;
 pub mod broken;
 pub mod car;
 pub mod cash;
@@ -2018,6 +2017,7 @@ unsafe fn next_steps() -> Vec<Step> {
         me,
         body: None,
         friend: friend.as_ref().map(|f| (f.place, f.health)),
+        aim: friend.as_ref().and_then(|f| f.aim),
         burning: friend.as_ref().is_some_and(|f| f.burning),
         ours: st.car.map(|c| c.id),
         theirs: friend.as_ref().and_then(|f| f.car).map(|c| c.id),
@@ -3105,7 +3105,11 @@ fn show_name(link: &'static Link) {
             let module = MODULE.load(Ordering::Relaxed) as _;
             screen.show(module, game, view);
         }
-        std::thread::sleep(Duration::from_millis(if at.is_some() { 5 } else { 16 }));
+        // Once for each picture that Windows puts together: moved at any other
+        // time the name would jump.
+        if at.is_none() || !overlay::next_picture() {
+            std::thread::sleep(Duration::from_millis(if at.is_some() { 5 } else { 16 }));
+        }
     }
 }
 

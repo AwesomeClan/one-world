@@ -81,6 +81,8 @@ pub struct Scene {
     pub body: Option<(Someone, bool)>,
     /// Where the friend is and how well.
     pub friend: Option<([f32; 3], u8)>,
+    /// Whom the friend aims at, by the host's number.
+    pub aim: Option<u32>,
     pub burning: bool,
     /// The cars we and the friend are at the wheel of.
     pub ours: Option<u32>,
@@ -264,7 +266,7 @@ impl Battle {
     /// # Safety
     /// See `hook::set_clock`.
     pub unsafe fn stop(&mut self, link: Option<&Link>) {
-        crate::names::head_at(None);
+        crate::names::no_head();
         hook::set_front(None);
         hook::free_map();
         if let Some(link) = link {
@@ -315,6 +317,7 @@ impl Battle {
                 me: scene.me,
                 body,
                 friend: Some(friend),
+                aim: scene.aim,
             };
             self.common.step(link, &common);
             if let Some((body, own)) = scene.body
@@ -417,7 +420,11 @@ impl Battle {
                     above(anchor, me)
                 })
                 .flatten();
-            crate::names::head_at(label);
+            if their.is_null() {
+                crate::names::no_head();
+            } else {
+                crate::names::head_at(label);
+            }
             self.copies.step();
             self.their_doors.step();
             let copies = scene.copies.iter();

@@ -150,8 +150,10 @@ const STAYS: Duration = Duration::from_secs(2);
 const GONE: Duration = Duration::from_secs(8);
 
 impl Visits {
-    /// `there`: they are in the game. Only asked while we are in it too.
-    pub fn step(&mut self, there: bool, now: Instant) -> Option<Visit> {
+    /// `there`: they are in the game, `on`: their game still answers. Only
+    /// asked while we are in it too.
+    pub fn step(&mut self, there: bool, on: bool, now: Instant) -> Option<Visit> {
+        let there = there || self.here && on;
         if there == self.here {
             self.since = None;
             return None;

@@ -44,6 +44,17 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.7. None of it has been tried in the game yet:
+
+- The name above your friend's head keeps up when the camera turns fast, and no longer
+  blinks.
+- Clerks put up their hands when the guest aims at them, also in a mission, and people who
+  gave up stay scared.
+- What one of you takes out of a case, a till or a safe is gone for the other one too, also
+  in a mission. Only the one who takes it gets it. F4, Shared tills and loot, has to be on.
+- Two crashes and a freeze in the guest's game are fixed.
+- No more "Player left your session" while your friend only pauses.
+
 New in 0.17.6 (0.17.4 and 0.17.5 were never published). None of it has been tried in the
 real game yet:
 
@@ -79,7 +90,7 @@ If the game closes at the start with this version, put an empty file
 `one-world-no-code-log.txt` into the `mods` folder: it turns the counting of functions off. An
 empty file `one-world-placed-cars.txt` brings back the old way your friend's car is shown.
 
-It connects to 0.17.0 and later, but both of you need 0.17.6 for the new things. Not
+It connects to 0.17.0 and later, but both of you need 0.17.7 for the new things. Not
 tried in the real game yet.
 
 New in 0.17.2:
@@ -358,7 +369,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.6`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.7`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
