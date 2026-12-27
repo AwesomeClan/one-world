@@ -95,7 +95,21 @@ const EVENTS: [u32; 3] = [
 ];
 /// Of the interactive ones: somebody at the till of a shop, who waits for a
 /// gun. Each game has its own, for its own player.
-const CASHIER: u32 = 0xE4DF_46D5;
+pub const CASHIER: u32 = 0xE4DF_46D5;
+
+/// The missions themselves, of all that hangs on the story.
+pub fn is_mission(kind: u32) -> bool {
+    const MISSIONS: [u32; 3] = [
+        0x303B_6E25, // storymission
+        0x9258_E032, // charactermission
+        0x98EB_7FE1, // contactmission
+    ];
+    MISSIONS.contains(&kind)
+}
+
+pub fn is_own(kind: u32) -> bool {
+    sort_of(kind) == Sort::Own
+}
 
 pub fn sort_of(kind: u32) -> Sort {
     match kind {
@@ -818,9 +832,13 @@ impl Clerks {
         [host, story]: [bool; 2],
         aim: (Option<u32>, Handle),
         all: &[One],
-        (player, me): (Handle, [f32; 3]),
+        (player, me, friend): (Handle, [f32; 3], [f32; 3]),
         now: Instant,
     ) {
+        /// The host this near to a clerk of the guest's, and no more, metres. As
+        /// for the customers, see `street`.
+        const WITH: f32 = 40.0;
+        const NO_MORE: f32 = 60.0;
         /// Closer than this we ask what they are up to.
         const CLOSE: f32 = 25.0;
         self.body = aim.1;
@@ -894,7 +912,12 @@ impl Clerks {
             };
             // The host's game has no copies of the guest's people.
             let deals = their.how & BUSY != 0 && !self.busy.contains_key(name);
-            let theirs = !host && (story || deals);
+            // Together in a shop it is the host's clerk, mission or not: an aim
+            // at one's own would leave the other's cold.
+            let hidden = self.hidden.contains_key(name);
+            let near = if hidden { NO_MORE } else { WITH };
+            let with = apart(one.place, friend) < near && unsafe { world::serves(one.person) };
+            let theirs = !host && (story || deals || with);
             if host {
                 let up = their.how & (GIVES_UP | DEAD) == GIVES_UP;
                 unsafe { self.follow(*name, one, handle, up) };
@@ -1954,7 +1977,7 @@ impl Common {
                             [scene.host, true],
                             (scene.aim, their_body(scene)),
                             &all,
-                            (player(scene), ours),
+                            (player(scene), ours, friend),
                             now,
                         );
                     }
@@ -1986,7 +2009,7 @@ impl Common {
                     [scene.host, false],
                     (scene.aim, their_body(scene)),
                     &all,
-                    (player(scene), ours),
+                    (player(scene), ours, friend),
                     now,
                 );
             } else {

@@ -9917,7 +9917,47 @@ pub unsafe fn mission_runs() -> bool {
         f.share();
         true
     });
-    all.iter().any(|k| k.1)
+    let parts = all.iter().any(|k| k.1);
+    drop(all);
+    parts && unsafe { real_mission() }
+}
+
+/// Whether the game's own list of what runs has a mission in it. Events in the
+/// street and shops have parts as well. The list alone is not enough either: a
+/// mission that is only offered is in it too.
+///
+/// # Safety
+/// See `set_clock`.
+unsafe fn real_mission() -> bool {
+    /// Asked for several times a frame.
+    const LOOK: Duration = Duration::from_millis(200);
+    const MOST_NAMED: usize = 8;
+    type Looked = Option<(Instant, bool, Vec<(u32, u32)>)>;
+    static LAST: Mutex<Looked> = Mutex::new(None);
+    let last = || LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, real, _)) = &*last()
+        && at.elapsed() < LOOK
+    {
+        return *real;
+    }
+    let runs = unsafe { hook_world::running(|s| !crate::common::is_own(s.kind)) };
+    let real = runs.iter().any(|s| crate::common::is_mission(s.kind));
+    let mut names: Vec<_> = runs.iter().map(|s| (s.kind, s.name)).collect();
+    names.sort_unstable();
+    let old = last().replace((Instant::now(), real, names.clone()));
+    if old.is_none_or(|o| (o.1, &o.2) != (real, &names)) {
+        let many = names.len();
+        names.sort_by_key(|n| !crate::common::is_mission(n.0));
+        names.truncate(MOST_NAMED);
+        crate::say(&format!(
+            "mission: a script has parts, {}; {many} run, sort and name: {names:x?}",
+            match real {
+                true => "a real mission",
+                false => "but NO real mission runs",
+            }
+        ));
+    }
+    real
 }
 
 fn missions() -> MutexGuard<'static, Vec<(u32, bool)>> {
@@ -10235,13 +10275,19 @@ unsafe extern "system" fn story<const WHICH: usize>(asked: *mut Call) {
 unsafe extern "system" fn section<const WHICH: usize>(asked: *mut Call) {
     if !BY_MOD.get() && unsafe { (*asked).kind } >= 0 {
         let thread = unsafe { this_thread() };
+        // Whoever waits at a till for a gun says so too, near every shop.
+        let part = unsafe { (*asked).args.read() } as u32;
+        let has_parts = WHICH == 8 && part != crate::common::CASHIER;
         let mut all = missions();
         let was = all.contains(&(thread, true));
+        if has_parts && !was {
+            crate::say(&format!("mission: script {thread} has parts, now {part:x}"));
+        }
         all.retain(|k| k.0 != thread);
         if all.len() >= MOST_MISSIONS {
             all.remove(0);
         }
-        all.push((thread, was || WHICH == 8));
+        all.push((thread, was || has_parts));
     }
     type OwnSection = unsafe extern "system" fn(*mut Call);
     let own = OWN_STORY[WHICH].load(Ordering::Acquire);
