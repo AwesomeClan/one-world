@@ -44,6 +44,13 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.15.3:
+
+- Fixed a crash that 0.15.2 brought: the game ended when the mod asked whom somebody near
+  the guest is fighting. It hit the host, and could hit the guest too.
+
+It connects to 0.15.2, but both of you should update.
+
 New in 0.15.2:
 
 - The guest's fists: people the guest punches, pushes or slaps are handed to the guest's
@@ -222,7 +229,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.15.2`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.15.3`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

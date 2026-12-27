@@ -377,6 +377,8 @@ const IN_FIST_FIGHT: usize = 0x4BD_0AF0;
 /// `GET_MELEE_TARGET_FOR_PED(person)` and `TASK_COMBAT_PED(person, whom, 0, 0,
 /// for how long, 0)`, which most scripts give no end.
 const FIST_TARGET: usize = 0x4BC_B5B0;
+/// `fn(number of a person)`: what they do and want, null without it.
+const MIND: usize = 0x4DA_10F0;
 const FIGHT: usize = 0x44C_4990;
 /// `IS_ENTITY_TOUCHING_ENTITY(one, other)`.
 const TOUCH: usize = 0x3C0_E5A0;
@@ -754,7 +756,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 374] = [
+const EXPECTED: [(usize, &[u8]); 375] = [
     (
         OF_MISSION,
         &[
@@ -3295,6 +3297,13 @@ const EXPECTED: [(usize, &[u8]); 374] = [
             0x52, 0x40,
         ],
     ),
+    (
+        MIND,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a,
+            0x81, 0xe1,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4151,6 +4160,9 @@ pub fn enter_held() -> bool {
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn entering([a, b]: Handle) -> *const u8 {
+    if !unsafe { minded([a, b]) } {
+        return std::ptr::null();
+    }
     unsafe {
         let back = call_wide(ENTERING, &mut [a, b, 0]);
         vehicle([back[0], back[1]])
@@ -4314,12 +4326,32 @@ pub(crate) unsafe fn fight([a, b]: Handle, [x, y]: Handle) {
     let no_end = u64::from(u32::MAX);
     unsafe { call(FIGHT, &mut [a, b, x, y, 0, 0, no_end, 0]) };
 }
+/// Whether the game keeps what this person does and wants. It has room for that
+/// for some of the people only, and `FIST_TARGET` and `ENTERING` read it without
+/// looking: that ended the host's game.
+///
+/// # Safety
+/// See `manner`.
+unsafe fn minded(who: Handle) -> bool {
+    if who[0] == 0 {
+        return false;
+    }
+    unsafe {
+        let person = person(who);
+        if person.is_null() {
+            return false;
+        }
+        let number = person.add(0x9C).cast::<u32>().read();
+        let _lock = ScriptLock::take();
+        !game::<unsafe extern "system" fn(u32) -> *const u8>(MIND)(number).is_null()
+    }
+}
 /// Whom somebody is in a fist fight with, null for nobody.
 ///
 /// # Safety
 /// See `manner`.
 pub(crate) unsafe fn fist_target([a, b]: Handle) -> *const u8 {
-    if a == 0 {
+    if !unsafe { minded([a, b]) } {
         return std::ptr::null();
     }
     unsafe {
