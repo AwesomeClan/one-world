@@ -40,6 +40,8 @@ const TURNS: Duration = Duration::from_millis(700);
 const STOPS: Duration = Duration::from_millis(500);
 /// Longer than this nobody needs.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Getting into a car of the street takes no longer than this.
+const HANGS: Duration = Duration::from_secs(4);
 /// In place of a seat: they do not get in after all.
 pub const NOT: i8 = -2;
 
@@ -230,7 +232,9 @@ pub struct Garage {
     pub ride: bool,
     press: Press,
     threatened: Option<(u32, Instant)>,
-    jack: Option<(u32, Instant)>,
+    /// The car of the street we are getting into, since when, and when that was
+    /// last seen.
+    jack: Option<(u32, Instant, Instant)>,
     /// Take the friend's car, asked for by the player.
     pub take: bool,
     /// The one we take, until the friend is out of it.
@@ -534,48 +538,60 @@ impl Garage {
                 self.drove = Some(id);
             }
         }
-        // A mirrored driver cannot finish the normal AI exit task.
-        // Reserve only the targeted street driver's seat during entry.
+        // A driver of the host's street who is dragged out is not put back, and
+        // the host's game does the same with the real one.
+        let their_seat = friend.and_then(|f| f.seat);
+        let free = self.getting.is_none() && self.taking.is_none();
         let target = me
-            .filter(|_| !host && friend.is_some() && mine.is_none() && hook::enter_held())
+            .filter(|_| !host && friend.is_some() && mine.is_none() && free)
             .and_then(|m| unsafe {
                 let v = hook::entering(m.handle);
                 if v.is_null() {
                     return None;
                 }
                 let id = street.id_of(false, v)?;
-                (apart(
-                    place_of(&hook::matrix(m.person)),
-                    place_of(&hook::matrix(v)),
-                ) < WALKS)
+                let wheel =
+                    hook::seat_ahead(m.handle) == i32::from(WHEEL) || hook::jacking(m.handle);
+                let place = |at| place_of(&hook::matrix(at));
+                (wheel
+                    && their_seat != Some((id, WHEEL))
+                    && apart(place(m.person), place(v)) < WALKS)
                     .then_some((id, v, m.handle))
             });
+        let now = Instant::now();
         if let Some((id, v, who)) = target {
             if self.jack.is_none_or(|j| j.0 != id) {
-                self.jack = Some((id, Instant::now()));
+                self.jack = Some((id, now, now));
+                out.getting = Some((id, WHEEL));
+                out.news.push(format!("getting into {id:x} of the street"));
             }
-            if self.jack.is_some_and(|j| j.1.elapsed() >= LONG) {
-                if street.reserved != Some(id) {
-                    for rider in unsafe { street.riders(false, v) } {
-                        if unsafe { hook::seat_of(rider) } == i32::from(WHEEL) {
-                            out.work.push(Work::GetOut(rider));
-                        }
-                    }
-                    street.reserved = Some(id);
-                }
-                if self.jack.is_some_and(|j| j.1.elapsed() >= AGAIN) && again(&mut self.moved_me) {
+            street.reserved = Some(id);
+            if let Some((_, since, seen)) = &mut self.jack {
+                *seen = now;
+                if now - *since >= HANGS && again(&mut self.moved_me) {
+                    let riders = unsafe { street.riders(false, v) };
+                    let drives = |r: &*const u8| unsafe { hook::seat_of(*r) } == i32::from(WHEEL);
+                    out.work
+                        .extend(riders.into_iter().filter(drives).map(Work::GetOut));
                     out.work
                         .push(Work::Sit(who, unsafe { hook::handle(v) }, WHEEL));
+                    out.news.push(format!("put at the wheel of {id:x}"));
                 }
-            } else {
-                street.reserved = None;
             }
-        } else {
-            self.jack = None;
-            street.reserved = None;
+        } else if let Some((id, since, seen)) = self.jack {
+            let long = (now - since).as_secs_f32();
+            if out.seat == Some((id, WHEEL)) {
+                out.news
+                    .push(format!("{id:x} of the street is ours after {long:.1} s"));
+                (self.jack, street.reserved) = (None, None);
+            } else if now - seen >= STOPS || friend.is_none() {
+                out.getting = Some((id, NOT));
+                out.news
+                    .push(format!("left {id:x} alone after {long:.1} s"));
+                (self.jack, street.reserved) = (None, None);
+            }
         }
         let at_wheel = out.seat.filter(|s| s.1 == WHEEL).map(|s| s.0);
-        let their_seat = friend.and_then(|f| f.seat);
         // Player and crowd snapshots arrive independently. Never let a
         // stale street pose reclaim the other player's seat.
         street.remote_seat = their_seat;
@@ -885,6 +901,11 @@ impl Garage {
             out.work.push(Work::Drive(v, t, Vec::new()));
         }
         out
+    }
+
+    /// Whether we drove it last.
+    pub fn is_ours(&self, car: u32) -> bool {
+        self.drove == Some(car)
     }
 
     fn get_in(&mut self, me: Option<Someone>, id: u32, car: Handle, seat: i8, out: &mut Shared) {

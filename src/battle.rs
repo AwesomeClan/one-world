@@ -151,6 +151,7 @@ pub struct Battle {
     /// that was last looked at.
     says: talk::Told,
     broken: Broken,
+    shove: crate::shove::Shove,
     words: HashMap<u32, u32>,
     listened: Option<Instant>,
     sung: Option<Instant>,
@@ -205,6 +206,21 @@ const TOGETHER: f32 = 25.0;
 const SONGS: Duration = Duration::from_secs(2);
 const IN_TUNE: f32 = 0.7;
 const SONG_TRIES: u8 = 5;
+
+/// Where on the screen the name of somebody goes, if we are close enough.
+///
+/// # Safety
+/// Both are people of this frame, or `me` is null.
+unsafe fn above(them: *const u8, me: *const u8) -> Option<[f32; 2]> {
+    /// Metres from the middle of somebody to over their hair.
+    const HAIR: f32 = 1.0;
+    const SEEN: f32 = 120.0;
+    unsafe {
+        let [x, y, z] = place_of(&hook::matrix(them));
+        let far = me.is_null() || apart(place_of(&hook::matrix(me)), [x, y, z]) > SEEN;
+        (!far).then(|| hook::on_screen([x, y, z + HAIR])).flatten()
+    }
+}
 
 impl Battle {
     /// Nothing is shared any more.
@@ -339,6 +355,13 @@ impl Battle {
                 self.cash.step(link, scene.host, false);
                 self.store.step(place_of(&hook::matrix(me)));
             }
+            if let Some(me) = scene.me.filter(|_| !me.is_null()) {
+                let copies = scene.car_copies.iter().map(|c| c.2);
+                let theirs = Some(their_car).filter(|c| *c != car);
+                let cars: Vec<_> = copies.chain(theirs).collect();
+                self.shove.step(me, &cars);
+            }
+            crate::names::head_at((!their.is_null()).then(|| above(their, me)).flatten());
             self.copies.step();
             self.their_doors.step();
             let copies = scene.copies.iter();

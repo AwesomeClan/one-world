@@ -179,6 +179,10 @@ const CAR: [f32; 3] = [1.0, 2.4, 2.0];
 const ROLLS: f32 = 2.0;
 /// Faster than this it was put somewhere else.
 const JUMPS: f32 = 90.0;
+/// Things that move so often without anything hitting them fly or are blown
+/// about. Each game has its own, and there is nothing to share.
+const DRIFTS: u32 = 4;
+const DRIFTING: Duration = Duration::from_secs(30);
 /// Between two lines in the log.
 const SAYS: Duration = Duration::from_secs(5);
 
@@ -229,6 +233,8 @@ pub struct Broken {
     me: Option<[f32; 3]>,
     looked: Option<Instant>,
     lost: Vec<Lost>,
+    /// How often things of a kind moved by themselves here.
+    drifted: HashMap<u64, (u32, Instant)>,
 }
 
 /// What is to be done to one thing here.
@@ -359,7 +365,23 @@ impl Broken {
             if flew == Some(Flies::Theirs) {
                 known.told = Some(thing.matrix);
             } else if differs(&told, &thing.matrix, PUSHED) {
-                if flew.is_some() || (place[2] - place_of(&told)[2]).abs() < LIFTED {
+                let kind = model(thing);
+                let now = Instant::now();
+                let (drifted, since) = self.drifted.entry(kind).or_insert((0, now));
+                if *drifted < DRIFTS && since.elapsed() > DRIFTING {
+                    (*drifted, *since) = (0, now);
+                }
+                if flew.is_none() && kind != 0 {
+                    *drifted += 1;
+                    if *drifted == DRIFTS {
+                        crate::say(&format!(
+                            "signs and the like: {kind:016x} moves by itself, told no more"
+                        ));
+                    }
+                }
+                if flew.is_some()
+                    || *drifted < DRIFTS && (place[2] - place_of(&told)[2]).abs() < LIFTED
+                {
                     events.push(Event::Moved(Moved {
                         model: model(thing),
                         from: if known.fixed {
@@ -462,12 +484,21 @@ impl Broken {
                 counts.not_here += u32::from(!waits);
                 if !waits && piece.is_none() && counts.not_here <= MOST_NAMED {
                     let kind = known.iter().filter(|(id, _)| model(**id) == which);
-                    let kind = kind.map(|(_, k)| k.from(first)).fold(f32::MAX, f32::min);
+                    let kind = kind.map(|(_, k)| k.from(first)).reduce(f32::min);
+                    let kind = kind.map_or("none of its kind is here".into(), |far| {
+                        format!("the next of its kind is {far:.1} m from there")
+                    });
+                    let what = match event {
+                        Event::Broke(_) => "broken",
+                        Event::Moved(_) => "moved",
+                        Event::Worn(_) => "damaged",
+                        _ => "knocked over",
+                    };
                     let any = known.values().map(|k| k.from(first)).fold(f32::MAX, f32::min);
                     let here = me.map_or(f32::MAX, |me| apart(me, first));
                     crate::say(&format!(
-                        "signs and the like: {which:016x} at {:.1} {:.1} {:.1} is not here, {here:.0} m \
-                         from us; the next of its kind is {kind:.1} m from there, anything {any:.1} m",
+                        "signs and the like: {which:016x}, {what} at {:.1} {:.1} {:.1}, is not here, \
+                         {here:.0} m from us; {kind}, anything {any:.1} m",
                         first[0], first[1], first[2]
                     ));
                 }

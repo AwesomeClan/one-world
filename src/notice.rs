@@ -103,6 +103,7 @@ impl Notices {
                 (None, true) => (number, "ours"),
                 (None, false) => (number, "only here"),
             };
+            let lives_here = !matches!(whose, "a copy" | "given to the friend");
             let mut what: Vec<String> = Vec::new();
             if at == aimed {
                 what.push("we aim at them".into());
@@ -144,7 +145,9 @@ impl Notices {
                 let (since, judged) = known.aimed[i].get_or_insert((now, false));
                 if !*judged && now - *since >= PATIENCE {
                     *judged = true;
-                    if calm {
+                    // A copy shows nothing of what they think: the game they
+                    // live in judges it.
+                    if calm && lives_here {
                         let doing = list(&doing);
                         crate::say(&format!("{name}: IGNORES the aim of {who}, does {doing}"));
                     }
@@ -156,6 +159,7 @@ impl Notices {
             }
             if let Some((what, _, before)) = known.asked.take_if(|a| now - a.1 >= PATIENCE) {
                 let answer = match calm && before == doing {
+                    true if !lives_here => "nothing to see on a copy".to_owned(),
                     true => "IGNORES it".to_owned(),
                     false => format!("did {}, now does {}", list(&before), list(&doing)),
                 };

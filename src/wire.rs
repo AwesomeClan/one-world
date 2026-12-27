@@ -91,6 +91,8 @@ pub enum Packet<'a> {
     },
     /// Health of whoever plays there, and how they are.
     Bars(crate::bars::Told),
+    /// What the player calls themselves.
+    Name(&'a [u8]),
 }
 
 /// Says which set of saves it is, from its content.
@@ -316,6 +318,10 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             amounts.iter().for_each(|v| out.extend(v.to_le_bytes()));
             out.push(*status);
         }
+        Packet::Name(name) => {
+            out.push(14);
+            out.extend(*name);
+        }
     }
     out
 }
@@ -371,6 +377,7 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
             }
             Some(Packet::Bars((all, r.byte()?)))
         }
+        14 => Some(Packet::Name(r.0)),
         _ => None,
     }
 }

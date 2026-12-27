@@ -36,6 +36,8 @@ pub enum Typed {
 #[derive(Default)]
 pub struct Chat {
     open: bool,
+    /// It is not a message that is typed but our name.
+    naming: bool,
     text: String,
     said: VecDeque<(Who, String, Instant)>,
 }
@@ -74,6 +76,7 @@ impl Chat {
     pub const fn new() -> Chat {
         Chat {
             open: false,
+            naming: false,
             text: String::new(),
             said: VecDeque::new(),
         }
@@ -87,8 +90,27 @@ impl Chat {
         self.open = true;
     }
 
+    /// For our name, with the one we have to begin with.
+    pub fn open_name(&mut self, now: &str) {
+        self.open = true;
+        self.naming = true;
+        self.text = now.to_string();
+    }
+
+    pub fn is_naming(&self) -> bool {
+        self.naming
+    }
+
+    fn longest(&self) -> usize {
+        match self.naming {
+            true => crate::names::LONGEST,
+            false => LONGEST,
+        }
+    }
+
     pub fn close(&mut self) {
         self.open = false;
+        self.naming = false;
         self.text.clear();
     }
 
@@ -100,7 +122,7 @@ impl Chat {
         }
         match key {
             Typed::Letter(c) => {
-                if !c.is_control() && self.text.chars().count() < LONGEST {
+                if !c.is_control() && self.text.chars().count() < self.longest() {
                     self.text.push(c);
                 }
                 None
@@ -151,15 +173,22 @@ impl Chat {
         }
         let mut foot = Vec::new();
         if self.open {
-            foot = lines(&format!("> {}_", self.text));
-            foot.push("Enter sends, Esc closes".into());
+            let what = if self.naming { "Your name: " } else { "> " };
+            foot = lines(&format!("{what}{}_", self.text));
+            foot.push(
+                match self.naming {
+                    true => "Enter keeps it, Esc closes",
+                    false => "Enter sends, Esc closes",
+                }
+                .into(),
+            );
         }
         Some(View {
             title: String::new(),
             lines: shown,
             foot,
             talk: true,
-            bars: None,
+            ..View::default()
         })
     }
 }

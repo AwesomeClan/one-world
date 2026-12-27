@@ -282,6 +282,10 @@ const LET_GO: usize = 0x4BC_9330;
 const CARRIED: usize = 0x4BC_AD20;
 /// Script functions for objects.
 const COLLISION: usize = 0x3C1_34D0;
+/// `SET_ENTITY_VELOCITY(thing, speed)`.
+const SET_VELOCITY: usize = 0x3C1_4F10;
+/// `GET_SCREEN_COORD_FROM_WORLD_COORD(place, across, down)`.
+const ON_SCREEN: usize = 0x3C0_C570;
 /// Makes a list ready to be worn, and puts it on someone.
 const BUILD: usize = 0x277_3C10;
 const WEAR: usize = 0x277_82F0;
@@ -801,7 +805,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 409] = [
+const EXPECTED: [(usize, &[u8]); 411] = [
     (
         OF_MISSION,
         &[
@@ -3587,6 +3591,20 @@ const EXPECTED: [(usize, &[u8]); 409] = [
             0x48, 0x8b,
         ],
     ),
+    (
+        SET_VELOCITY,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x40, 0x48,
+        ],
+    ),
+    (
+        ON_SCREEN,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x44, 0x48,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -5061,6 +5079,50 @@ unsafe fn set_matrix(thing: *const u8, to: &Matrix, car: bool) {
             }
         }
     }
+}
+
+/// Moves a person a little, as they stand.
+///
+/// # Safety
+/// `person` is a living person of this frame. See `set_clock`.
+pub unsafe fn slide(person: *const u8, to: [f32; 3]) {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let mut now = matrix(person);
+        now[3][..3].copy_from_slice(&to);
+        set_matrix(person, &now, false);
+    }
+}
+
+/// `SET_ENTITY_VELOCITY(thing, speed)`, in metres a second.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn set_velocity([a, b]: Handle, [x, y, z]: [f32; 3]) {
+    let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+    unsafe { call(SET_VELOCITY, &mut [a, b, xy, z.to_bits().into()]) };
+}
+
+/// Where on the screen a place in the world is, from 0 to 1, if it is on it.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn on_screen([x, y, z]: [f32; 3]) -> Option<[f32; 2]> {
+    let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+    let (mut across, mut down) = (0f32, 0f32);
+    let seen = unsafe {
+        call(
+            ON_SCREEN,
+            &mut [
+                xy,
+                z.to_bits().into(),
+                &raw mut across as u64,
+                &raw mut down as u64,
+            ],
+        )
+    };
+    let good = |v: f32| (0.0..=1.0).contains(&v);
+    (seen & 0xFF != 0 && good(across) && good(down)).then_some([across, down])
 }
 
 /// Puts a person somewhere who does not stand upright.
@@ -8846,11 +8908,11 @@ pub unsafe fn dents(car: *const u8) -> Option<crate::dented::Now> {
 }
 
 /// Dents a car, as the game does it after a crash: moves the points and has
-/// all that follows them made anew. `None` when it can't be dented now.
+/// all that follows them made anew. Or why it can't be dented now.
 ///
 /// # Safety
 /// See `dents`.
-pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
+pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Result<[usize; 2], String> {
     type Make = unsafe extern "system" fn(*const u8, u8);
     type Parts = [u32; 8];
     type Follow =
@@ -8860,25 +8922,31 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
         // Parts of the shape are given back below, and the physics may be at them.
         let _parts = PhysicsLock::take(PARTS_LOCK);
         let _shapes = PhysicsLock::take(SHAPES_LOCK);
-        let (body, mut dents) = dents_of(car)?;
+        let none = || "no body yet".to_owned();
+        let (body, mut dents) = dents_of(car).ok_or_else(none)?;
         if dents.is_null() {
             let id = car.add(0x9C).cast::<u32>().read();
             let harm = game::<unsafe extern "system" fn(u32) -> *const u8>(CAR_HARM)(id);
             // What the game itself asks first.
-            if harm.is_null() || harm.add(0x278).read() != 1 || harm.add(0x29C).read() & 1 == 0 {
-                return None;
+            if harm.is_null() {
+                return Err("no list of damage".into());
+            }
+            let (kind, may) = (harm.add(0x278).read(), harm.add(0x29C).read());
+            if kind != 1 || may & 1 == 0 {
+                return Err(format!("the game says no, {kind} {may:x}"));
             }
             let make = body.cast::<*const Make>().read().add(0x180 / 8).read();
             make(body, 1);
-            dents = dents_of(car)?.1;
+            dents = dents_of(car).ok_or_else(none)?.1;
             if dents.is_null() {
-                return None;
+                return Err("the game made no points".into());
             }
             game::<unsafe extern "system" fn(*const u8)>(CAR_DENTED)(harm);
         }
-        let (count, points, new) = dent_points(dents)?;
+        let points = dent_points(dents);
+        let (count, points, new) = points.ok_or("its points are not there")?;
         if count != to.len() {
-            return None;
+            return Err(format!("{count} points here, {} there", to.len()));
         }
         // The game keeps what it was after the last crash as well.
         let last = dents.add(0x150).cast::<*mut [f32; 4]>().read();
@@ -8911,7 +8979,7 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Option<[usize; 2]> {
         let follow = dents.cast::<*const Follow>().read().add(3).read();
         // The last one: this is not the physics' own work.
         follow(dents, body, &which.0[0], &which.0[1], 1, 0, 0, 1);
-        Some(dents_seen(dents))
+        Ok(dents_seen(dents))
     }
 }
 

@@ -502,6 +502,10 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
                     host: shared.host,
                     log: crate::diary::state(),
                 });
+                let name = crate::names::mine();
+                if !name.is_empty() {
+                    shared.say(&Packet::Name(name.as_bytes()));
+                }
                 shared.say(&Packet::Ping(shared.now()));
                 let offer = locked(&shared.offer).as_ref().map(|(i, b)| (*i, b.len()));
                 if let Some((id, size)) = offer {
@@ -616,6 +620,7 @@ fn receive(shared: &Shared) {
                 c.other_game.store(game, Ordering::Relaxed);
                 c.other_host.store(host, Ordering::Relaxed);
             }
+            Some(Packet::Name(name)) => crate::names::heard(name),
             Some(Packet::Ping(time)) => shared.say(&Packet::Pong(time, shared.now())),
             Some(Packet::Pong(time, there)) => {
                 let now = shared.now();

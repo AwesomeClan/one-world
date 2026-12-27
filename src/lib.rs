@@ -30,6 +30,7 @@ pub mod looks;
 pub mod map;
 pub mod marks;
 pub mod menu;
+pub mod names;
 pub mod notice;
 pub mod overlay;
 pub mod playback;
@@ -39,6 +40,7 @@ pub mod seal;
 pub mod second;
 pub mod setup;
 pub mod shed;
+pub mod shove;
 pub mod skeleton;
 pub mod stand_in;
 pub mod store;
@@ -1863,6 +1865,8 @@ pub enum Order {
     Second,
     /// Whether the guest's log goes to the host.
     Log,
+    /// To type our name.
+    Name,
 }
 
 pub fn read_order(line: &str) -> Option<Order> {
@@ -2502,9 +2506,14 @@ fn talk_begin() {
 
 /// A key of the open chat.
 pub fn talk_key(key: chat::Typed) {
-    let Some(text) = with_chat(|c| c.press(key)) else {
+    let (naming, text) = with_chat(|c| (c.is_naming(), c.press(key)));
+    let Some(text) = text else {
         return;
     };
+    if naming {
+        names::pick(&text);
+        return;
+    }
     let link = LINK.get().filter(|l| l.friend().is_some());
     if let Some(link) = link {
         link.tell(&fight::Event::Say(text.clone()));
@@ -2589,12 +2598,14 @@ pub fn robbed(car: u32) {
 
 /// The friend is on the way into a car of ours.
 pub fn gets_in(car: u32, seat: i8) {
-    GARAGE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_default()
-        .heard = Some((car, seat));
-    if seat == car::WHEEL {
+    let ours = {
+        let mut garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let garage = garage.get_or_insert_default();
+        garage.heard = Some((car, seat));
+        garage.is_ours(car)
+    };
+    // One of the street is nobody's.
+    if ours && seat == car::WHEEL {
         unsafe { hook::toast("One World", "Your friend takes your car", 6.0) };
     }
 }
@@ -2615,6 +2626,34 @@ pub fn talk_heard(text: &str) {
         .map(|c| if matches!(c, '~' | '<' | '>') { ' ' } else { c })
         .collect();
     unsafe { hook::toast("Friend", &plain, 6.0) };
+}
+
+/// The friend's name above their head, on a thread of its own: it has to keep up
+/// with the picture.
+fn show_name(link: &'static Link) {
+    let mut screen = overlay::Overlay::for_name();
+    let file = beside_dll("one-world-friend-name.txt");
+    let other = bars::name(&file, HOST.load(Ordering::Relaxed));
+    loop {
+        let at = names::head().filter(|_| {
+            ON.load(Ordering::Relaxed)
+                && link.connected()
+                && !FILMED.load(Ordering::Relaxed)
+                && game_in_front()
+        });
+        std::thread::sleep(Duration::from_millis(if at.is_some() { 8 } else { 50 }));
+        let view = at.map(|_| overlay::View {
+            title: names::theirs(&other),
+            name: true,
+            ..overlay::View::default()
+        });
+        screen.spot = at.unwrap_or_default();
+        // SAFETY: this DLL, always from here.
+        unsafe {
+            let module = MODULE.load(Ordering::Relaxed) as _;
+            screen.show(module, GetForegroundWindow(), view);
+        }
+    }
 }
 
 fn game_in_front() -> bool {
@@ -2673,6 +2712,8 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         }
     };
     diary::begin(HOST.load(Ordering::Relaxed));
+    names::load();
+    std::thread::spawn(|| show_name(link));
     let mut saves = Saves::begin(link, shared);
     let role = if HOST.load(Ordering::Relaxed) {
         "host: you decide who plays whom"
@@ -2762,7 +2803,15 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             let new = menu::newly(&mut held[i], now);
             let closes_game = key == Key::Open && unsafe { GetAsyncKeyState(ALT) } < 0;
             if new && front && !closes_game {
-                let chosen = the_menu.press(key, state_now);
+                let mut chosen = the_menu.press(key, state_now);
+                if chosen.take_if(|o| *o == Order::Name).is_some() && !talk_open() {
+                    the_menu.open = false;
+                    with_chat(|c| c.open_name(&names::mine()));
+                    if !typing::start(MODULE.load(Ordering::Relaxed)) {
+                        with_chat(|c| c.close());
+                        say("the name can't have the keys");
+                    }
+                }
                 (ORDERS.lock().unwrap_or_else(PoisonError::into_inner)).extend(chosen);
             }
         }
@@ -2784,7 +2833,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
                     say("the chat can't have the keys");
                 }
             }
-            if !state_now.on && talk_open() {
+            if !state_now.on && talk_open() && !with_chat(|c| c.is_naming()) {
                 with_chat(|c| c.close());
             }
             let words = with_chat(|c| c.view(Instant::now())).filter(|_| front);
@@ -2793,7 +2842,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             let friend = link.friend().filter(|_| link.connected() && state_now.on);
             let bars = watch.view(
                 state_now.host,
-                &friend_name,
+                &names::theirs(&friend_name).to_uppercase(),
                 friend.as_ref().map(|f| f.health),
             );
             let plain = front

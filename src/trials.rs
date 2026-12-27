@@ -332,7 +332,7 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
                 "Shift fast, Alt slow, F4 menu".into(),
             ],
             talk: false,
-            bars: None,
+            ..overlay::View::default()
         };
     }
     let people = menu.people.then(|| {
@@ -356,7 +356,14 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
         };
         let state = on.map_or("", |on| if on { ": ON" } else { ": OFF" });
         let usable = menu::usable(*order, now);
-        (format!("{text}{state}"), i == menu.at, usable)
+        let name = match order {
+            Order::Name => match crate::names::mine() {
+                name if name.is_empty() => ": none yet".into(),
+                name => format!(": {name}"),
+            },
+            _ => String::new(),
+        };
+        (format!("{text}{state}{name}"), i == menu.at, usable)
     });
     let mut feet = vec![
         "Number pad 8 / 2 move, 5 choose, 0 close".into(),
@@ -378,6 +385,6 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
         lines: people.unwrap_or_else(|| lines.collect()),
         foot: feet,
         talk: false,
-        bars: None,
+        ..overlay::View::default()
     }
 }

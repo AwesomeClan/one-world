@@ -383,17 +383,17 @@ impl Dented {
             if let Some(to) = work.set {
                 let turn = known.turns.take(now);
                 let seen = turn.then(|| unsafe { hook::set_dents(car.vehicle, &to) });
-                let seen = seen.flatten();
-                if turn && seen.is_none() {
-                    known.turns.too_early();
+                match &seen {
+                    Some(Ok(_)) => {
+                        crate::say(&format!("dents: car {:08x} as the friend has it", car.id));
+                    }
+                    Some(Err(why)) => {
+                        known.turns.too_early();
+                        crate::say(&format!("dents: car {:08x} can't be dented: {why}", car.id));
+                    }
+                    None => {}
                 }
-                if turn {
-                    let how = match seen {
-                        Some(_) => "as the friend has it",
-                        None => "can't be dented yet",
-                    };
-                    crate::say(&format!("dents: car {:08x} {how}", car.id));
-                }
+                let seen = seen.and_then(Result::ok);
                 known.shape.done(&to, seen);
             }
         }

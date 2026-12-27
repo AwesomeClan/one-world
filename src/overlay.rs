@@ -14,6 +14,8 @@ pub struct View {
     pub talk: bool,
     /// How the friend is doing, and nothing else.
     pub bars: Option<crate::bars::Bars>,
+    /// Only the title, above somebody's head.
+    pub name: bool,
 }
 
 type Handle = *mut c_void;
@@ -144,6 +146,8 @@ const EDGE: i32 = 14;
 const TITLE: i32 = 40;
 const LINE: i32 = 28;
 const FOOT: i32 = 22;
+const NAME_LETTER: i32 = 11;
+const NAME_HIGH: i32 = 26;
 /// Where the friend's bars are: under the game's own.
 const BARS_AT: [i32; 2] = [32, 116];
 
@@ -155,6 +159,13 @@ fn wide(text: &str) -> Vec<u16> {
 pub fn size(view: &View, scale: f32) -> (i32, i32) {
     if view.bars.is_some() {
         return crate::drawn::size(scale).into();
+    }
+    if view.name {
+        let long = view.title.chars().count() as i32 * NAME_LETTER + EDGE * 2;
+        return (
+            (long as f32 * scale) as i32,
+            (NAME_HIGH as f32 * scale) as i32,
+        );
     }
     let foot = view.foot.len() as i32;
     let (wide, title) = match view.talk {
@@ -210,7 +221,9 @@ pub unsafe fn paint(dc: Handle, view: &View, scale: f32) {
             right: all - px(EDGE),
             bottom: px(top + tall),
         };
-        DrawTextW(dc, wide(text).as_ptr(), -1, &mut rect, HOW);
+        const MIDDLE: u32 = 1;
+        let how = if view.name { HOW | MIDDLE } else { HOW };
+        DrawTextW(dc, wide(text).as_ptr(), -1, &mut rect, how);
         SelectObject(dc, before);
         DeleteObject(font);
     };
@@ -230,6 +243,10 @@ pub unsafe fn paint(dc: Handle, view: &View, scale: f32) {
         },
         BACK,
     );
+    if view.name {
+        write(&view.title, 0, NAME_HIGH, 16, 700, WHITE);
+        return;
+    }
     let mut top = EDGE / 2;
     if !view.talk {
         fill(rows(0, TITLE - 6), HEAD);
@@ -342,8 +359,8 @@ pub unsafe fn draw_bars(
     }
 }
 
-/// The menu's, the chat's and the friend's bars.
-static SHOWN: [Mutex<Option<(View, f32)>>; 3] = [const { Mutex::new(None) }; 3];
+/// The menu's, the chat's, the friend's bars and their name.
+static SHOWN: [Mutex<Option<(View, f32)>>; 4] = [const { Mutex::new(None) }; 4];
 
 unsafe extern "system" fn asked<const WHICH: usize>(
     window: Handle,
@@ -385,6 +402,7 @@ unsafe extern "system" fn asked<const WHICH: usize>(
 
 const TALK: usize = 1;
 const THE_BARS: usize = 2;
+const THE_NAME: usize = 3;
 
 /// Belongs to the thread it was made on.
 #[derive(Default)]
@@ -394,6 +412,8 @@ pub struct Overlay {
     which: usize,
     at: Rect,
     seen: bool,
+    /// Where in the picture the name goes, from 0 to 1.
+    pub spot: [f32; 2],
 }
 
 impl Overlay {
@@ -409,6 +429,14 @@ impl Overlay {
     pub fn for_bars() -> Overlay {
         Overlay {
             which: THE_BARS,
+            ..Overlay::default()
+        }
+    }
+
+    /// The one with the friend's name.
+    pub fn for_name() -> Overlay {
+        Overlay {
+            which: THE_NAME,
             ..Overlay::default()
         }
     }
@@ -460,6 +488,10 @@ impl Overlay {
             let [aside, down] = match self.which {
                 TALK => [edge, (inner.bottom * 66 / 100 - high).max(edge)],
                 THE_BARS => BARS_AT.map(px),
+                THE_NAME => [
+                    (self.spot[0] * picture[0] as f32) as i32 - wide / 2,
+                    (self.spot[1] * picture[1] as f32) as i32 - high,
+                ],
                 _ => [edge; 2],
             };
             let at = Rect {
@@ -507,12 +539,20 @@ impl Overlay {
             return None;
         }
         let none = std::ptr::null_mut();
-        let name = wide(["one-world-menu", "one-world-chat", "one-world-bars"][self.which]);
+        let name = wide(
+            [
+                "one-world-menu",
+                "one-world-chat",
+                "one-world-bars",
+                "one-world-name",
+            ][self.which],
+        );
         let class = Class {
             style: 0,
             call: match self.which {
                 TALK => asked::<TALK>,
                 THE_BARS => asked::<THE_BARS>,
+                THE_NAME => asked::<THE_NAME>,
                 _ => asked::<0>,
             },
             more: [0; 2],

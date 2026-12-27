@@ -5871,7 +5871,7 @@ fn the_friend_goes_along() {
     );
     unsafe { put(dentable(van.entity as usize), 0x29C, 1u8) };
     let bent = vec![[0.0, 0.1, 0.0]; POINTS];
-    assert!(unsafe { one_world::hook::set_dents(van.entity, &bent) }.is_some());
+    assert!(unsafe { one_world::hook::set_dents(van.entity, &bent) }.is_ok());
     there.events();
     let mut fresh = Battle::default();
     let scene = Scene {

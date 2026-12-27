@@ -44,6 +44,18 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.2:
+
+- Pick your own name: **F4**, "My name". Your friend sees it above your head and at your
+  health bar.
+- A car from the other game pushes you away instead of going through you. It doesn't hurt yet.
+- The guest can take cars from the street with a normal press of **E** or **Y**: the driver is
+  pulled out in both games.
+- The log says why a car can't be dented, and small things that move by themselves no longer
+  fill it.
+
+It connects to 0.17.0 and 0.17.1, but both of you should update. Not tried in the real game yet.
+
 New in 0.17.1:
 
 - The game could stand still for good and close when the mod moved somebody whose pose the
@@ -308,7 +320,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.1`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.2`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

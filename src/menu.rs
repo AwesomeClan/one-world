@@ -14,7 +14,7 @@ pub struct Now {
     pub flying: bool,
 }
 
-pub const LINES: [(&str, Order); 22] = [
+pub const LINES: [(&str, Order); 23] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
     ("Get into friend's car", Order::Ride),
@@ -22,6 +22,7 @@ pub const LINES: [(&str, Order); 22] = [
     ("Bring friend here", Order::Bring),
     ("Go to my map marker", Order::Marker),
     ("Change my character", Order::Looks),
+    ("My name", Order::Name),
     ("Get a car", Order::GetCar),
     ("Repair my car", Order::Repair),
     ("Full health", Order::Heal),
