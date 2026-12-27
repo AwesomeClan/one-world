@@ -127,6 +127,16 @@ impl Hurt {
     }
 }
 
+/// What somebody is about who goes over to the guest's game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum About {
+    Nothing,
+    /// They run from the guest.
+    Flees,
+    /// They are in a fight with the guest.
+    Fights,
+}
+
 /// What must arrive, once and in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -198,8 +208,9 @@ pub enum Event {
     /// Out of this car: whoever sends it takes the wheel.
     Take(u32),
     /// The host's game: this person is run by the guest's for now. With whom
-    /// they are, how well, and whether they run away.
-    Lend(u32, u32, u8, bool),
+    /// they are, how well, what they are about, and their weapon: which, 0 for
+    /// none, and whether it is in the hand.
+    Lend(u32, u32, u8, About, (u32, bool)),
     /// Whoever says so has them no more, or wants them back; how well.
     Back(u32, u8),
     /// Somebody the guest's game had died there: by which weapon, where it hit
@@ -459,12 +470,14 @@ impl Event {
                 out.extend(car.to_le_bytes());
                 out.push(*seat as u8);
             }
-            Event::Lend(id, group, health, flees) => {
+            Event::Lend(id, group, health, about, (weapon, drawn)) => {
                 out.push(37);
                 out.extend(id.to_le_bytes());
                 out.extend(group.to_le_bytes());
                 out.push(*health);
-                out.push((*flees).into());
+                out.push(*about as u8);
+                out.extend(weapon.to_le_bytes());
+                out.push(u8::from(*drawn));
             }
             Event::Back(id, health) => {
                 out.push(38);
@@ -709,8 +722,16 @@ impl Event {
             37 => {
                 let [id, group] = r.words()?;
                 let health = r.byte()?;
-                let flees = r.byte().filter(|b| *b < 2)? != 0;
-                crate::crowd::is_person(id).then_some(Event::Lend(id, group, health, flees))
+                let about = match r.byte()? {
+                    0 => About::Nothing,
+                    1 => About::Flees,
+                    2 => About::Fights,
+                    _ => return None,
+                };
+                let [weapon] = r.words()?;
+                let arms = (weapon, r.byte()? != 0);
+                let known = crate::crowd::is_person(id);
+                known.then_some(Event::Lend(id, group, health, about, arms))
             }
             38 => {
                 let [id] = r.words()?;
@@ -1038,7 +1059,7 @@ pub struct Front {
     pub car: One,
     pub friend: One,
     pub friend_car: One,
-    /// Everybody the host decides about, with the host's number.
+    /// Everybody the other game decides about, with the host's number.
     pub copies: HashMap<usize, u32>,
     /// The same by this game's own numbers, cars too.
     pub numbers: HashMap<u32, u32>,
@@ -1172,8 +1193,8 @@ impl Front {
                 victim: *id,
                 attacker: MINE,
             },
-            Some(_) => Verdict::Refuse,
-            None => Verdict::Pass,
+            Some(_) if !self.host => Verdict::Refuse,
+            _ => Verdict::Pass,
         }
     }
 }

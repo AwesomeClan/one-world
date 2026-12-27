@@ -3,12 +3,12 @@
 
 use crate::car::{Car, Seat, lean_of, place_of, turn_of};
 use crate::crowd::{Held, Joints, Raw, RawCar, Seen, Shown, ShownCar, is_car};
-use crate::fight::Looks;
+use crate::fight::{About, Looks};
 use crate::garage::{Garage, Someone};
 use crate::hook::{self, Dressing, Handle, List};
 use crate::skeleton::{Skeleton, Source, seen_from};
 use crate::wire::Clothes;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ const LATE: Duration = Duration::from_secs(10);
 /// Orders on their way at the same time, and clothes.
 const ORDERS: usize = 6;
 const JOBS: usize = 3;
+/// Clothes that would not go on are tried again after this.
+const REFIT: Duration = Duration::from_secs(20);
 /// Between two looks for people and cars of the guest's own game, and how many
 /// go at once.
 const SWEEP: Duration = Duration::from_millis(250);
@@ -46,18 +48,25 @@ const STRAYS: f32 = 0.5;
 const RESTS: Duration = Duration::from_millis(600);
 /// How often the host hears whom the guest has to do with.
 const CONTACT: Duration = Duration::from_millis(1000);
+/// The same while we are at blows with them.
+const PUNCHED: Duration = Duration::from_millis(300);
+/// How close somebody in a fist fight is.
+const AT_BLOWS: f32 = 6.0;
+/// How far from us somebody can be whom we touch, and who is pressed against us
+/// for certain.
+const REACH: f32 = 2.5;
+const PRESSED: f32 = 0.7;
 
 /// People belong to the game of the player who is closest to them or has to do
 /// with them: it runs them, and the other one shows what they do there. All are
 /// the host's at first. How many the guest may have at a time.
-const MOST_LENT: usize = 14;
-/// Metres to the guest within which the host gives people away by itself, how
-/// much closer than the host they have to be, how often it looks, and how many
-/// go at once.
-const CLOSE: f32 = 16.0;
-const CLOSER: f32 = 2.0;
+const MOST_LENT: usize = 24;
+/// Metres to the guest within which the host gives people away by itself when
+/// they are closer to the guest than to the host, how often it looks, and how
+/// many go at once.
+const CLOSE: f32 = 25.0;
 const SHARE: Duration = Duration::from_millis(350);
-const SHARES: usize = 2;
+const SHARES: usize = 4;
 /// Who came back stays this long, and longer when the guest's game could not
 /// have them at all.
 const STAYS: Duration = Duration::from_secs(3);
@@ -101,19 +110,26 @@ struct Loan {
     heard: Instant,
     health: u8,
     put: Option<Put>,
+    /// Whether they had something in the hand there, as shown last.
+    drawn: bool,
+    /// Their weapon, 0 for none.
+    weapon: u32,
 }
 
 /// Who the players are in this frame, for the host's side of that.
 #[derive(Default)]
 pub struct Players {
-    /// Where the friend is, on foot.
+    /// Where the friend is, on foot or in a car.
     pub friend: Option<[f32; 3]>,
     pub here: Option<[f32; 3]>,
     /// Whom the friend aims at.
     pub aim: Option<u32>,
     /// The players and their bodies.
     pub not: [usize; 3],
-    pub mission: bool,
+    /// The host's player and the friend's body.
+    pub both: [Option<Handle>; 2],
+    /// A scene of the story is shown.
+    pub scene: bool,
     /// The two are together.
     pub live: bool,
 }
@@ -206,6 +222,8 @@ pub struct Street {
     back: HashMap<u32, Instant>,
     /// Who was not to be had when it was looked last.
     refused_people: HashMap<u32, Instant>,
+    /// How often somebody stayed since the last line in the log, and why.
+    stayed: BTreeMap<&'static str, u32>,
     /// The guest's: who died since the last time.
     fallen: Vec<u32>,
     cars: Vec<CarCopy>,
@@ -217,8 +235,10 @@ pub struct Street {
     /// Models this game would not make.
     refused: HashSet<u64>,
     jobs: Vec<Job>,
-    /// Clothes that did not go on somebody.
-    misfits: HashMap<u32, Arc<Clothes>>,
+    /// How often that was since the last line in the log.
+    unfit: u32,
+    /// Clothes that did not go on somebody, and when they were tried.
+    misfits: HashMap<u32, (Arc<Clothes>, Instant)>,
     swept: Option<Instant>,
     /// Who was here at the last look already.
     strangers: HashSet<u32>,
@@ -463,6 +483,13 @@ impl Street {
         self.people
             .iter()
             .find(|p| !p.dead && p.person == person && !person.is_null())
+            .map(|p| p.id)
+    }
+
+    /// One of the host's whom our game has for now.
+    pub(crate) fn ours_id(&self, person: *const u8) -> Option<u32> {
+        let mut ours = self.people.iter().filter(|p| p.ours.is_some());
+        ours.find(|p| p.person == person && !person.is_null())
             .map(|p| p.id)
     }
 
@@ -844,6 +871,11 @@ impl Street {
         } else {
             (std::ptr::null(), std::ptr::null())
         };
+        // Whom we are about to punch: their own game has to feel it.
+        let foe = match scene.me.filter(|_| scene.live && !self.people.is_empty()) {
+            Some(me) => unsafe { hook::fist_target(me.handle) },
+            None => std::ptr::null(),
+        };
         let cars = &self.cars;
         let car = |id: u32| {
             let own = cars.iter().map(|c| (c.id, c.handle, c.vehicle));
@@ -871,8 +903,17 @@ impl Street {
             let near = apart < TALKS;
             let free = scene.live && to.seat.is_none() && !to.dead && scene.me.is_some();
             let available = free && near;
-            let target =
-                available && focus == copy.person || free && apart < AIMS && aim == copy.person;
+            // Bumping into somebody is a thing to notice, too.
+            let touched = available
+                && copy.ours.is_none()
+                && apart < REACH
+                && copy.called.is_none_or(|t| t.elapsed() >= CONTACT)
+                && scene.me.is_some_and(|me| {
+                    apart < PRESSED || unsafe { hook::touch(copy.handle, me.handle) }
+                });
+            let target = touched
+                || available && [focus, foe].contains(&copy.person)
+                || free && apart < AIMS && aim == copy.person;
             let gone = copy.rest.map_or(f32::INFINITY, |(at, _)| {
                 crate::skeleton::apart(at, to.place)
             });
@@ -915,7 +956,10 @@ impl Street {
                 copy.available = false;
                 copy.put = None;
             } else if target
-                && copy.called.is_none_or(|t| t.elapsed() >= CONTACT)
+                && copy.called.is_none_or(|t| {
+                    let soon = foe == copy.person;
+                    t.elapsed() >= if soon { PUNCHED } else { CONTACT }
+                })
                 && let Some(link) = crate::LINK.get()
             {
                 copy.called = Some(Instant::now());
@@ -979,7 +1023,7 @@ impl Street {
         }
     }
 
-    /// The guest's side: the host gives us somebody, who may run `from` us.
+    /// The guest's side: the host gives us somebody, who may be about `us`.
     /// Back at once if they are not to be had here.
     ///
     /// # Safety
@@ -989,7 +1033,9 @@ impl Street {
         id: u32,
         group: u32,
         health: u8,
-        from: Option<Handle>,
+        about: About,
+        (weapon, drawn): (u32, bool),
+        us: Option<Handle>,
     ) -> bool {
         let known = self.people.iter_mut().find(|p| p.id == id);
         let copy = known.filter(|p| p.ready && !p.fell && !p.dead);
@@ -1016,9 +1062,26 @@ impl Street {
                 hook::set_health(copy.person, copy.handle, health);
             }
             copy.said = hook::last_words(copy.handle);
+            // The host's game lets it fall when they die, once is enough.
+            hook::drops_weapons(copy.handle, false);
+            if weapon != 0 {
+                let has = hook::best_weapon(copy.handle) == weapon
+                    || hook::give_weapon(copy.handle, weapon);
+                if has && drawn {
+                    hook::take_up(copy.handle, weapon);
+                }
+                let how = match (has, drawn) {
+                    (false, _) => "could not get",
+                    (true, false) => "has",
+                    (true, true) => "holds",
+                };
+                crate::say(&format!("street: {id} {how} their weapon {weapon:x}"));
+            }
             // Whoever was on their way goes on.
-            if let Some(from) = from {
-                hook::flee(copy.handle, from);
+            if let (About::Flees, Some(us)) = (about, us) {
+                hook::flee(copy.handle, us);
+            } else if let (About::Fights, Some(us)) = (about, us) {
+                hook::fight(copy.handle, us);
             } else if copy.rest.is_some_and(|(_, t)| t.elapsed() < RESTS)
                 && let Some((_, heading, _)) = copy.put
             {
@@ -1036,6 +1099,10 @@ impl Street {
             copy.ready = false;
             copy.available = false;
             copy.put = None;
+            // What they hold is shown as a thing again.
+            if !copy.person.is_null() && !unsafe { hook::dead(copy.person) } {
+                unsafe { hook::take_up(copy.handle, 0) };
+            }
         }
     }
 
@@ -1062,6 +1129,33 @@ impl Street {
         self.lent.contains_key(&id)
     }
 
+    /// The host's side: the same people in this game's memory.
+    pub(crate) fn lent_people(&self) -> Vec<(usize, u32)> {
+        let all = self.lent.keys();
+        all.map(|id| (unsafe { hook::by_number(*id) } as usize, *id))
+            .filter(|p| p.0 != 0)
+            .collect()
+    }
+
+    /// How many the guest has, and who stayed why since this was asked last.
+    pub fn shares(&mut self) -> Option<String> {
+        let stayed = std::mem::take(&mut self.stayed);
+        if self.lent.is_empty() && stayed.is_empty() {
+            return None;
+        }
+        let why: Vec<String> = stayed.iter().map(|(why, n)| format!("{why} {n}")).collect();
+        Some(format!(
+            "  people the friend's game has: {}, asked for in vain: [{}]",
+            self.lent.len(),
+            why.join(", ")
+        ))
+    }
+
+    /// How many people's clothes would not go on since this was asked last.
+    pub fn unfit(&mut self) -> u32 {
+        std::mem::take(&mut self.unfit)
+    }
+
     pub fn lends(&self) -> bool {
         !self.lent.is_empty()
     }
@@ -1076,7 +1170,7 @@ impl Street {
         link: &crate::link::Link,
         id: u32,
         asked: bool,
-        not: &[usize],
+        [me, friend]: [*const u8; 2],
     ) -> bool {
         if self.is_lent(id) {
             return true;
@@ -1090,12 +1184,13 @@ impl Street {
         unsafe {
             let person = hook::by_number(id);
             if person.is_null()
-                || not.contains(&(person as usize))
+                || [me, friend].contains(&person)
                 || hook::is_player(id)
                 || hook::dead(person)
                 || !hook::vehicle_of(part_number(person)).is_null()
                 || person == hook::focused_person()
                 || person == hook::aimed_person()
+                || !me.is_null() && person == hook::fist_target(hook::handle(me))
             {
                 return false;
             }
@@ -1103,24 +1198,24 @@ impl Street {
                 return false;
             };
             let how = hook::manner(handle);
+            // A fight belongs into the game of the one they fight.
+            let with = |who: *const u8| !who.is_null() && hook::is_after(handle, hook::handle(who));
+            let at_us = !how.flees && with(friend) && !with(me);
             let why = if how.kept || !hook::by_chance(person) {
                 "a script has them"
             } else if !how.human {
                 "no human"
-            } else if how.gun {
-                "a gun in the hand"
             } else if POLICE.contains(&how.group) {
                 "police"
-            } else if hook::upset(handle) && !(asked && how.flees) {
+            } else if hook::upset(handle) && !(asked && how.flees) && !at_us {
                 if how.flees { "flees" } else { "fights" }
-            } else if !asked && how.busy {
+            } else if !asked && how.busy && !at_us {
                 "busy"
-            } else if !asked && how.armed {
-                "armed"
             } else {
                 ""
             };
             if !why.is_empty() {
+                *self.stayed.entry(why).or_default() += 1;
                 if asked && !known {
                     let group = how.group;
                     crate::say(&format!(
@@ -1134,11 +1229,24 @@ impl Street {
             let health = hook::health(person);
             hook::mirror_body(handle);
             hook::stand_still(handle);
-            link.tell(&crate::fight::Event::Lend(id, how.group, health, how.flees));
+            let about = match () {
+                () if how.flees => About::Flees,
+                () if at_us => About::Fights,
+                () => About::Nothing,
+            };
+            let arms = (how.weapon, how.weapon != 0 && how.gun);
+            link.tell(&crate::fight::Event::Lend(
+                id, how.group, health, about, arms,
+            ));
             let by = if asked { "asked for" } else { "close" };
+            let with = match arms {
+                (0, _) => "no weapon".to_owned(),
+                (weapon, false) => format!("weapon {weapon:x}"),
+                (weapon, true) => format!("weapon {weapon:x} in the hand"),
+            };
             let group = how.group;
             crate::say(&format!(
-                "street: the friend's game has {id} now, {by}, group {group:x}"
+                "street: the friend's game has {id} now, {by}, {about:?}, {with}, group {group:x}"
             ));
             self.lent.insert(
                 id,
@@ -1146,6 +1254,8 @@ impl Street {
                     heard: Instant::now(),
                     health,
                     put: None,
+                    drawn: arms.1,
+                    weapon: arms.0,
                 },
             );
         }
@@ -1195,9 +1305,16 @@ impl Street {
         // Whom our own player turns to comes back, unless the friend has them
         // at gunpoint.
         let wants = if self.lent.is_empty() {
-            [std::ptr::null(); 2]
+            [std::ptr::null(); 3]
         } else {
-            unsafe { [hook::focused_person(), hook::aimed_person()] }
+            let foe = who.both[0].map(|me| unsafe { hook::fist_target(me) });
+            unsafe {
+                [
+                    hook::focused_person(),
+                    hook::aimed_person(),
+                    foe.unwrap_or(std::ptr::null()),
+                ]
+            }
         };
         for (id, loan) in &mut self.lent {
             unsafe {
@@ -1213,6 +1330,10 @@ impl Street {
                 }
                 let hurt = hook::dead(person) || hook::health(person) < loan.health;
                 let wanted = wants.contains(&person) && who.aim != Some(*id);
+                if hurt || wanted {
+                    // They have to do with us now, and do not just walk on.
+                    loan.put = None;
+                }
                 if hurt || wanted || loan.heard.elapsed() >= LOST {
                     over.push(*id);
                     continue;
@@ -1222,6 +1343,13 @@ impl Street {
                     hook::set_burning(hook::handle(person), true);
                     over.push(*id);
                     continue;
+                }
+                // They draw and put away as they do there.
+                let drawn = to.held.is_some();
+                if loan.weapon != 0 && loan.drawn != drawn {
+                    loan.drawn = drawn;
+                    let what = if drawn { loan.weapon } else { 0 };
+                    hook::take_up(hook::handle(person), what);
                 }
                 put(person, to, &mut loan.put);
                 poses.push((own, to.joints.clone()));
@@ -1239,29 +1367,37 @@ impl Street {
                 self.end_loan(id, None);
             }
         }
-        if let Some(friend) = who.friend.filter(|_| who.live && !who.mission)
+        if let Some(friend) = who.friend.filter(|_| who.live && !who.scene)
             && self.shared.is_none_or(|t| t.elapsed() >= SHARE)
         {
             self.shared = Some(Instant::now());
             let mut near: Vec<(f32, u32)> = unsafe { hook::everyone(PEOPLE) }
                 .into_iter()
-                .filter(|p| !self.is_lent(p.0))
+                .filter(|p| !self.is_lent(p.0) && !who.not.contains(&(p.1 as usize)))
                 .filter_map(|(id, person)| {
                     let place = place_of(&unsafe { hook::matrix(person) });
                     let away = crate::skeleton::apart(friend, place);
                     let ours = who
                         .here
                         .map_or(f32::INFINITY, |h| crate::skeleton::apart(h, place));
-                    (away < CLOSE && away + CLOSER < ours).then_some((away, id))
+                    // Whoever is at blows with the friend goes, also beside us.
+                    let at_blows = || {
+                        away < AT_BLOWS
+                            && who.both[1].is_some_and(|f| unsafe {
+                                hook::has_handle(person) && hook::is_after(hook::handle(person), f)
+                            })
+                    };
+                    (away < CLOSE && (away < ours || at_blows())).then_some((away, id))
                 })
                 .collect();
+            let players = [0, 1].map(|i| who.not[i] as *const u8);
             near.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut gone = 0;
             for (_, id) in near {
                 if gone == SHARES {
                     break;
                 }
-                gone += usize::from(unsafe { self.lend(link, id, false, &who.not) });
+                gone += usize::from(unsafe { self.lend(link, id, false, players) });
             }
         }
         poses
@@ -1285,7 +1421,8 @@ impl Street {
             if what == Dressing::Worn {
                 copy.wears = Some(job.clothes);
             } else {
-                self.misfits.insert(id, job.clothes);
+                self.misfits.insert(id, (job.clothes, Instant::now()));
+                self.unfit += 1;
             }
         }
         let here: HashSet<u32> = self.people.iter().map(|p| p.id).collect();
@@ -1305,7 +1442,10 @@ impl Street {
             };
             let busy = self.jobs.iter().any(|j| j.id == copy.id);
             let same = copy.wears.as_ref() == Some(&to.clothes)
-                || self.misfits.get(&copy.id) == Some(&to.clothes);
+                || self
+                    .misfits
+                    .get(&copy.id)
+                    .is_some_and(|(what, at)| *what == to.clothes && at.elapsed() < REFIT);
             if busy || same || to.clothes.items.is_empty() {
                 continue;
             }
@@ -1317,7 +1457,9 @@ impl Street {
                     since: Instant::now(),
                 }),
                 None => {
-                    self.misfits.insert(copy.id, to.clothes.clone());
+                    self.misfits
+                        .insert(copy.id, (to.clothes.clone(), Instant::now()));
+                    self.unfit += 1;
                 }
             }
         }

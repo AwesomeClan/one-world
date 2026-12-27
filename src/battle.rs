@@ -99,16 +99,27 @@ pub struct Counts {
     pub blasts: [u32; 2],
     pub losses: [u32; 2],
     pub bled: [u32; 2],
+    /// Hits by hand, also those on people we have ourselves for now.
+    pub blows: [u32; 3],
 }
 
 const OUT: usize = 0;
 const IN: usize = 1;
+const HERE: usize = 2;
+/// How long somebody reels from a punch before they hit back.
+const REELS: Duration = Duration::from_millis(700);
+/// How long after a punch somebody who comes over still feels it.
+const PUNCH_LASTS: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct Battle {
     contact: Option<(u32, Instant)>,
     /// How we hit those of the host's who are ours for now, last.
     blows: HashMap<u32, Hit>,
+    /// Whom of the host's we punched last, for when they come over just then.
+    punched: Option<(Instant, Hit)>,
+    /// Whom of those we have we punched, and when: they hit back.
+    riled: HashMap<u32, Instant>,
     /// The friend's body, and whose side it was on.
     side: Option<(u32, Handle, u32)>,
     causes: Causes,
@@ -170,12 +181,6 @@ pub struct Battle {
 fn differs(one: [u8; 5], other: [u8; 5]) -> bool {
     let mut both = one.iter().zip(other);
     both.any(|(a, b)| a.abs_diff(b) >= MARKED_MORE)
-}
-
-/// While one runs, its script has people of its own.
-fn hook_mission() -> bool {
-    // SAFETY: only used in place of the game's scripts step.
-    unsafe { hook::mission_runs() }
 }
 
 unsafe fn one(entity: *const u8) -> One {
@@ -333,13 +338,19 @@ impl Battle {
             self.copies.step();
             self.their_doors.step();
             let copies = scene.copies.iter();
+            // Whom the guest's game has, feels our hits there.
+            let away = crate::with_street(|s| s.lent_people());
             hook::set_front(Some(Front {
                 host: scene.host,
                 me: one(me),
                 car: one(car),
                 friend: one(their),
                 friend_car: one(their_car),
-                copies: copies.clone().map(|c| (c.0 as usize, c.1)).collect(),
+                copies: copies
+                    .clone()
+                    .map(|c| (c.0 as usize, c.1))
+                    .chain(away)
+                    .collect(),
                 numbers: copies
                     .filter_map(|c| Some((hook::number(c.0)?, c.1)))
                     .collect(),
@@ -684,11 +695,39 @@ impl Battle {
         let (hits, mut shots, blasts) = hook::take_caught();
         for hit in hits {
             if hit.attacker == KEPT {
+                if hit.flags & hook::BY_HAND != 0 {
+                    self.counts.blows[HERE] += 1;
+                    self.riled.entry(hit.victim).or_insert(now);
+                }
                 self.blows.insert(hit.victim, hit);
                 continue;
             }
             self.counts.hits[OUT] += 1;
+            if hit.flags & hook::BY_HAND != 0 {
+                self.counts.blows[OUT] += 1;
+                self.punched = Some((now, hit));
+            }
             link.tell(&Event::Hit(hit));
+        }
+        let due: Vec<u32> = self
+            .riled
+            .extract_if(|_, when| when.elapsed() >= REELS)
+            .map(|r| r.0)
+            .collect();
+        for id in due {
+            let one = scene.ours_now.iter().find(|p| p.1 == id);
+            if let (Some((person, _)), Some(us)) = (one, scene.me.filter(|_| !me.is_null())) {
+                unsafe {
+                    if hook::dead(*person) || hook::dead(me) {
+                        continue;
+                    }
+                    let who = hook::handle(*person);
+                    if !hook::is_after(who, us.handle) {
+                        hook::fight(who, us.handle);
+                        crate::say(&format!("street: {id} hits back"));
+                    }
+                }
+            }
         }
         for id in crate::with_street(|s| s.take_fallen()) {
             let blow = self.blows.remove(&id);
@@ -781,12 +820,24 @@ impl Battle {
         };
         for event in link.events() {
             match event {
-                Event::Lend(id, group, health, flees) if !scene.host => {
-                    let from = scene.me.filter(|_| flees && !me.is_null());
-                    let from = from.map(|m| m.handle);
-                    let taken = crate::with_street(|s| unsafe { s.lent(id, group, health, from) });
+                Event::Lend(id, group, health, about, arms) if !scene.host => {
+                    let us = scene.me.filter(|_| !me.is_null()).map(|m| m.handle);
+                    let taken = crate::with_street(|s| unsafe {
+                        s.lent(id, group, health, about, arms, us)
+                    });
                     if taken {
-                        crate::say(&format!("street: {id} is ours now"));
+                        crate::say(&format!("street: {id} is ours now, {about:?}"));
+                        // The punch they came over for: they have to feel it.
+                        let blow = self.punched.take_if(|(when, hit)| {
+                            hit.victim == id && when.elapsed() < PUNCH_LASTS
+                        });
+                        if let (Some((_, hit)), Some(who)) = (blow, copy(id))
+                            && !me.is_null()
+                            && !unsafe { hook::dead(who) }
+                        {
+                            unsafe { hook::hurt(who, me, &hit) };
+                            self.riled.entry(id).or_insert_with(Instant::now);
+                        }
                     } else {
                         link.tell(&Event::Back(id, u8::MAX));
                     }
@@ -834,10 +885,7 @@ impl Battle {
                         && if words != 0 {
                             crate::with_street(|s| s.is_lent(id))
                         } else {
-                            !hook_mission()
-                                && crate::with_street(|s| unsafe {
-                                    s.lend(link, id, true, &[me as usize, their as usize])
-                                })
+                            crate::with_street(|s| unsafe { s.lend(link, id, true, [me, their]) })
                         } =>
                 {
                     if words != 0
@@ -891,6 +939,14 @@ impl Battle {
                         }
                     }
                 }
+                // On the way when they went over: the guest's game does it there.
+                Event::Hit(hit)
+                    if scene.host
+                        && hit.flags & hook::BY_HAND != 0
+                        && crate::with_street(|s| s.is_lent(hit.victim)) =>
+                {
+                    self.counts.blows[IN] += 1;
+                }
                 Event::Hit(hit) => {
                     let (victim, attacker) = if scene.host && hit.victim == YOURS {
                         // By one of our people whom the guest's game has.
@@ -899,12 +955,19 @@ impl Battle {
                         let known = is_person(hit.victim);
                         let who = known.then(|| unsafe { hook::by_number(hit.victim) });
                         (who.filter(|w| *w != me && *w != their), Some(their))
+                    } else if let Some(one) = scene.ours_now.iter().find(|p| p.1 == hit.victim) {
+                        // The host's player hit somebody who is ours for now.
+                        (
+                            Some(one.0).filter(|p| !unsafe { hook::dead(*p) }),
+                            Some(their),
+                        )
                     } else {
                         let who = (hit.victim == YOURS).then_some(me);
                         (who, copy(hit.attacker))
                     };
                     if let Some(victim) = victim.filter(|v| !v.is_null()) {
                         self.counts.hits[IN] += 1;
+                        self.counts.blows[IN] += u32::from(hit.flags & hook::BY_HAND != 0);
                         // The game takes the distance from the attacker, and with
                         // none a hit is out of reach.
                         let attacker = attacker.filter(|a| !a.is_null()).unwrap_or(victim);

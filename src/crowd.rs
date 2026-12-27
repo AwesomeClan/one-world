@@ -363,6 +363,7 @@ impl From<Raw> for Seen {
             pieces: &[],
             follows: &[],
             rests: &[],
+            moved: false,
             base_bones: raw.body.base_bones,
         };
         let joints = joints(&body);
@@ -410,6 +411,7 @@ impl From<RawCar> for SeenCar {
                 pieces: &[],
                 follows: &[],
                 rests: &[],
+                moved: false,
             })
         });
         SeenCar {

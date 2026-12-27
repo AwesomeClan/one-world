@@ -201,8 +201,6 @@ struct State {
     player: Option<([f32; 3], Instant)>,
     /// The player as drawn last, not sent yet: place, heading, pose.
     drawn: Option<([f32; 3], f32, Source)>,
-    /// That one has no clothes as they are drawn yet.
-    undressed: bool,
     played: u32,
     clock: u32,
     /// Our car and seat, for the friend.
@@ -351,16 +349,7 @@ unsafe fn dress(drawable: *const u8) {
         return;
     };
     let player = unsafe { hook::is_player(id) };
-    if player && std::mem::take(&mut st.undressed) {
-        if let Some((_, _, body)) = &mut st.drawn {
-            unsafe { skeleton::as_drawn(&skel, &mut body.pose, &picture) };
-        }
-        return;
-    }
     if !player && st.actor == Some(id) {
-        if let Some(acted) = &mut st.acted {
-            unsafe { skeleton::as_drawn(&skel, &mut acted.body.pose, &picture) };
-        }
         return;
     }
     let passer = st.street.get(&id).filter(|_| !player);
@@ -422,9 +411,12 @@ unsafe fn look(drawable: *const u8) {
     if unsafe { hook::is_player(id) } {
         if on && st.drawn.is_none() {
             let heading = unsafe { heading_of(entity) };
-            st.drawn = Some((place, heading, unsafe { source_of(&skel) }));
             // In a scene of the host's the picture shows another pose.
-            st.undressed = st.acts.is_none();
+            let body = match st.acts {
+                None => unsafe { dressed(&skel, drawable) },
+                Some(_) => unsafe { source_of(&skel) },
+            };
+            st.drawn = Some((place, heading, body));
         }
         st.player = Some((place, Instant::now()));
         // Someone who became the player keeps the game's pose.
@@ -441,7 +433,7 @@ unsafe fn look(drawable: *const u8) {
             place,
             heading: unsafe { heading_of(entity) },
             lean: car::lean_of(&unsafe { hook::matrix(entity) }),
-            body: unsafe { source_of(&skel) },
+            body: unsafe { dressed(&skel, drawable) },
         });
         return;
     }
@@ -482,6 +474,22 @@ unsafe fn source_of(skel: &Skeleton) -> Source {
     }
 }
 
+/// The same with the clothes as the game has moved them, which are only in the
+/// picture.
+///
+/// # Safety
+/// Both are alive, and the game has not made its copy yet.
+unsafe fn dressed(skel: &Skeleton, drawable: *const u8) -> Source {
+    let mut body = unsafe { source_of(skel) };
+    if let Some(picture) = unsafe { Skeleton::read(hook::picture(drawable)) } {
+        unsafe { skeleton::as_drawn(skel, &mut body.pose, &picture) };
+    }
+    body
+}
+
+/// Bones of clothes that this game's own cloth has moved, for the log.
+static FLOWN: AtomicU32 = AtomicU32::new(0);
+
 /// Puts something into another pose for the picture, or back into its own.
 /// Says whether the pose fits, if there is one.
 ///
@@ -504,6 +512,8 @@ unsafe fn pose_as(
         _ => now,
     };
     let (slots, layout) = unsafe { (skel.slots(), skel.layout()) };
+    // The skeleton points at the matrix inside its entity.
+    let entity = (skel.parent as usize).wrapping_sub(0x40);
     let body = Body {
         pose: &own,
         slots: &slots,
@@ -512,12 +522,18 @@ unsafe fn pose_as(
         pieces: &layout.pieces,
         follows: &layout.follows,
         rests: &layout.rests,
+        moved: hook::hangs(entity),
     };
     let Some(new) = to.and_then(|to| skeleton::render_pose(&body, to)) else {
         unsafe { skel.write(&own) };
         return to.map(|_| false);
     };
     unsafe { skel.write(&new.pose) };
+    // Only people wear something, and what they wear moves by itself.
+    if skel.bones > skel.base_bones {
+        hook::posed(entity, skeleton::stance(&body, &new.pose));
+    }
+    FLOWN.fetch_add(new.flown as u32, Ordering::Relaxed);
     *posed = Some(Posed {
         skeleton: at,
         own,
@@ -1337,7 +1353,10 @@ unsafe fn next_steps() -> Vec<Step> {
                     .iter()
                     .map(|c| (c.car.id, c.car.hurt, c.car.lamps)),
             );
-            guns = people.iter().filter_map(gun_of).collect();
+            // Whoever is ours has a real one.
+            let ours: Vec<u32> = with_street(|s| s.ours().iter().map(|p| p.1).collect());
+            let told = people.iter().filter(|p| !ours.contains(&p.id));
+            guns = told.filter_map(gun_of).collect();
             let scene = Scene {
                 here,
                 me,
@@ -1358,11 +1377,12 @@ unsafe fn next_steps() -> Vec<Step> {
         let people = link.street(|place| flat(place, friend.place) <= SMOOTH);
         let here = me.map(|m| unsafe { place_of(m.person) });
         let who = street::Players {
-            friend: (friend.car.is_none() && friend.health != 0).then_some(friend.place),
+            friend: (friend.health != 0).then_some(friend.place),
             here,
             aim: friend.aim,
             not: [me, body, real].map(|p| p.map_or(0, |p| p.person as usize)),
-            mission,
+            both: [me, body].map(|p| p.map(|p| p.handle)),
+            scene: filmed.is_some(),
             live: here.is_none_or(|h| flat(h, friend.place) <= STREET_ENDS),
         };
         steps.push(Step::Share(people.map_or(Vec::new(), |p| p.1), who));
@@ -1880,9 +1900,12 @@ fn report(link: &Link, since: Duration) {
             "  clothes with known rest places {hung} times, without {unknown}"
         ));
     }
-    let held = hook::HELD_STILL.swap(0, Ordering::Relaxed);
-    if held > 0 {
-        say(&format!("  clothes held still {held} times"));
+    let [hung, not] = [0, 1].map(|i| hook::HUNG[i].swap(0, Ordering::Relaxed));
+    let flown = FLOWN.swap(0, Ordering::Relaxed);
+    if hung + not > 0 {
+        say(&format!(
+            "  clothes moved with our pose {hung} times, {not} times it did not fit, {flown} bones of it shown"
+        ));
     }
     let all = [
         fights.hits,
@@ -1896,6 +1919,21 @@ fn report(link: &Link, since: Duration) {
             all.map(|[out, back]| format!("{out} and {back}"));
         say(&format!(
             "  told and heard: hits {hits}, shots {shots}, explosions {blasts}, damaged cars {losses}, bleeding hits {bled}"
+        ));
+    }
+    let unfit = with_street(|s| s.unfit());
+    if unfit > 0 {
+        say(&format!(
+            "  clothes that would not go on people of the street: {unfit}"
+        ));
+    }
+    if let Some(line) = with_street(|s| s.shares()) {
+        say(&line);
+    }
+    let [out, back, here] = fights.blows;
+    if out + back + here > 0 {
+        say(&format!(
+            "  hits by hand: told {out}, heard {back}, on people we have ourselves {here}"
         ));
     }
     let unfit = hook::unfit();

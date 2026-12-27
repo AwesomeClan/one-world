@@ -439,7 +439,68 @@ pub struct Body<'a> {
     pub follows: &'a [i16],
     /// Every bone at rest, empty where nobody asks about clothes.
     pub rests: &'a [Option<Rest>],
+    /// The game has moved these clothes with the pose they are to be in.
+    pub moved: bool,
 }
+
+/// A body as the game's clothes ask about it: how each bone stands to the one
+/// right above it.
+pub struct Stance {
+    /// Of the body only, without the bones of clothes.
+    pub above: Vec<i16>,
+    pub joints: Vec<Option<Joint>>,
+}
+
+/// `pose` for the clothes of `own`.
+pub fn stance(own: &Body, pose: &[Bone]) -> Stance {
+    let rest = |bone: usize| own.rests.get(bone).copied().flatten();
+    let up = |bone: usize| {
+        let up = usize::try_from(*own.parents.get(bone)?).ok()?;
+        (up != bone).then_some(up)
+    };
+    let mut at: Vec<Option<Bone>> = Vec::with_capacity(own.base_bones);
+    let mut joints = Vec::with_capacity(own.base_bones);
+    for bone in 0..own.base_bones {
+        let above = up(bone).and_then(|up| Some((up, (*at.get(up)?)?)));
+        // Bones without a matrix of their own are where they are at rest.
+        let now = slot_of(own.slots, bone, pose.len())
+            .map(|slot| pose[slot])
+            .or_else(|| {
+                let (up, new) = above?;
+                Some(hung(&new, rest(bone)?, rest(up)?, &new))
+            })
+            .filter(|now| now[..7].iter().all(|v| v.is_finite()));
+        joints.push(now.and_then(|now| match (up(bone), above) {
+            (None, _) => Some(Joint {
+                turn: rotation(&now),
+                place: [now[4], now[5], now[6]],
+            }),
+            (_, Some((_, up))) => Some(seen_by(&up, &now)),
+            _ => None,
+        }));
+        at.push(now);
+    }
+    Stance {
+        above: own.parents[..own.base_bones].to_vec(),
+        joints,
+    }
+}
+
+/// How `bone` stands to `up`.
+fn seen_by(up: &Bone, bone: &Bone) -> Joint {
+    let undo = back(rotation(up));
+    let away = [bone[4] - up[4], bone[5] - up[5], bone[6] - up[6], 0.0];
+    let [x, y, z, _] = times(times(undo, away), back(undo));
+    Joint {
+        turn: times(undo, rotation(bone)),
+        place: [x, y, z],
+    }
+}
+
+/// Cloth that is this near to where it is at rest, in metres and as the part of
+/// a turn, was not moved by the game.
+const AT_REST: f32 = 0.002;
+const UNTURNED: f32 = 0.999_98;
 
 pub struct Transferred {
     pub pose: Vec<Bone>,
@@ -450,6 +511,8 @@ pub struct Transferred {
     /// Bones the source does not have, such as a hat's, moved along with the
     /// bone they hang on.
     pub along: usize,
+    /// Those of them that the game's own cloth has moved.
+    pub flown: usize,
     /// Bones that hang on nothing known and stayed.
     pub left: usize,
 }
@@ -514,17 +577,42 @@ pub unsafe fn dress(from: &Skeleton, pose: &[Bone], drawn: &Skeleton) -> usize {
     left_out
 }
 
-/// The other way round: `pose` gets the clothes as they are drawn.
+/// The other way round: `pose` gets the clothes as they were drawn last. The
+/// game moves them after everything else, so those of the new pose are not there
+/// yet. The body has moved on since, and each goes along with its bone of it.
 ///
 /// # Safety
 /// Both are alive.
 pub unsafe fn as_drawn(from: &Skeleton, pose: &mut [Bone], drawn: &Skeleton) {
-    if pose.len() != from.n {
+    if pose.len() != from.n || from.base_bones != drawn.base_bones {
         return;
     }
-    for (there, own) in unsafe { worn_in_both(from, drawn) } {
-        let bone = unsafe { drawn.body.add(there).read() };
-        if bone.iter().all(|v| v.is_finite()) {
+    let (layout, theirs) = unsafe { (from.layout(), drawn.layout()) };
+    let (slots, their_slots) = unsafe { (from.slots(), drawn.slots()) };
+    let read = |at: usize| {
+        let bone = unsafe { drawn.body.add(at).read() };
+        bone.iter().all(|v| v.is_finite()).then_some(bone)
+    };
+    for (more, same) in same_clothes(&layout.pieces, &theirs.pieces)
+        .into_iter()
+        .enumerate()
+    {
+        let one = || {
+            let own = slot_of(&slots, from.base_bones + more, from.n)?;
+            let there = slot_of(&their_slots, drawn.base_bones + same?, drawn.n)?;
+            let on = usize::try_from(*layout.follows.get(more)?).ok()?;
+            // From the bone it goes with up to one that both have.
+            let both = |bone: usize| {
+                let new = slot_of(&slots, bone, from.n)?;
+                Some((new, slot_of(&their_slots, bone, drawn.n)?))
+            };
+            let on = Some(on)
+                .filter(|b| both(*b).is_some())
+                .or_else(|| above(on, &layout.parents, |b| both(b).is_some()))?;
+            let (new, old) = both(on)?;
+            Some((own, carried(&read(there)?, &read(old)?, &pose[new])))
+        };
+        if let Some((own, bone)) = one() {
             pose[own] = bone;
         }
     }
@@ -590,11 +678,18 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
             first = bones.end.max(first);
         }
     }
+    let flowing = if own.moved && rests {
+        flowing(own)
+    } else {
+        Vec::new()
+    };
+    let mut flown = vec![false; own.slots.len()];
     let mut out = Transferred {
         pose: own.pose.to_vec(),
         taken: 0,
         worn: 0,
         along: 0,
+        flown: 0,
         left: 0,
     };
     for (bone, &torn) in torn.iter().enumerate() {
@@ -639,6 +734,31 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
             out.worn += usize::from(bone >= own.base_bones);
             continue;
         }
+        // The game has moved it with this very body: it stays as it is to the
+        // bone above it.
+        let over = || {
+            let up = usize::try_from(*own.parents.get(bone)?).ok()?;
+            let old = slot(own.slots, up, own.pose.len())?;
+            let with = up >= own.base_bones && flown[up];
+            let moved = flowing.get(bone) == Some(&true);
+            if !with && !(moved && up < bone) {
+                return None;
+            }
+            let new = match up < own.base_bones {
+                true => from.pose[source(up)?],
+                false => out.pose[old],
+            };
+            Some(carried(&own.pose[to], &own.pose[old], &new))
+        };
+        if bone >= own.base_bones
+            && let Some(at) = over()
+        {
+            out.pose[to] = at;
+            flown[bone] = true;
+            out.along += 1;
+            out.flown += 1;
+            continue;
+        }
         // From the bone it goes with up to the first one both bodies have.
         let mut anchor = None;
         let mut next = match bone.checked_sub(own.base_bones) {
@@ -681,6 +801,43 @@ pub static RESTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const LOOSE: f32 = 1.0;
 /// Two bones of a body are as far apart as at rest, but for this.
 const RIGID: f32 = 0.03;
+
+/// Which bones of clothes the game's cloth has moved, in garments that are
+/// where they belong.
+fn flowing(own: &Body) -> Vec<bool> {
+    let mut out = vec![false; own.slots.len()];
+    let at = |bone: usize| slot_of(own.slots, bone, own.pose.len()).map(|s| &own.pose[s]);
+    let rest = |bone: usize| own.rests.get(bone).copied().flatten();
+    let mut first = own.base_bones;
+    for piece in own.pieces {
+        let bones = first..(first + usize::from(piece.bones)).min(out.len());
+        first = bones.end.max(first);
+        let (mut all, mut far) = (0, 0);
+        for bone in bones.clone() {
+            let one = || {
+                let up = usize::try_from(*own.parents.get(bone)?).ok()?;
+                let (now, rest_now) = (at(bone)?, rest(bone)?);
+                let still = hung(now, rest_now, rest(up)?, at(up)?);
+                let turned: f32 = (0..4).map(|i| still[i] * now[i]).sum();
+                let away = apart([still[4], still[5], still[6]], [now[4], now[5], now[6]]);
+                let moved = away > AT_REST || turned.abs() < UNTURNED;
+                let on = usize::try_from(*own.follows.get(bone - own.base_bones)?).ok()?;
+                let stiff = hung(now, rest_now, rest(on)?, at(on)?);
+                let off = apart([stiff[4], stiff[5], stiff[6]], [now[4], now[5], now[6]]);
+                Some((moved, off > LOOSE))
+            };
+            if let Some((moved, off)) = one() {
+                out[bone] = moved && !off;
+                all += usize::from(moved);
+                far += usize::from(moved && off);
+            }
+        }
+        if far * 4 > all {
+            out[bones].fill(false);
+        }
+    }
+    out
+}
 
 /// Whether the bones at rest are told the way the pose is: then most bones of
 /// the body are where they were at rest, seen from the one above, however the

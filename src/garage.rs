@@ -318,6 +318,12 @@ impl Garage {
         let theirs = friend.and_then(|f| f.car);
         if !host && me.is_some() && friend.is_some() {
             out.aim = street.aim_id(unsafe { hook::aimed_person() });
+            if out.aim.is_none()
+                && let Some(me) = me
+            {
+                // So that the host's player does not take them away.
+                out.aim = street.ours_id(unsafe { hook::fist_target(me.handle) });
+            }
         }
         if host
             && let Some(id) = friend.and_then(|f| f.aim)

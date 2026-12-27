@@ -44,6 +44,19 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.15.2:
+
+- The guest's fists: people the guest punches, pushes or slaps are handed to the guest's
+  game, so they react and fight back.
+- People keep their weapon when they are handed over, and can use it against the guest.
+  Police and people in missions still stay with the host's game.
+- Clothes of your friend and of people on the street move with the body you see. Before,
+  hems could be torn and a jacket could stay upright while its owner lay on the ground.
+- Clothes that would not go on somebody are tried again after a while.
+
+Both of you need 0.15.2, it doesn't connect to older versions. Not tried in the real game
+yet: make a manual save first.
+
 New in 0.15.0:
 
 - Fixed a crash of the guest's game that came from how people were moved every frame.
@@ -209,7 +222,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.15.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.15.2`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

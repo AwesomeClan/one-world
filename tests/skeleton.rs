@@ -62,6 +62,7 @@ fn bones_are_matched_by_bone_not_by_slot() {
         pieces: &[],
         follows: &[],
         rests: &[],
+        moved: false,
     };
     let out = transfer(&body, &from).unwrap();
     assert_eq!((out.taken, out.along, out.left), (1, 0, 1));
@@ -103,6 +104,7 @@ fn a_shirt_moves_as_over_there() {
         pieces: &[shirt],
         follows: &[0, 0],
         rests: &[],
+        moved: false,
     };
     let same = transfer(&body, &from(vec![shirt])).unwrap();
     assert_eq!((same.taken, same.worn, same.along), (3, 2, 0));
@@ -142,6 +144,7 @@ fn clothes_keep_their_place_on_the_body() {
         pieces: &[],
         follows: &follows(&[], &[], &[-1, 0, 1, 2, 3, 5], 3),
         rests: &[],
+        moved: false,
     };
     let out = transfer(&body, &from).unwrap();
     assert_eq!((out.taken, out.along, out.left), (2, 2, 1));
@@ -190,6 +193,7 @@ fn clothes_are_matched_piece_by_piece() {
         pieces: &[shirt, sock, scarf, sock, cap],
         follows: &[0; 7],
         rests: &[],
+        moved: false,
     };
     let from = Source {
         pose: (0..7).map(|i| at(100.0 + i as f32)).collect(),
@@ -297,6 +301,7 @@ fn a_shirt_bends_with_the_back() {
             pieces: &[],
             follows,
             rests: &[],
+            moved: false,
         };
         let out = transfer(&shown, &from).unwrap();
         assert_eq!((out.taken, out.along, out.left), (6, 5, 0));

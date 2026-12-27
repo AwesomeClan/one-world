@@ -13,13 +13,13 @@ use crate::garage::Someone;
 use crate::lights::{Held, Light};
 use crate::map;
 use crate::marks::{MOST_CHANGES, Mark};
-use crate::skeleton::{apart, metres};
+use crate::skeleton::{Stance, apart, metres};
 use crate::wire::{Clothes, GUN_PARTS, Gun, MOST_MARKS, MOST_WORN, Thing};
 use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 // world
@@ -348,6 +348,14 @@ const CAN_FALL: usize = 0x4BD_83B0;
 /// `_IS_PED_IN_ANY_CONVERSATION(.., 0)` and `GET_PED_RELATIONSHIP_GROUP_HASH`.
 const OF_MISSION: usize = 0x3C0_D820;
 const BEST_WEAPON: usize = 0x4A8_21A0;
+/// What `VI_GIVE_ITEM_TO_PED_ASYNC` does, without the task it makes for the
+/// script that asks: fills in what to add, and adds it.
+const ADD_REQUEST: usize = 0x192_DA80;
+const ADD_ITEM: usize = 0x192_D2A0;
+/// The number of no item.
+const NO_ITEM: usize = 0xAB3_CD80;
+const TAKE_UP: usize = 0x4A8_ECA0;
+const DROPS_GUNS: usize = 0x4A8_DF90;
 const ARMED: usize = 0x4A8_9230;
 const IN_SCENARIO: usize = 0x445_FC30;
 const IS_HUMAN: usize = 0x4BD_0A10;
@@ -366,6 +374,14 @@ const FLEES: usize = 0x4BD_05E0;
 /// `TASK_FLEE_PED(person, from whom, 5, 0)`: 5 is what most scripts give.
 const FLEE: usize = 0x44C_5260;
 const IN_FIST_FIGHT: usize = 0x4BD_0AF0;
+/// `GET_MELEE_TARGET_FOR_PED(person)` and `TASK_COMBAT_PED(person, whom, 0, 0,
+/// for how long, 0)`, which most scripts give no end.
+const FIST_TARGET: usize = 0x4BC_B5B0;
+const FIGHT: usize = 0x44C_4990;
+/// `IS_ENTITY_TOUCHING_ENTITY(one, other)`.
+const TOUCH: usize = 0x3C0_E5A0;
+/// In the flags of a hit: by hand, or with something in it.
+pub const BY_HAND: u64 = 2;
 /// Body, engine and tank of a car, from 0 to 1.
 const CAR_HEALTH: [usize; 3] = [0x4A8_6150, 0x4A8_65D0, 0x4A8_7020];
 const SET_CAR_HEALTH: [usize; 3] = [0x4A9_1FD0, 0x4A9_3100, 0x4A9_4170];
@@ -561,9 +577,18 @@ const BONE_PLACE: usize = 0x5_7C80;
 /// one of the game's own threads. What it does is in the job.
 const CLOTH: usize = 0x48B_0590;
 const CLOTH_OF: usize = 0x40;
-/// The matrix of whoever wears it, and what makes it hang as at rest again: the
-/// game does that itself when somebody is put somewhere else.
-const WORN_BY: usize = 0x60;
+/// `fn(pose, skeleton, rows, bones)`: makes the pose ready to be asked for
+/// bones, with none worked out yet.
+const POSE_MADE: usize = 0x508_94C0;
+/// The matrix in the part of the entity that clothes belong to. That part starts
+/// with its table of functions and knows the list of all parts, which starts
+/// with the entity.
+const WORN_MATRIX: usize = 0x60;
+const PART_MATRIX: usize = 0x20;
+const PART_OF: usize = 8;
+const CLOTH_PART: usize = 0x633_BD40;
+/// Makes it hang as at rest again: the game does that itself when somebody is
+/// put somewhere else.
 const HANG_ANEW: usize = 0x205;
 /// `fn(pane, kind of hit, place, push, what for)`: every hit on glass, by
 /// bullets, cars or scripts. Panes lie in one list; a pane that can break has
@@ -729,7 +754,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 366] = [
+const EXPECTED: [(usize, &[u8]); 374] = [
     (
         OF_MISSION,
         &[
@@ -3214,6 +3239,62 @@ const EXPECTED: [(usize, &[u8]); 366] = [
             0x84, 0x00,
         ],
     ),
+    (
+        FIST_TARGET,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x61, 0x48,
+        ],
+    ),
+    (
+        FIGHT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x58, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5a, 0x48,
+        ],
+    ),
+    (
+        TOUCH,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x4a, 0x48,
+        ],
+    ),
+    (
+        ADD_REQUEST,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x28,
+        ],
+    ),
+    (
+        ADD_ITEM,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x01, 0x00, 0x00, 0x48, 0x89,
+            0xcb, 0x48,
+        ],
+    ),
+    (
+        TAKE_UP,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79,
+            0x10, 0x00,
+        ],
+    ),
+    (
+        DROPS_GUNS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        POSE_MADE,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd7, 0x48, 0x8b,
+            0x52, 0x40,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4113,9 +4194,10 @@ pub(crate) struct Manner {
     pub human: bool,
     /// They sit, lean, work or talk to somebody.
     pub busy: bool,
-    /// A gun in the hand, and any weapon at all.
+    /// A gun in the hand.
     pub gun: bool,
-    pub armed: bool,
+    /// The best weapon they own, 0 for none.
+    pub weapon: u32,
     /// They run from somebody, and fight nobody.
     pub flees: bool,
     /// Whom they are with, for who likes whom.
@@ -4126,18 +4208,81 @@ pub(crate) struct Manner {
 /// A living person during the script step.
 pub(crate) unsafe fn manner([a, b]: Handle) -> Manner {
     let is = |at: usize, args: &mut [u64]| unsafe { call(at, args) } & 0xFF != 0;
-    let best = unsafe { call(BEST_WEAPON, &mut [a, b, 0, 1]) } as u32;
     Manner {
         kept: is(OF_MISSION, &mut [a, b]),
         human: is(IS_HUMAN, &mut [a, b]),
         busy: is(IN_SCENARIO, &mut [a, b, 0]) || is(IN_CONVERSATION, &mut [a, b, 0]),
         gun: is(ARMED, &mut [a, b, 4]),
-        armed: best != 0 && best != FISTS,
+        weapon: unsafe { best_weapon([a, b]) },
         flees: is(FLEES, &mut [a, b])
             && !is(IN_COMBAT, &mut [a, b, 0, 0])
             && !is(IN_FIST_FIGHT, &mut [a, b]),
         group: unsafe { group([a, b]) },
     }
+}
+/// The best weapon somebody owns, 0 for none.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn best_weapon([a, b]: Handle) -> u32 {
+    let best = unsafe { call(BEST_WEAPON, &mut [a, b, 0, 1]) } as u32;
+    if best == FISTS { 0 } else { best }
+}
+/// Gives somebody a weapon to own, as the game's scripts do. False when the
+/// game does not know it or they cannot have it.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn give_weapon([a, b]: Handle, weapon: u32) -> bool {
+    /// What a script says about it, 0x30 bytes.
+    #[repr(C, align(32))]
+    struct Wish([u32; 12]);
+    /// What the game makes of that, 0x88 bytes and some to spare.
+    #[repr(C, align(32))]
+    struct Request([u8; 0xC0]);
+    type Fill = unsafe extern "system" fn(*const Handle, *const Wish, *mut Request) -> u8;
+    type Add = unsafe extern "system" fn(*mut u32, *const Handle, *mut u32, *mut Request);
+    /// "default", the reason most scripts have.
+    const REASON: u32 = 0xE4DF_46D5;
+    if a == 0 || weapon == 0 {
+        return false;
+    }
+    let mut wish = Wish([0; 12]);
+    wish.0[0x10 / 4] = weapon;
+    // This many bullets: enough.
+    wish.0[0x18 / 4] = 1;
+    wish.0[0x1C / 4] = u32::MAX;
+    wish.0[0x24 / 4] = REASON;
+    // Put away at first.
+    wish.0[0x28 / 4] = 1;
+    let mut request = Request([0; 0xC0]);
+    request.0[0x78..0x7C].copy_from_slice(&0xA121_2100u32.to_le_bytes());
+    let who = [a, b];
+    unsafe {
+        let none = ((BASE.load(Ordering::Acquire) + NO_ITEM) as *const u32).read();
+        let (mut item, mut owner) = (none, u32::MAX);
+        let _lock = ScriptLock::take();
+        if game::<Fill>(ADD_REQUEST)(&who, &wish, &mut request) == 0 {
+            return false;
+        }
+        game::<Add>(ADD_ITEM)(&mut item, &who, &mut owner, &mut request);
+        item != none
+    }
+}
+/// Has them take a weapon they own into the hand, or put all away for 0.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn take_up([a, b]: Handle, weapon: u32) {
+    let which = if weapon == 0 { FISTS } else { weapon };
+    unsafe { call(TAKE_UP, &mut [a, b, which.into(), 1, 0, 0, 0, 4]) };
+}
+/// Whether their weapons lie on the ground once they are dead.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn drops_weapons([a, b]: Handle, on: bool) {
+    unsafe { call(DROPS_GUNS, &mut [a, b, on.into()]) };
 }
 /// # Safety
 /// See `manner`.
@@ -4160,6 +4305,42 @@ pub(crate) unsafe fn wander([a, b]: Handle, heading: f32) {
 /// Two different living people during the script step.
 pub(crate) unsafe fn flee([a, b]: Handle, [x, y]: Handle) {
     unsafe { call(FLEE, &mut [a, b, x, y, 5, 0]) };
+}
+/// They go for somebody, with what they have.
+///
+/// # Safety
+/// Two different living people during the script step.
+pub(crate) unsafe fn fight([a, b]: Handle, [x, y]: Handle) {
+    let no_end = u64::from(u32::MAX);
+    unsafe { call(FIGHT, &mut [a, b, x, y, 0, 0, no_end, 0]) };
+}
+/// Whom somebody is in a fist fight with, null for nobody.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn fist_target([a, b]: Handle) -> *const u8 {
+    if a == 0 {
+        return std::ptr::null();
+    }
+    unsafe {
+        let [x, y, ..] = call_wide(FIST_TARGET, &mut [a, b]);
+        person([x, y])
+    }
+}
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn touch([a, b]: Handle, [x, y]: Handle) -> bool {
+    unsafe { call(TOUCH, &mut [a, b, x, y]) & 0xFF != 0 }
+}
+/// Whether the first is out to hurt the second.
+///
+/// # Safety
+/// See `manner`.
+pub(crate) unsafe fn is_after([a, b]: Handle, [x, y]: Handle) -> bool {
+    unsafe {
+        call(IN_COMBAT, &mut [a, b, x, y]) & 0xFF != 0
+            || fist_target([a, b]) == person([x, y]) && x != 0
+    }
 }
 pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
     unsafe { call(0x4BD0D20, &mut [a, b]) != 0 }
@@ -5997,7 +6178,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 60;
+const HOOKS: usize = 61;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -6074,6 +6255,12 @@ fn fights() -> [Fight; HOOKS] {
         (WASH, 7, washed as *const () as usize, &OWN_WASH),
         (SPRAY, 6, spray as *const () as usize, &OWN_SPRAY),
         (CLOTH, 6, cloth as *const () as usize, &OWN_CLOTH),
+        (
+            POSE_MADE,
+            5,
+            pose_made as *const () as usize,
+            &OWN_POSE_MADE,
+        ),
         (
             LOADS_AROUND,
             6,
@@ -6782,32 +6969,229 @@ unsafe extern "system" fn bled(person: *const u8, pack: u32, a: f32, b: f32, x: 
 }
 
 static OWN_CLOTH: AtomicUsize = AtomicUsize::new(0);
-/// How often the clothes of a body the mod moves were held still, for the log.
-pub static HELD_STILL: AtomicU32 = AtomicU32::new(0);
+static OWN_POSE_MADE: AtomicUsize = AtomicUsize::new(0);
+/// How often clothes were moved with a pose of ours, and how often that pose
+/// did not fit what the game works with, for the log.
+pub static HUNG: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
-/// In place of `CLOTH`. Bodies that the mod puts somewhere in every frame would
-/// have their clothes flung about: those hang still, and what moves of them
-/// comes from the other game.
-unsafe extern "system" fn cloth(job: *const u8) -> u64 {
-    type OwnCloth = unsafe extern "system" fn(*const u8) -> u64;
+/// Someone the mod gives a pose.
+struct InPose {
+    since: Instant,
+    stance: Arc<Stance>,
+    /// When their clothes were moved with it last.
+    hung: Option<Instant>,
+    /// Which clothes started again from this body.
+    anew: Vec<usize>,
+}
+static POSED: Mutex<Option<std::collections::HashMap<usize, InPose>>> = Mutex::new(None);
+/// Without a new pose for this long, the game's own counts again.
+const POSE_HOLDS: Duration = Duration::from_millis(500);
+const MOST_POSED: usize = 1024;
+
+/// Someone was just put into a pose of the other game: their clothes are to
+/// move with it.
+pub fn posed(entity: usize, stance: Stance) {
+    let stance = Arc::new(stance);
+    let mut guard = POSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = guard.get_or_insert_default();
+    if all.len() >= MOST_POSED {
+        all.retain(|_, held| held.since.elapsed() < POSE_HOLDS);
+    }
+    let held = all.entry(entity).or_insert_with(|| InPose {
+        since: Instant::now(),
+        stance: stance.clone(),
+        hung: None,
+        anew: Vec::new(),
+    });
+    if held.since.elapsed() >= POSE_HOLDS {
+        (held.hung, held.anew) = (None, Vec::new());
+    }
+    (held.since, held.stance) = (Instant::now(), stance);
+}
+
+/// Whether the game moves their clothes with the pose of the mod by now.
+pub fn hangs(entity: usize) -> bool {
+    let guard = POSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = guard.as_ref().and_then(|all| all.get(&entity));
+    held.and_then(|held| held.hung)
+        .is_some_and(|at| at.elapsed() < POSE_HOLDS)
+}
+
+/// The clothes this thread moves now.
+struct Hanging {
+    stance: Arc<Stance>,
+    /// What stood in the game's pose before.
+    before: Vec<(*mut [u32; 4], [u32; 4])>,
+    fits: bool,
+}
+
+thread_local! {
+    static HANGING: RefCell<Option<Hanging>> = const { RefCell::new(None) };
+}
+
+/// The pose that clothes are moved with: the bones and how each stands to the
+/// one above, in rows of four numbers. The upper bit of a row's number says that
+/// it is one for all bones that do not move.
+const POSE_BONES: usize = 0;
+const POSE_ROWS: usize = 0x18;
+const POSE_COUNT: usize = 0x908;
+const POSE_BONE: usize = 12;
+const BONE_PLACE_ROW: usize = 0x20;
+const BONE_TURN_ROW: usize = 0x22;
+const BONE_ABOVE: usize = 0x26;
+const NO_ROW: u16 = 0x8000;
+const NONE_ABOVE: u16 = 0x7FF;
+
+/// In place of `POSE_MADE`.
+unsafe extern "system" fn pose_made(pose: *mut u8, skeleton: usize, rows: usize, from: usize) {
+    type Made = unsafe extern "system" fn(*mut u8, usize, usize, usize);
+    let own = OWN_POSE_MADE.load(Ordering::Acquire);
+    unsafe { std::mem::transmute::<usize, Made>(own)(pose, skeleton, rows, from) };
+    HANGING.with_borrow_mut(|hanging| {
+        if let Some(hanging) = hanging {
+            hanging.fits |= unsafe { take_stance(pose, &hanging.stance, &mut hanging.before) };
+        }
+    });
+}
+
+/// Writes the body's bones as the mod has put them, and keeps what was there.
+/// Says whether the bones are the same ones.
+///
+/// # Safety
+/// `pose` was just made by the game, on this thread.
+unsafe fn take_stance(
+    pose: *const u8,
+    stance: &Stance,
+    before: &mut Vec<(*mut [u32; 4], [u32; 4])>,
+) -> bool {
+    let plausible =
+        |p: usize, on: usize| p > 0x1_0000 && p < 0x7FFF_FFFF_0000 && p.is_multiple_of(on);
     unsafe {
-        let worn = job.add(CLOTH_OF).cast::<*mut u8>().read();
-        if !worn.is_null() {
-            let by = worn.add(WORN_BY).cast::<usize>().read();
-            // The matrix is inside its entity.
-            let by = by.wrapping_sub(0x40);
-            let put = caught(|c| {
-                let front = c.front.as_ref()?;
-                let copy = front.live && front.copies.contains_key(&by);
-                Some(front.friend.0 == by || copy && !front.lent.contains_key(&by))
-            });
-            if put == Some(true) {
-                *worn.add(HANG_ANEW) |= 2;
-                HELD_STILL.fetch_add(1, Ordering::Relaxed);
+        let bones = pose.add(POSE_BONES).cast::<usize>().read();
+        let rows = pose.add(POSE_ROWS).cast::<usize>().read();
+        let count = pose.add(POSE_COUNT).cast::<i32>().read();
+        if !plausible(bones, 4) || !plausible(rows, 16) || count < stance.above.len() as i32 {
+            return false;
+        }
+        let number = |bone: usize, what: usize| {
+            ((bones + bone * POSE_BONE + what) as *const u16).read_unaligned()
+        };
+        let same = stance.above.iter().enumerate().all(|(bone, above)| {
+            let there = number(bone, BONE_ABOVE) & NONE_ABOVE;
+            match u16::try_from(*above) {
+                Ok(above) => there == above,
+                Err(_) => there == NONE_ABOVE,
+            }
+        });
+        if !same {
+            return false;
+        }
+        for (bone, joint) in stance.joints.iter().enumerate() {
+            let Some(joint) = joint else { continue };
+            let [x, y, z] = joint.place;
+            for (what, to, parts) in [
+                (BONE_TURN_ROW, joint.turn, 4),
+                (BONE_PLACE_ROW, [x, y, z, 0.0], 3),
+            ] {
+                let row = number(bone, what);
+                let at = rows + usize::from(row) * 4;
+                if row & NO_ROW != 0 || !at.is_multiple_of(16) {
+                    continue;
+                }
+                let at = at as *mut [u32; 4];
+                let old = at.read();
+                before.push((at, old));
+                let mut new = old;
+                (0..parts).for_each(|i| new[i] = to[i].to_bits());
+                at.write(new);
             }
         }
-        std::mem::transmute::<usize, OwnCloth>(OWN_CLOTH.load(Ordering::Acquire))(job)
+        true
     }
+}
+
+/// Who wears it, 0 where that is not known.
+///
+/// # Safety
+/// `cloth` is alive.
+unsafe fn worn_by(cloth: *const u8) -> usize {
+    let plausible = |p: usize| p > 0x1_0000 && p < 0x7FFF_FFFF_0000 && p.is_multiple_of(8);
+    unsafe {
+        let matrix = cloth.add(WORN_MATRIX).cast::<usize>().read();
+        if !plausible(matrix) {
+            return 0;
+        }
+        // Only this kind of part has the matrix of clothes in it.
+        let part = (matrix - PART_MATRIX) as *const usize;
+        if part.read() != BASE.load(Ordering::Acquire) + CLOTH_PART {
+            return 0;
+        }
+        let parts = part.byte_add(PART_OF).read();
+        if !plausible(parts) {
+            return 0;
+        }
+        (parts as *const usize).read()
+    }
+}
+
+/// In place of `CLOTH`. The game moves clothes with the pose it made itself, and
+/// after that the mod gives the body another one: a jacket stood there upright
+/// while its owner lay on the ground, and hems were torn. So the game gets the
+/// mod's pose for as long as it moves the clothes.
+unsafe extern "system" fn cloth(job: *const u8) -> u64 {
+    type OwnCloth = unsafe extern "system" fn(*const u8) -> u64;
+    let own = OWN_CLOTH.load(Ordering::Acquire);
+    let own = unsafe { std::mem::transmute::<usize, OwnCloth>(own) };
+    let worn = unsafe { job.add(CLOTH_OF).cast::<*mut u8>().read() };
+    let by = if worn.is_null() {
+        0
+    } else {
+        unsafe { worn_by(worn) }
+    };
+    let stance = (by != 0).then(|| unsafe { stance_for(worn, by) }).flatten();
+    // One step can wait in the middle of another on the same thread.
+    let outer = HANGING.replace(stance.map(|stance| Hanging {
+        stance,
+        before: Vec::new(),
+        fits: false,
+    }));
+    let done = unsafe { own(job) };
+    let Some(hanging) = HANGING.replace(outer) else {
+        return done;
+    };
+    // Backwards: the same row may have been written twice.
+    for (at, old) in hanging.before.into_iter().rev() {
+        unsafe { at.write(old) };
+    }
+    HUNG[usize::from(!hanging.fits)].fetch_add(1, Ordering::Relaxed);
+    if hanging.fits {
+        let mut guard = POSED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = guard.as_mut().and_then(|all| all.get_mut(&by)) {
+            held.hung = Some(Instant::now());
+        }
+    }
+    done
+}
+
+/// The pose the mod has put somebody in, if it did. Their clothes start again
+/// from the body when that begins and when it ends.
+///
+/// # Safety
+/// `worn` is alive and moved by this thread.
+unsafe fn stance_for(worn: *mut u8, by: usize) -> Option<Arc<Stance>> {
+    let mut guard = POSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = guard.as_mut()?;
+    let held = all.get_mut(&by)?;
+    let holds = held.since.elapsed() < POSE_HOLDS;
+    if !holds || !held.anew.contains(&(worn as usize)) {
+        unsafe { *worn.add(HANG_ANEW) |= 2 };
+        held.anew.push(worn as usize);
+    }
+    if holds {
+        return Some(held.stance.clone());
+    }
+    all.remove(&by);
+    None
 }
 
 static OWN_SPRAY: AtomicUsize = AtomicUsize::new(0);
