@@ -143,8 +143,11 @@ fn events_survive_a_bad_line() {
     assert_eq!(inbox.take(), [hit(7)]);
     assert!(out.send(start + Duration::from_secs(9)).is_none());
     // Broken ones change nothing.
-    assert_eq!(inbox.add(first + 1, 1, &bytes[..9]), None);
-    assert_eq!(inbox.add(first + 1, 2, &bytes), None);
+    // What is broken is left out, and what comes after it still counts.
+    inbox.take();
+    assert_eq!(inbox.add(first + 1, 1, &bytes[..9]), Some(first + 2));
+    assert_eq!(inbox.add(first + 2, 2, &bytes), Some(first + 4));
+    assert_eq!(inbox.take(), [hit(7)]);
     assert!(inbox.take().is_empty());
 }
 
@@ -153,6 +156,7 @@ fn nonsense_is_refused() {
     let read = |event: Event| {
         let mut bytes = Vec::new();
         event.pack(&mut bytes);
+        let bytes = [&(bytes.len() as u16).to_le_bytes()[..], &bytes].concat();
         let mut inbox = Inbox::default();
         inbox.add(0, 1, &bytes).is_some() && inbox.take() == [event]
     };
@@ -264,6 +268,7 @@ fn nonsense_is_refused() {
     let arrives = |event: Event| {
         let (mut bytes, mut inbox) = (Vec::new(), Inbox::default());
         event.pack(&mut bytes);
+        let bytes = [&(bytes.len() as u16).to_le_bytes()[..], &bytes].concat();
         inbox.add(0, 1, &bytes);
         inbox.take()
     };

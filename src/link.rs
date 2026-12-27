@@ -500,6 +500,7 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
                 shared.say(&Packet::Hello {
                     game: shared.game,
                     host: shared.host,
+                    log: crate::diary::state(),
                 });
                 shared.say(&Packet::Ping(shared.now()));
                 let offer = locked(&shared.offer).as_ref().map(|(i, b)| (*i, b.len()));
@@ -608,7 +609,10 @@ fn receive(shared: &Shared) {
             None => {
                 c.refused.fetch_add(1, Ordering::Relaxed);
             }
-            Some(Packet::Hello { game, host }) => {
+            Some(Packet::Hello { game, host, log }) => {
+                if shared.host {
+                    crate::diary::told(log);
+                }
                 c.other_game.store(game, Ordering::Relaxed);
                 c.other_host.store(host, Ordering::Relaxed);
             }

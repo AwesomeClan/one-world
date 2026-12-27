@@ -636,7 +636,12 @@ impl Street {
             list
         };
         let mut near_cars = near(hook::CARS, crate::crowd::MOST_CARS + 2);
-        near_cars.retain(|c| !cars_not.contains(&(c.2 as usize)) && !garage.is_copy(c.2));
+        near_cars.retain_mut(|c| {
+            // Those the guest parked keep the number both know them by.
+            let known = garage.id_of(c.2);
+            c.1 = known.unwrap_or(c.1);
+            !cars_not.contains(&(c.2 as usize)) && (!garage.is_copy(c.2) || garage.is_left(c.1))
+        });
         self.looks.keep(|id| near_cars.iter().any(|c| c.1 == id));
         // Whose last look is the longest ago.
         let mut old: Vec<_> = near_cars.iter().map(|c| (c.1, c.2)).collect();
@@ -709,9 +714,12 @@ impl Street {
             // before still counts, or a new copy of them would have nothing on.
             let Some(now) = (unsafe { hook::worn(handle) }) else {
                 self.unread += 1;
-                let Some(known) = known else {
-                    return Clothes::default();
-                };
+                // Asked again after a while, or the first two who can't be
+                // read would take the turns of everybody else.
+                let known = self.dressed.entry(id).or_insert_with(|| Dressed {
+                    clothes: Clothes::default(),
+                    looked: Instant::now(),
+                });
                 known.looked = Instant::now();
                 return known.clothes.clone();
             };
@@ -1270,6 +1278,13 @@ impl Street {
     /// How many people's clothes would not go on since this was asked last.
     pub fn unfit(&mut self) -> u32 {
         std::mem::take(&mut self.unfit)
+    }
+
+    /// Of how many people the clothes are known, and of how many not.
+    pub fn read(&self) -> [usize; 2] {
+        let bare = |d: &&Dressed| d.clothes.items.is_empty();
+        let not = self.dressed.values().filter(bare).count();
+        [self.dressed.len() - not, not]
     }
 
     /// How often clothes could not be read since this was asked last.

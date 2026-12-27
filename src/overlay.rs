@@ -444,7 +444,15 @@ impl Overlay {
             if GetClientRect(game, &mut inner) == 0 || ClientToScreen(game, &mut corner) == 0 {
                 return;
             }
-            let scale = (inner.bottom as f32 / 1080.0).clamp(0.6, 3.0);
+            // The game's picture is always 16 to 9, with black around it in a
+            // window of another shape.
+            let [wide, high] = [inner.right, inner.bottom];
+            let picture = [wide.min(high * 16 / 9), high.min(wide * 9 / 16)];
+            corner[0] += (wide - picture[0]) / 2;
+            corner[1] += (high - picture[1]) / 2;
+            inner.bottom = picture[1];
+            let least = if self.which == THE_BARS { 0.3 } else { 0.6 };
+            let scale = (inner.bottom as f32 / 1080.0).clamp(least, 3.0);
             let (wide, high) = size(&view, scale);
             let edge = (24.0 * scale) as i32;
             // The map is at the bottom left: the chat goes above it.

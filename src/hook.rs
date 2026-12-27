@@ -732,6 +732,8 @@ const OWNS_LIST: usize = 0x2EB_75F0;
 const OWNS_ADD: usize = 0x3E8_9270;
 const OWNS_USE: usize = 0x3E8_B8B0;
 const OWNS_LEVEL: usize = 0x3E8_D6A0;
+/// From a car to what it owns as a boot, and the number of whose list that is in.
+const BOOT_OF: usize = 0x16A_4570;
 /// From the number of a thing to its part as a door, if it is one.
 const DOOR_PART: usize = 0x4FB_BE70;
 const FOCUS: usize = 0x446_A220;
@@ -795,7 +797,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 407] = [
+const EXPECTED: [(usize, &[u8]); 408] = [
     (
         OF_MISSION,
         &[
@@ -3567,6 +3569,13 @@ const EXPECTED: [(usize, &[u8]); 407] = [
             0x2a, 0x48,
         ],
     ),
+    (
+        BOOT_OF,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0xc7, 0x02,
+            0xff, 0xff,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -6021,11 +6030,33 @@ fn clock() -> u64 {
         + 1
 }
 
-/// The game stands still until everything around a place is loaded, like after
-/// a death.
-pub fn waits_for_loading() -> bool {
+/// Frames in a row that took as long as one with a picture does.
+static DRAWN: AtomicU32 = AtomicU32::new(0);
+
+/// A step of the game came `gap` after the one before.
+pub fn frame_seen(gap: std::time::Duration) {
+    /// Behind a black loading screen a frame is a thousandth of a second.
+    const PICTURE: std::time::Duration = std::time::Duration::from_millis(4);
+    if gap < PICTURE {
+        DRAWN.store(0, Ordering::Release);
+    } else {
+        let many = DRAWN.load(Ordering::Acquire);
+        DRAWN.store(many.saturating_add(1), Ordering::Release);
+    }
+}
+
+/// The game waits for things around a place. On a full PC it does so nearly
+/// all the time while one plays.
+pub fn still_loading() -> bool {
     let last = WAITS.load(Ordering::Acquire);
     last != 0 && clock().saturating_sub(last) < 500
+}
+
+/// It waits behind a loading screen, like after a death: nobody may ask it for
+/// more then. Not while it is played.
+pub fn waits_for_loading() -> bool {
+    const PLAYED: u32 = 10;
+    still_loading() && DRAWN.load(Ordering::Acquire) < PLAYED
 }
 
 /// While it waits, the game counts what does not get on, and ends itself when
@@ -7789,6 +7820,30 @@ static OWN_POSE_MADE: AtomicUsize = AtomicUsize::new(0);
 /// did not fit what the game works with, for the log.
 pub static HUNG: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// Who wore the last one that did not fit, and why. Without a reason the game
+/// made no pose at all while it moved them.
+static MISFIT: Mutex<Option<(usize, Option<Misfit>)>> = Mutex::new(None);
+
+/// The last misfit in words, for the log.
+pub fn misfit() -> String {
+    let last = MISFIT.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match last {
+        Some((_, Some(why))) => format!("{why:?}"),
+        Some((_, None)) => "no pose was made".into(),
+        None => String::new(),
+    }
+}
+
+/// What of the game's fixed room for models and pictures is taken, and how much
+/// there is, in bytes. When it is full the game says that it waits.
+pub fn room() -> [u64; 2] {
+    const TAKEN: usize = 0x98D_26D8;
+    const ROOM: usize = 0x9C3_E060;
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: plain numbers in the game's own data.
+    [TAKEN, ROOM].map(|at| unsafe { ((base + at) as *const u64).read_volatile() })
+}
+
 /// Someone the mod gives a pose.
 struct InPose {
     since: Instant,
@@ -7838,6 +7893,19 @@ struct Hanging {
     /// What stood in the game's pose before.
     before: Vec<(*mut [u32; 4], [u32; 4])>,
     fits: bool,
+    /// What the last pose of the game was like that did not fit.
+    why: Option<Misfit>,
+}
+
+/// Why a pose of ours can't go where the game has its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Misfit {
+    /// Nothing was where a pose should be.
+    Unknown,
+    /// So many bones there, so many in ours.
+    Short(i32, usize),
+    /// This bone hangs on that one there, and on this one in ours.
+    Other(usize, u16, i32),
 }
 
 thread_local! {
@@ -7864,13 +7932,17 @@ unsafe extern "system" fn pose_made(pose: *mut u8, skeleton: usize, rows: usize,
     unsafe { std::mem::transmute::<usize, Made>(own)(pose, skeleton, rows, from) };
     HANGING.with_borrow_mut(|hanging| {
         if let Some(hanging) = hanging {
-            hanging.fits |= unsafe { take_stance(pose, &hanging.stance, &mut hanging.before) };
+            match unsafe { take_stance(pose, &hanging.stance, &mut hanging.before) } {
+                Ok(()) => hanging.fits = true,
+                Err(why) => hanging.why = Some(why),
+            }
         }
     });
 }
 
 /// Writes the body's bones as the mod has put them, and keeps what was there.
-/// Says whether the bones are the same ones.
+/// Says why not when the bones are not the same ones. The game may work with
+/// fewer of them: the first ones, in the same order.
 ///
 /// # Safety
 /// `pose` was just made by the game, on this thread.
@@ -7878,30 +7950,38 @@ unsafe fn take_stance(
     pose: *const u8,
     stance: &Stance,
     before: &mut Vec<(*mut [u32; 4], [u32; 4])>,
-) -> bool {
+) -> Result<(), Misfit> {
+    /// With less than a body it is something else.
+    const FEWEST: i32 = 20;
     let plausible =
         |p: usize, on: usize| p > 0x1_0000 && p < 0x7FFF_FFFF_0000 && p.is_multiple_of(on);
     unsafe {
         let bones = pose.add(POSE_BONES).cast::<usize>().read();
         let rows = pose.add(POSE_ROWS).cast::<usize>().read();
         let count = pose.add(POSE_COUNT).cast::<i32>().read();
-        if !plausible(bones, 4) || !plausible(rows, 16) || count < stance.above.len() as i32 {
-            return false;
+        if !plausible(bones, 4) || !plausible(rows, 16) {
+            return Err(Misfit::Unknown);
         }
+        if count < FEWEST {
+            return Err(Misfit::Short(count, stance.above.len()));
+        }
+        let many = stance.above.len().min(count as usize);
         let number = |bone: usize, what: usize| {
             ((bones + bone * POSE_BONE + what) as *const u16).read_unaligned()
         };
-        let same = stance.above.iter().enumerate().all(|(bone, above)| {
-            let there = number(bone, BONE_ABOVE) & NONE_ABOVE;
-            match u16::try_from(*above) {
-                Ok(above) => there == above,
-                Err(_) => there == NONE_ABOVE,
+        let mut all = stance.above.iter().take(many).enumerate();
+        let other = all.find(|(bone, above)| {
+            let there = number(*bone, BONE_ABOVE) & NONE_ABOVE;
+            match u16::try_from(**above) {
+                Ok(above) => there != above,
+                Err(_) => there != NONE_ABOVE,
             }
         });
-        if !same {
-            return false;
+        if let Some((bone, above)) = other {
+            let there = number(bone, BONE_ABOVE) & NONE_ABOVE;
+            return Err(Misfit::Other(bone, there, i32::from(*above)));
         }
-        for (bone, joint) in stance.joints.iter().enumerate() {
+        for (bone, joint) in stance.joints.iter().take(many).enumerate() {
             let Some(joint) = joint else { continue };
             let [x, y, z] = joint.place;
             for (what, to, parts) in [
@@ -7921,7 +8001,7 @@ unsafe fn take_stance(
                 at.write(new);
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -7969,6 +8049,7 @@ unsafe extern "system" fn cloth(job: *const u8) -> u64 {
         stance,
         before: Vec::new(),
         fits: false,
+        why: None,
     }));
     let done = unsafe { own(job) };
     let Some(hanging) = HANGING.replace(outer) else {
@@ -7979,6 +8060,9 @@ unsafe extern "system" fn cloth(job: *const u8) -> u64 {
         unsafe { at.write(old) };
     }
     HUNG[usize::from(!hanging.fits)].fetch_add(1, Ordering::Relaxed);
+    if !hanging.fits {
+        *MISFIT.lock().unwrap_or_else(PoisonError::into_inner) = Some((by, hanging.why));
+    }
     if hanging.fits {
         let mut guard = POSED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(held) = guard.as_mut().and_then(|all| all.get_mut(&by)) {
@@ -11461,18 +11545,117 @@ pub unsafe fn store_near([x, y, z]: [f32; 3], reach: f32) -> Option<Store> {
 pub unsafe fn change_cash(who: u32, change: Change) {
     /// Why: "awards".
     const REASON: u32 = 0x43B7_248B;
-    let number = unsafe {
+    unsafe { ask_owned(owner_number(who), change, CASH, REASON) };
+}
+
+/// Whose list of things the main character's is.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn owner_number(who: u32) -> i32 {
+    unsafe {
         let _lock = ScriptLock::take();
         owned_number(who)
-    };
+    }
+}
+
+/// A thing somebody or something owns, with what is in it.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: [u32; 4],
+    pub what: u32,
+    /// The kind of place it is in.
+    pub slot: u32,
+    pub amount: i64,
+    pub inside: Vec<Item>,
+}
+
+impl Item {
+    /// Guns lie in a boot in a place of their own.
+    pub fn is_bag(&self) -> bool {
+        self.slot != 0x1D27_57A5
+    }
+}
+
+unsafe fn item_at(one: *const u8, deep: u8) -> Option<Item> {
+    const MOST: u16 = 64;
+    unsafe {
+        let kind = one.add(0x38).cast::<*const u8>().read();
+        if kind.is_null() {
+            return None;
+        }
+        let [a, b] = one.add(0x20).cast::<[u64; 2]>().read();
+        let list = one.add(8).cast::<*const *const u8>().read();
+        let many = one.add(0x10).cast::<u16>().read();
+        let inside = if deep == 0 || list.is_null() || many > MOST {
+            Vec::new()
+        } else {
+            (0..usize::from(many))
+                .map(|at| list.add(at).read())
+                .filter(|i| !i.is_null())
+                .filter_map(|i| item_at(i, deep - 1))
+                .collect()
+        };
+        Some(Item {
+            // Scripts have the halves the other way round.
+            id: [(a >> 32) as u32, a as u32, (b >> 32) as u32, b as u32],
+            what: kind.add(8).cast::<u32>().read(),
+            slot: one.add(0x40).cast::<u32>().read(),
+            amount: one.add(0x18).cast::<i64>().read(),
+            inside,
+        })
+    }
+}
+
+/// The boot of a car with all that is in it, and the number of its owner.
+/// `None` when the game has not given it one.
+///
+/// # Safety
+/// `vehicle` is a living car of this frame. See `set_clock`.
+pub unsafe fn boot_of(vehicle: *const u8) -> Option<(i32, Item)> {
+    type Find = unsafe extern "system" fn(*const u8, *mut i32) -> *const u8;
+    unsafe {
+        let _lock = ScriptLock::take();
+        let mut number = -1;
+        let boot = game::<Find>(BOOT_OF)(vehicle, &mut number);
+        if boot.is_null() || number == -1 {
+            return None;
+        }
+        Some((number, item_at(boot, 2)?))
+    }
+}
+
+/// Why, as scripts say it for things that change hands: "moved".
+const MOVED: &str = "moved";
+
+/// Asks for a new thing in another one, like a bag in a boot.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn give_item(owner: i32, what: u32, amount: u32, into: [u32; 4], slot: u32) -> bool {
+    let give = Change::Give(amount as i32, into, slot);
+    let why = crate::menu::number_of(MOVED);
+    unsafe { ask_owned(owner, give, what, why) }
+}
+
+/// Asks for a thing to be used up.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn drop_item(owner: i32, what: u32, id: [u32; 4], amount: u32) -> bool {
+    let why = crate::menu::number_of(MOVED);
+    unsafe { ask_owned(owner, Change::Use(id, amount as i32), what, why) }
+}
+
+unsafe fn ask_owned(number: i32, change: Change, what: u32, why: u32) -> bool {
     // The kind of the request, where the game looks for it.
     let mut kind = [0u64; 4];
     let mut asks = [0u32; 32];
-    asks[2] = REASON;
+    asks[2] = why;
     let native = match change {
         Change::Give(amount, bank, slot) => {
             kind[2] = 0xD21B_3990_DF02_7728;
-            asks[9] = CASH;
+            asks[9] = what;
             asks[10] = amount as u32;
             asks[11..15].copy_from_slice(&bank);
             asks[15] = slot;
@@ -11482,7 +11665,7 @@ pub unsafe fn change_cash(who: u32, change: Change) {
         }
         Change::Use(id, amount) => {
             kind[2] = 0x5C1D_1191_FBC3_6CF7;
-            asks[5] = CASH;
+            asks[5] = what;
             asks[6..10].copy_from_slice(&id);
             asks[10] = amount as u32;
             OWNS_USE
@@ -11493,11 +11676,12 @@ pub unsafe fn change_cash(who: u32, change: Change) {
     #[repr(align(16))]
     struct Request([u32; 32]);
     let request = Request(asks);
-    unsafe {
+    let sent = unsafe {
         call(
             native,
             &mut [number as i64 as u64, request.0.as_ptr() as u64],
         )
     };
     std::hint::black_box((&kind, &request));
+    sent as u32 != 0
 }

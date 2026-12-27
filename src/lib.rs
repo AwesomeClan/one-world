@@ -8,6 +8,7 @@
 pub mod arms;
 pub mod bars;
 pub mod battle;
+pub mod boot;
 pub mod broken;
 pub mod car;
 pub mod cash;
@@ -657,7 +658,8 @@ fn stands_still() -> Duration {
 
 unsafe extern "system" fn after_scripts() {
     let since = GOES_SINCE.get_or_init(Instant::now).elapsed();
-    LAST_STEP.store(since.as_millis().max(1) as u64, Ordering::Relaxed);
+    let last = LAST_STEP.swap(since.as_millis().max(1) as u64, Ordering::Relaxed);
+    hook::frame_seen(since.saturating_sub(Duration::from_millis(last)));
     hold_for_saves();
     unsafe { hook::scripts() };
     let own = || unsafe {
@@ -1355,6 +1357,7 @@ unsafe fn next_steps() -> Vec<Step> {
     let (body, work) = unsafe { body_of(friend.as_ref(), &facts, real) };
     steps.extend(work.into_iter().map(Step::Body));
     let cars = unsafe { share_cars(me, body, friend.as_ref()) };
+    unsafe { share_boots(host, facts.played, me, friend.as_ref()) };
     steps.extend(cars.work.into_iter().map(Step::Car));
 
     let mut told: Vec<_> = friend
@@ -2198,6 +2201,11 @@ fn report(link: &Link, since: Duration) {
     if !brief.is_empty() {
         say(&brief);
     }
+    let [taken, room] = hook::room().map(|v| v as f32 / (1u64 << 30) as f32);
+    say(&format!(
+        "  room for models and pictures: {taken:.2} of {room:.2} GB taken, full now: {}",
+        hook::still_loading()
+    ));
     let (ours, left) = memory();
     say(&format!(
         "  {:.0} frames a second, the longest took {:.0} ms; memory: the game has {ours:.1} GB, Windows can still promise {left:.1} GB",
@@ -2247,7 +2255,8 @@ fn report(link: &Link, since: Duration) {
     let flown = FLOWN.swap(0, Ordering::Relaxed);
     if hung + not > 0 {
         say(&format!(
-            "  clothes moved with our pose {hung} times, {not} times it did not fit, {flown} bones of it shown"
+            "  clothes moved with our pose {hung} times, {not} times it did not fit ({}), {flown} bones of it shown",
+            hook::misfit()
         ));
     }
     let all = [
@@ -2270,10 +2279,10 @@ fn report(link: &Link, since: Duration) {
             "  clothes that would not go on people of the street: {unfit}"
         ));
     }
-    let unread = with_street(|s| s.unread());
-    if unread > 0 {
+    let (unread, [read, not]) = with_street(|s| (s.unread(), s.read()));
+    if unread > 0 || read + not > 0 {
         say(&format!(
-            "  clothes of people of the street that could not be read: {unread}"
+            "  clothes of people of the street: {read} known, {not} not known, {unread} times not to be read"
         ));
     }
     if let Some(line) = with_street(|s| s.shares()) {
@@ -2511,6 +2520,61 @@ pub fn talk_key(key: chat::Typed) {
 }
 
 /// The friend takes the car we drive.
+pub fn boot_heard(news: boot::Boot, link: &link::Link) {
+    let mut boots = BOOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = HOST.load(Ordering::Relaxed);
+    boots.get_or_insert_default().heard(news, host, link);
+}
+
+static BOOTS: Mutex<Option<boot::Boots>> = Mutex::new(None);
+
+/// # Safety
+/// In place of the game's scripts step, with people of this frame.
+unsafe fn share_boots(host: bool, played: u32, me: Option<Someone>, friend: Option<&Player>) {
+    let mut boots = BOOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let boots = boots.get_or_insert_default();
+    let (Some(friend), Some(link)) = (friend, LINK.get()) else {
+        return boots.forget();
+    };
+    let Some(me) = me else { return };
+    let place = |v: *const u8| car::place_of(&unsafe { hook::matrix(v) });
+    let mut cars: Vec<boot::Near> = GARAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|g| g.boots())
+        .map(|(id, handle, vehicle, copy)| boot::Near {
+            id,
+            handle,
+            vehicle,
+            place: place(vehicle),
+            copy,
+        })
+        .collect();
+    let street: Vec<(u32, hook::Handle, *const u8)> = if host {
+        let all = unsafe { hook::everyone(hook::CARS) };
+        let all = all.into_iter().filter(|c| crowd::is_car(c.0));
+        let all = all.filter(|c| !unsafe { hook::is_train(hook::entity_model(c.1)) });
+        all.map(|(id, v)| (id, unsafe { hook::handle(v) }, v))
+            .collect()
+    } else {
+        with_street(|s| s.car_copies())
+    };
+    for (id, handle, vehicle) in street {
+        if !cars.iter().any(|c| c.vehicle == vehicle) {
+            cars.push(boot::Near {
+                id,
+                handle,
+                vehicle,
+                place: place(vehicle),
+                copy: !host,
+            });
+        }
+    }
+    let here = place(me.person);
+    unsafe { boots.step(host, played, cars, [here, friend.place], link) };
+}
+
 pub fn robbed(car: u32) {
     GARAGE
         .lock()

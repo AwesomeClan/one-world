@@ -1027,6 +1027,7 @@ impl Battle {
                 Event::Common(told) => unsafe { self.common.heard(told) },
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
+                Event::Boot(boot) => crate::boot_heard(boot, link),
                 Event::Picked(id) => crate::picked(id),
                 Event::Enter(car, seat) => crate::gets_in(car, seat),
                 Event::Dent(car, dent) => self.dented.heard(car, &dent),

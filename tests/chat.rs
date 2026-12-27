@@ -124,6 +124,10 @@ fn it_goes_over_whole() {
     // Not what this mod would send.
     let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
     out.add(&Event::Say("two\nlines".into()));
+    // It does not even go out, and holds nothing up.
+    assert!(out.send(Instant::now()).is_none());
+    out.add(&Event::Burn);
     let (first, count, bytes) = out.send(Instant::now()).unwrap();
-    assert!(inbox.add(first, count, &bytes).is_none());
+    inbox.add(first, count, &bytes);
+    assert_eq!(inbox.take(), [Event::Burn]);
 }

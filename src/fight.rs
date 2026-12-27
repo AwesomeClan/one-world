@@ -142,6 +142,8 @@ pub enum About {
 pub enum Event {
     /// What `common.rs` has to tell.
     Common(crate::common::Told),
+    /// Bags in the boot of a car.
+    Boot(crate::boot::Boot),
     /// Native focus starts (zero) or the targeted NPC speaks.
     Contact(u32, u32),
     Hit(Hit),
@@ -265,6 +267,10 @@ impl Event {
     pub fn pack(&self, out: &mut Vec<u8>) {
         match self {
             Event::Common(told) => told.pack(out),
+            Event::Boot(boot) => {
+                out.push(45);
+                boot.pack(out);
+            }
             Event::Contact(id, words) => {
                 out.push(35);
                 out.extend(id.to_le_bytes());
@@ -598,6 +604,7 @@ impl Event {
             }
             5 => Some(Event::Health(r.byte()?)),
             6 => Some(Event::Burn),
+            45 => crate::boot::Boot::read(r).map(Event::Boot),
             7 => {
                 let [id, style, label, sprite] = [number(r)?, number(r)?, number(r)?, number(r)?];
                 let [scale, round] = [r.float(100.0)?, r.float(30_000.0)?];
@@ -959,14 +966,51 @@ const RESEND: Duration = Duration::from_millis(100);
 /// Events in one message, so that their number fits.
 const MOST_TOGETHER: usize = 64;
 
+/// Before each event stands how long it is.
+const LENGTH: usize = 2;
+
+fn read_whole(bytes: &[u8]) -> Option<Event> {
+    let mut r = Reader(bytes);
+    Event::read(&mut r).filter(|_| r.0.is_empty())
+}
+
+fn readable(bytes: &[u8]) -> bool {
+    read_whole(bytes).is_some()
+}
+
+/// One for the log, but not all of a flood, and nothing of the chat.
+fn unreadable(what: &str, bytes: &[u8]) {
+    const MOST: u32 = 50;
+    const CHAT: u8 = 28;
+    static MANY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if MANY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MOST {
+        return;
+    }
+    let kind = bytes.first().copied().unwrap_or(u8::MAX);
+    let shown = if kind == CHAT { 0 } else { bytes.len().min(64) };
+    let hex: String = bytes[..shown].iter().map(|b| format!("{b:02x}")).collect();
+    crate::say(&format!(
+        "TROUBLE: an event of kind {kind} can't be read, {what}, {} bytes: {hex}",
+        bytes.len()
+    ));
+}
+
 impl Outbox {
     /// False when there are too many already.
     pub fn add(&mut self, event: &Event) -> bool {
         if self.waiting.len() >= MOST_WAITING {
             return false;
         }
-        let mut bytes = Vec::new();
-        event.pack(&mut bytes);
+        let mut one = Vec::new();
+        event.pack(&mut one);
+        // The other side reads it with the same rules: what fails here would
+        // fail there. Everything behind it would wait for it.
+        if one.len() + LENGTH > crate::wire::PART || !readable(&one) {
+            unreadable("not told", &one);
+            return true;
+        }
+        let mut bytes = (one.len() as u16).to_le_bytes().to_vec();
+        bytes.extend(one);
         self.waiting.push_back((self.next, bytes));
         self.next = self.next.wrapping_add(1);
         true
@@ -1019,15 +1063,17 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    /// The number to answer with, `None` when the message is broken.
+    /// The number to answer with. What can't be read is left out: nothing may
+    /// hold up what comes behind it.
     pub fn add(&mut self, first: u32, count: u8, bytes: &[u8]) -> Option<u32> {
-        let mut r = Reader(bytes);
-        let events: Vec<Event> = (0..count)
-            .map(|_| Event::read(&mut r))
-            .collect::<Option<_>>()?;
-        if !r.0.is_empty() {
-            return None;
-        }
+        let mut rest = Reader(bytes);
+        let mut one = || {
+            let long = usize::from(u16::from_le_bytes(rest.take()?));
+            let (one, after) = rest.0.split_at_checked(long)?;
+            rest.0 = after;
+            Some(one)
+        };
+        let events: Vec<Option<&[u8]>> = (0..count).map(|_| one()).collect();
         // Behind the first: those between were given up by the sender.
         let ahead = first.wrapping_sub(self.next) < 1 << 31;
         let known = if ahead {
@@ -1036,7 +1082,13 @@ impl Inbox {
             self.next.wrapping_sub(first)
         };
         if known <= u32::from(count) {
-            self.list.extend_from_slice(&events[known as usize..]);
+            for one in &events[known as usize..] {
+                let one = one.unwrap_or_default();
+                match read_whole(one) {
+                    Some(event) => self.list.push(event),
+                    None => unreadable("left out", one),
+                }
+            }
             self.next = first.wrapping_add(count.into());
         }
         Some(self.next)

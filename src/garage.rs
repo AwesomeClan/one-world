@@ -2,7 +2,7 @@
 //! is; the other game shows it there, with its own car or with a copy.
 
 use crate::car::{Car, PRESET, Seat, WHEEL, place_of, turn_of};
-use crate::fight::Looks;
+use crate::fight::{Hurt, Looks};
 use crate::hook::{self, Handle};
 use crate::street::Street;
 use crate::wire::Player;
@@ -15,6 +15,8 @@ const AGAIN: Duration = Duration::from_millis(1500);
 /// A car that was ordered and did not come.
 /// How often it is looked at how damaged our car is.
 const LOOK: Duration = Duration::from_millis(100);
+/// The same for parked ones.
+const SELDOM: Duration = Duration::from_secs(1);
 const LATE: Duration = Duration::from_secs(10);
 /// The game makes no car while it has too many. That passes, so it is asked
 /// again after this long: the friend would sit in the air for good.
@@ -136,6 +138,23 @@ impl Press {
     }
 }
 
+/// A copy is made for a parked car from this close.
+const COMES: f32 = 130.0;
+/// A parked car that goes away this close was taken away by somebody.
+const TAKEN: f32 = 60.0;
+/// Farther from the host than this there may be no ground under it.
+const LOOSE: f32 = 150.0;
+/// So many cars the guest left are remembered.
+const LEFT: usize = 6;
+
+/// A car the guest had and left. The host keeps it for both.
+struct Left {
+    car: Car,
+    /// It was in the world a frame ago.
+    here: bool,
+    over: bool,
+}
+
 struct Known {
     id: u32,
     handle: Handle,
@@ -156,6 +175,8 @@ pub enum Work {
     Sit(Handle, Handle, i8),
     /// Walks to the door and gets in.
     Enter(Handle, Handle, i8),
+    /// As damaged as it was.
+    Hurt(Handle, Hurt),
     Delete(Handle),
 }
 
@@ -171,6 +192,11 @@ impl Work {
                 Work::Drive(vehicle, to, riders) => hook::drive(vehicle, &to, &riders),
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
                 Work::Enter(who, car, seat) => hook::get_in(who, car, seat),
+                Work::Hurt(car, to) => {
+                    if let Some(now) = hook::car_hurt(car) {
+                        hook::set_car_hurt(car, &now, &to);
+                    }
+                }
                 Work::Delete(car) => hook::delete_car(car),
             }
         }
@@ -188,6 +214,8 @@ pub struct Someone {
 #[derive(Default)]
 pub struct Garage {
     list: Vec<Known>,
+    /// The oldest first; only the host has any.
+    left: Vec<Left>,
     /// The car we drove last, unless the friend took it over.
     drove: Option<u32>,
     ordered: Option<(u32, Instant)>,
@@ -266,6 +294,12 @@ impl Garage {
         cars.map(|k| (k.id, k.handle, k.vehicle)).collect()
     }
 
+    /// The same with whether they are copies.
+    pub fn boots(&self) -> Vec<(u32, Handle, *const u8, bool)> {
+        let cars = self.list.iter().filter(|k| !k.vehicle.is_null());
+        cars.map(|k| (k.id, k.handle, k.vehicle, k.copy)).collect()
+    }
+
     pub fn id_of(&self, vehicle: *const u8) -> Option<u32> {
         self.list
             .iter()
@@ -275,6 +309,70 @@ impl Garage {
 
     pub fn is_copy(&self, vehicle: *const u8) -> bool {
         self.list.iter().any(|k| k.copy && k.vehicle == vehicle)
+    }
+
+    /// A car the guest parked, which counts as one of the street.
+    pub fn is_left(&self, id: u32) -> bool {
+        self.left.iter().any(|l| l.car.id == id)
+    }
+
+    /// The host's side: remembers what the guest drives, and has the cars they
+    /// left made again where this game took them away.
+    unsafe fn keep_left(
+        &mut self,
+        theirs: Option<Car>,
+        here: Option<[f32; 3]>,
+        street: &mut Street,
+        out: &mut Shared,
+    ) {
+        let near = |place, most| here.is_some_and(|h| apart(h, place) <= most);
+        let mut left = std::mem::take(&mut self.left);
+        if let Some(car) = theirs {
+            left.retain(|l| l.car.id != car.id);
+            left.push(Left {
+                car,
+                here: false,
+                over: car.hurt.wrecked,
+            });
+        }
+        let mut wanted = None;
+        for l in left
+            .iter_mut()
+            .filter(|l| theirs.is_none_or(|t| t.id != l.car.id))
+        {
+            let known = self.by_id(l.car.id).map(|k| (k.handle, k.vehicle));
+            let there = known
+                .or_else(|| unsafe { street.find(true, l.car.id) })
+                // The game gives numbers of cars that are gone to new ones.
+                .filter(|t| unsafe { hook::entity_model(t.1) } == l.car.model);
+            if let Some((handle, vehicle)) = there {
+                let matrix = unsafe { hook::matrix(vehicle) };
+                l.here = true;
+                l.car.place = place_of(&matrix);
+                l.car.turn = turn_of(&matrix);
+                l.car.look = unsafe { hook::look(vehicle) };
+                l.car.hurt = self
+                    .looks
+                    .at(l.car.id, SELDOM, || unsafe { hook::car_hurt(handle) });
+                l.over = l.car.hurt.wrecked;
+            } else if std::mem::take(&mut l.here) && near(l.car.place, TAKEN) {
+                l.over = true;
+                out.news.push("a car the friend left is gone".into());
+            } else if !l.over && near(l.car.place, COMES) {
+                wanted = Some(l);
+            }
+        }
+        // The one thing that is ordered at a time is the friend's own car first.
+        if let Some(l) = wanted.filter(|_| self.ordered.is_none()) {
+            if crate::crowd::is_car(l.car.id) {
+                l.car.id = self.new_number(true);
+            }
+            unsafe { self.order(true, Some(l.car), street, out) };
+        }
+        left.retain(|l| !l.over);
+        let many = left.len().saturating_sub(LEFT);
+        left.drain(..many);
+        self.left = left;
     }
 
     fn by_id(&self, id: u32) -> Option<&Known> {
@@ -366,8 +464,16 @@ impl Garage {
         }
         for (id, handle) in hook::made() {
             self.ordered.take_if(|o| o.0 == id);
-            if theirs.is_some_and(|c| c.id == id) && self.by_id(id).is_none() {
-                out.news.push("the friend's car is here".into());
+            let left = self.left.iter().find(|l| l.car.id == id && !l.over);
+            let left = left.filter(|_| friend.is_some()).map(|l| l.car.hurt);
+            let drives = theirs.is_some_and(|c| c.id == id);
+            if (drives || left.is_some()) && self.by_id(id).is_none() {
+                if drives {
+                    out.news.push("the friend's car is here".into());
+                } else {
+                    out.news.push("a car the friend left is back".into());
+                    out.work.extend(left.map(|to| Work::Hurt(handle, to)));
+                }
                 self.list.push(Known {
                     id,
                     handle,
@@ -489,6 +595,11 @@ impl Garage {
                 &mut out,
             )
         };
+        if host && friend.is_some() {
+            unsafe { self.keep_left(theirs, here, street, &mut out) };
+        } else {
+            self.left.iter_mut().for_each(|l| l.here = false);
+        }
 
         // The friend's body, before any car goes away under it.
         let sits = body.and_then(|b| unsafe { self.sits(b) });
@@ -653,8 +764,13 @@ impl Garage {
                     && self.drove != Some(known.id)
                     && near(c.place, GONE)
             });
-            if known.frozen != to.is_some() {
-                known.frozen = to.is_some();
+            // Nothing may be under one that is parked far from us.
+            let alone = known.copy
+                && self.left.iter().any(|l| l.car.id == known.id)
+                && !near(place_of(&unsafe { hook::matrix(known.vehicle) }), LOOSE);
+            let holds = to.is_some() || alone;
+            if known.frozen != holds {
+                known.frozen = holds;
                 out.work.push(Work::Freeze(known.handle, known.frozen));
             }
             if let Some(to) = to {
@@ -688,14 +804,29 @@ impl Garage {
             let used = friend.is_some() && drove == Some(k.id)
                 || theirs.is_some_and(|c| c.id == k.id && near(c.place, GONE))
                 || their_seat.is_some_and(|s| s.0 == k.id) && shown;
-            if !used
-                && !occupied
-                && k.copy
-                && !street.take_back(k.id, k.handle, k.vehicle, unsafe { hook::model(k.handle) })
+            if used || occupied {
+                return true;
+            }
+            let place = place_of(&unsafe { hook::matrix(k.vehicle) });
+            if host && k.copy && friend.is_some() {
+                let parked = self.left.iter().any(|l| l.car.id == k.id);
+                let by_them = friend.is_some_and(|f| apart(f.place, place) <= GONE);
+                if parked && (by_them || near(place, GONE)) {
+                    return true;
+                }
+            }
+            // The host tells of the cars both know. One of the guest's own stays
+            // as it is until then.
+            let own = !host && !k.copy;
+            if (k.copy || own)
+                && street.take_back(k.id, k.handle, k.vehicle, unsafe { hook::model(k.handle) })
             {
+                return false;
+            }
+            if k.copy {
                 gone.push(Work::Delete(k.handle));
             }
-            used || occupied
+            own && friend.is_some()
         });
         out.work.extend(gone);
 

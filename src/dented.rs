@@ -308,6 +308,11 @@ impl Turns {
         *self = Turns::default();
     }
 
+    /// It is not all there yet: that is no reason to wait for long.
+    pub fn too_early(&mut self) {
+        self.count = self.count.min(3);
+    }
+
     /// Whether it may be now; if so, that was one.
     pub fn take(&mut self, now: Instant) -> bool {
         if self.next.is_some_and(|t| now < t) {
@@ -379,6 +384,9 @@ impl Dented {
                 let turn = known.turns.take(now);
                 let seen = turn.then(|| unsafe { hook::set_dents(car.vehicle, &to) });
                 let seen = seen.flatten();
+                if turn && seen.is_none() {
+                    known.turns.too_early();
+                }
                 if turn {
                     let how = match seen {
                         Some(_) => "as the friend has it",

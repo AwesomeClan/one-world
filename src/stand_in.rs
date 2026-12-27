@@ -120,7 +120,8 @@ impl StandIn {
             self.body = None;
             crate::say("the game took the friend's body away");
         }
-        if self.ordered.is_none_or(|t| t.elapsed() >= LATE) {
+        // An order would be thrown away behind a loading screen.
+        if !hook::waits_for_loading() && self.ordered.is_none_or(|t| t.elapsed() >= LATE) {
             let model = unsafe { hook::model_of(character) };
             if model != 0 && unsafe { hook::model_loaded(model) } {
                 let number = self.orders.another();

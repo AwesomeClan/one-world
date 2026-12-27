@@ -36,6 +36,11 @@ const JUMP: f32 = 12.0;
 
 pub type Joints = Vec<Option<Joint>>;
 
+/// A car one of the players had, with a number of the mod's own.
+pub fn is_parked(number: u32) -> bool {
+    number & 0x3E_0000 == 0x3E_0000
+}
+
 /// Numbers of the host's people and cars are the game's own: what kind it is,
 /// which place in the list, and how often that was used.
 pub fn is_car(number: u32) -> bool {
@@ -266,7 +271,7 @@ fn unpack_car(r: &mut Reader) -> Option<CarNews> {
         None
     };
     let pose = unpack_moves(r)?;
-    is_car(id).then_some(CarNews {
+    (is_car(id) || is_parked(id)).then_some(CarNews {
         id,
         place,
         turn,

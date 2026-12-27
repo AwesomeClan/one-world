@@ -31,10 +31,11 @@ pub const MOST_THINGS: usize = 24;
 #[derive(Debug, PartialEq)]
 pub enum Packet<'a> {
     /// Which build of the game the other side runs, and whether they decide
-    /// who plays whom.
+    /// who plays whom, and what becomes of their log, see `diary::state`.
     Hello {
         game: u32,
         host: bool,
+        log: u8,
     },
     /// The sender's time, sent back as it is.
     Ping(u64),
@@ -238,10 +239,11 @@ impl<'a> Reader<'a> {
 pub fn write(packet: &Packet) -> Vec<u8> {
     let mut out = Vec::with_capacity(PART + 16);
     match packet {
-        Packet::Hello { game, host } => {
+        Packet::Hello { game, host, log } => {
             out.push(0);
             out.extend(game.to_le_bytes());
             out.push((*host).into());
+            out.push(*log);
         }
         Packet::Ping(time) => {
             out.push(1);
@@ -324,6 +326,7 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
         0 => Some(Packet::Hello {
             game: u32::from_le_bytes(r.take()?),
             host: r.byte()? != 0,
+            log: r.byte()?,
         }),
         1 => r.take().map(|b| Packet::Ping(u64::from_le_bytes(b))),
         2 => Some(Packet::Pong(

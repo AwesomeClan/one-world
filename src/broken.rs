@@ -191,6 +191,10 @@ struct Counts {
     done: u32,
     run_over: u32,
     not_here: u32,
+    /// Our own fall counts.
+    ours: u32,
+    /// It was so already.
+    already: u32,
     stuck: u32,
 }
 
@@ -204,6 +208,8 @@ pub struct Broken {
     check: Vec<(u32, Instant)>,
     known: HashMap<u32, Known>,
     told: Vec<(Event, Instant)>,
+    /// Where we are.
+    me: Option<[f32; 3]>,
     looked: Option<Instant>,
     lost: Vec<Lost>,
 }
@@ -220,9 +226,10 @@ pub enum Do {
 impl Broken {
     pub fn heard(&mut self, event: Event) {
         self.counts.heard += 1;
-        if self.told.len() < MOST {
-            self.told.push((event, Instant::now()));
+        if self.told.len() >= MOST {
+            self.told.remove(0);
         }
+        self.told.push((event, Instant::now()));
     }
 
     fn flies(&self, id: u32) -> bool {
@@ -390,7 +397,8 @@ impl Broken {
         let mut out = Vec::new();
         let known = &mut self.known;
         let counts = &mut self.counts;
-        self.told.retain(|(event, since)| {
+        let me = self.me;
+        self.told.retain_mut(|(event, since)| {
             let (which, first, piece) = match event {
                 Event::Broke(broke) => (broke.model, broke.place, None),
                 Event::Moved(moved) => (moved.model, moved.from, None),
@@ -411,6 +419,16 @@ impl Broken {
                 })
                 .min_by(|a, b| a.1.from(first).total_cmp(&b.1.from(first)));
             let Some((id, thing)) = same else {
+                // Far from us it waits until we get there, and by then it has
+                // long come to rest.
+                let far = me.is_some_and(|me| apart(me, first) > NEAR);
+                if far && piece.is_none() {
+                    let old = Instant::now().checked_sub(FRESH * 2);
+                    if let Some(old) = old.filter(|_| since.elapsed() > FRESH) {
+                        *since = old;
+                    }
+                    return true;
+                }
                 let wait = if piece.is_some() { FRESH } else { WAIT };
                 let waits = since.elapsed() < wait;
                 counts.not_here += u32::from(!waits);
@@ -481,7 +499,8 @@ impl Broken {
                         thing.flies.get_or_insert(Flies::Theirs);
                     }
                 }
-                _ => {}
+                Event::Moved(_) | Event::Knocked(_) => counts.ours += 1,
+                _ => counts.already += 1,
             }
             false
         });
@@ -545,12 +564,15 @@ impl Broken {
             let c = self.counts;
             crate::say(&format!(
                 "signs and the like: told {}, heard {}, done here {}, run over by the friend's \
-                 car {}, not found here {}, did not come loose {}, waiting {}",
+                 car {}, not found here {}, ours counts {}, so already {}, did not come loose {}, \
+                 waiting {}",
                 c.told,
                 c.heard,
                 c.done,
                 c.run_over,
                 c.not_here,
+                c.ours,
+                c.already,
                 c.stuck,
                 self.told.len()
             ));
@@ -577,6 +599,7 @@ impl Broken {
         }
         let last = self.looked.replace(Instant::now());
         let seconds = last.map_or(LOOK, |t| t.elapsed()).as_secs_f32();
+        self.me = Some(me);
         let mut near = unsafe { hook::loose_things(me, FAR) };
         near.retain(|thing| {
             let pos = place_of(&thing.matrix);

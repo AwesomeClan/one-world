@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,31 @@ pub fn begin(host: bool) {
     line("---- now");
 }
 
+/// What becomes of our log: 0 while that is not known, 1 when it goes out, 2
+/// when a file keeps it here.
+pub fn state() -> u8 {
+    match (GOES.load(Ordering::Relaxed), OFF.load(Ordering::Relaxed)) {
+        (true, _) => 1,
+        (false, true) => 2,
+        _ => 0,
+    }
+}
+
+/// The friend said what becomes of theirs.
+pub fn told(state: u8) {
+    static BEFORE: AtomicU8 = AtomicU8::new(0);
+    if BEFORE.swap(state, Ordering::Relaxed) == state {
+        return;
+    }
+    match state {
+        1 => crate::say("the friend's log comes to one-world-friend.log"),
+        2 => crate::say(
+            "the friend's log stays on their PC: one-world-no-log.txt is next to their mod",
+        ),
+        _ => {}
+    }
+}
+
 /// Whether the player still has to be told that their log goes out.
 pub fn to_be_told() -> bool {
     TELL.swap(false, Ordering::Relaxed)
@@ -250,7 +275,11 @@ pub fn heard(run: u32, at: u32, data: &[u8]) -> u32 {
             crate::beside_dll(FILE),
             crate::beside_dll("one-world-friend-before.log"),
         );
-        let file = std::fs::File::create(crate::beside_dll(FILE)).ok();
+        let file = std::fs::File::create(crate::beside_dll(FILE));
+        if let Err(e) = &file {
+            crate::say(&format!("the friend's log can't be written: {e}"));
+        }
+        let file = file.ok();
         (In::default(), file, 0)
     });
     let (new, next) = reader.add(run, at, data);
