@@ -381,7 +381,8 @@ impl Obey {
                 unsafe { hook::sit(me.handle, *handle, seat) };
             }
         }
-        if let Some((_, place, turned)) = self.go {
+        if let Some(go) = self.go {
+            let (_, place, turned) = go;
             if !inside.is_null() {
                 if self.again() {
                     unsafe { hook::get_out(me.person) };
@@ -391,8 +392,8 @@ impl Obey {
                 let heading = turned.unwrap_or(heading);
                 if flat(crate::car::place_of(&matrix), place) > FAR {
                     crate::travel(place);
-                } else {
-                    unsafe { hook::place(me.person, place, heading, true, false) };
+                } else if !unsafe { hook::place(me.person, place, heading, true, false) } {
+                    self.go = Some(go);
                 }
             }
         }

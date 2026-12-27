@@ -17,6 +17,8 @@ const NEAR: f32 = 50.0;
 const FAR: f32 = 250.0;
 /// The same thing in both games is no further off than this.
 const SAME: f32 = 1.0;
+/// If there is only one of its kind this close it is that one.
+const ALONE: f32 = 2.5;
 /// A piece that came off is looked for this close to where it was seen.
 const PIECE: f32 = 8.0;
 /// Pieces come soon after the thing broke.
@@ -183,6 +185,21 @@ const SAYS: Duration = Duration::from_secs(5);
 /// A thing knocked off its base is off it by then.
 const CHECKS: Duration = Duration::from_millis(500);
 
+/// One that stays on its base is knocked again so often: the physics may not
+/// have had it yet.
+const MOST_TRIES: u32 = 40;
+
+/// So many that are not found are named in the log.
+const MOST_NAMED: u32 = 40;
+
+struct Check {
+    id: u32,
+    since: Instant,
+    tries: u32,
+    place: [f32; 3],
+    turn: [f32; 4],
+}
+
 /// For the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Counts {
@@ -205,7 +222,7 @@ pub struct Broken {
     /// Which car the friend drives here and where it was at the last look.
     their_car: Option<(usize, [f32; 3])>,
     /// What was knocked off its base here, to see whether it came loose.
-    check: Vec<(u32, Instant)>,
+    check: Vec<Check>,
     known: HashMap<u32, Known>,
     told: Vec<(Event, Instant)>,
     /// Where we are.
@@ -408,8 +425,8 @@ impl Broken {
             };
             let reach = if piece.is_some() { PIECE } else { SAME };
             // Pieces that lie there have the same model.
-            let same = known
-                .iter_mut()
+            let exact = known
+                .iter()
                 .filter(|(id, k)| {
                     let one = match piece {
                         Some(off) => k.piece && k.off == off && k.flies.is_none(),
@@ -417,8 +434,19 @@ impl Broken {
                     };
                     one && k.from(first) < reach && model(**id) == which
                 })
-                .min_by(|a, b| a.1.from(first).total_cmp(&b.1.from(first)));
-            let Some((id, thing)) = same else {
+                .min_by(|a, b| a.1.from(first).total_cmp(&b.1.from(first)))
+                .map(|(id, _)| *id);
+            // Hit before it was first looked at: it did not stand where they say.
+            let alone = || {
+                let mut close = known.iter().filter(|(id, k)| {
+                    !k.piece && k.rooted && k.from(first) < ALONE && model(**id) == which
+                });
+                let one = close.next().map(|(id, _)| *id);
+                one.filter(|_| close.next().is_none())
+            };
+            let late = piece.is_none() && since.elapsed() > FRESH;
+            let same = exact.or_else(|| late.then(alone).flatten());
+            let Some((id, thing)) = same.and_then(|id| known.get_mut(&id).map(|k| (id, k))) else {
                 // Far from us it waits until we get there, and by then it has
                 // long come to rest.
                 let far = me.is_some_and(|me| apart(me, first) > NEAR);
@@ -432,6 +460,17 @@ impl Broken {
                 let wait = if piece.is_some() { FRESH } else { WAIT };
                 let waits = since.elapsed() < wait;
                 counts.not_here += u32::from(!waits);
+                if !waits && piece.is_none() && counts.not_here <= MOST_NAMED {
+                    let kind = known.iter().filter(|(id, _)| model(**id) == which);
+                    let kind = kind.map(|(_, k)| k.from(first)).fold(f32::MAX, f32::min);
+                    let any = known.values().map(|k| k.from(first)).fold(f32::MAX, f32::min);
+                    let here = me.map_or(f32::MAX, |me| apart(me, first));
+                    crate::say(&format!(
+                        "signs and the like: {which:016x} at {:.1} {:.1} {:.1} is not here, {here:.0} m \
+                         from us; the next of its kind is {kind:.1} m from there, anything {any:.1} m",
+                        first[0], first[1], first[2]
+                    ));
+                }
                 return waits;
             };
             let ours = host && thing.flies == Some(Flies::Ours);
@@ -466,7 +505,7 @@ impl Broken {
                     thing.flies = Some(Flies::Theirs);
                     thing.remote_launch = None;
                     thing.still = 0;
-                    out.push(Do::Move(*id, moved.place, moved.turn));
+                    out.push(Do::Move(id, moved.place, moved.turn));
                 }
                 Event::Knocked(knocked) if !ours => {
                     thing.flies = Some(Flies::Theirs);
@@ -483,10 +522,10 @@ impl Broken {
                         // It has long come to rest over there.
                         (knocked.push, knocked.spin) = ([0.0; 3], [0.0; 3]);
                     }
-                    out.push(Do::Knock(*id, knocked));
+                    out.push(Do::Knock(id, knocked));
                 }
                 Event::Broke(broke) if broke.off & !(thing.off | thing.theirs) != 0 => {
-                    out.push(Do::Break(*id, broke.off & !(thing.off | thing.theirs)));
+                    out.push(Do::Break(id, broke.off & !(thing.off | thing.theirs)));
                     thing.theirs |= broke.off;
                     // Losing a part may make it wobble.
                     thing.flies.get_or_insert(Flies::Theirs);
@@ -494,7 +533,7 @@ impl Broken {
                 Event::Worn(worn) => {
                     let new = worn.parts & !(thing.worn | thing.their_worn | thing.off);
                     if new != 0 {
-                        out.push(Do::Wear(*id, new));
+                        out.push(Do::Wear(id, new));
                         thing.their_worn |= new;
                         thing.flies.get_or_insert(Flies::Theirs);
                     }
@@ -633,16 +672,34 @@ impl Broken {
             }
         }
         let mut stuck = 0;
-        self.check.retain(|(id, since)| {
-            if since.elapsed() < CHECKS {
+        self.check.retain_mut(|check| {
+            if check.since.elapsed() < CHECKS {
                 return true;
             }
-            if let Some(thing) = which(*id).filter(|t| t.rooted) {
-                stuck += 1;
+            if let Some(thing) = which(check.id).filter(|t| t.rooted) {
+                if check.tries < MOST_TRIES {
+                    check.tries += 1;
+                    check.since = Instant::now();
+                    // It lies there by now.
+                    unsafe { hook::knock(thing.at, check.place, check.turn, [0.0; 3], [0.0; 3]) };
+                    if check.tries != 1 {
+                        return true;
+                    }
+                }
+                let again = check.tries < MOST_TRIES;
+                stuck += u32::from(!again);
                 let how = unsafe { hook::how_it_stands(thing.at) };
                 crate::say(&format!(
-                    "signs and the like: {:016x} stays on its base, {how}",
-                    model(thing)
+                    "signs and the like: {:016x} stays on its base, {how}, {}",
+                    model(thing),
+                    if again { "trying again" } else { "given up" }
+                ));
+                return again;
+            }
+            if check.tries > 0 && which(check.id).is_some() {
+                crate::say(&format!(
+                    "signs and the like: one came off its base after {} more tries",
+                    check.tries
                 ));
             }
             false
@@ -653,8 +710,25 @@ impl Broken {
             let Some(thing) = which(id) else {
                 continue;
             };
-            if thing.rooted && matches!(act, Do::Knock(..) | Do::Move(..)) {
-                self.check.push((id, Instant::now()));
+            let to = match &act {
+                Do::Knock(_, k) => Some((k.place, k.turn)),
+                Do::Move(_, place, turn) => Some((*place, *turn)),
+                _ => None,
+            };
+            if let Some((place, turn)) = to {
+                let known = self.check.iter_mut().find(|c| c.id == id);
+                match known {
+                    // Where it came to rest counts, not how it flew.
+                    Some(known) => (known.place, known.turn) = (place, turn),
+                    None if thing.rooted => self.check.push(Check {
+                        id,
+                        since: Instant::now(),
+                        tries: 0,
+                        place,
+                        turn,
+                    }),
+                    None => {}
+                }
             }
             unsafe {
                 match act {

@@ -124,6 +124,7 @@ pub unsafe fn order(order: Order) {
             Order::Toast => tell(Visit::Joined, true),
             Order::World(part) => common::turn(part),
             Order::Second => second::turn(),
+            Order::Log => crate::diary::turn(),
             _ => {}
         }
     }
@@ -269,7 +270,10 @@ pub unsafe fn frame(trip: bool) {
             say("the car is here");
         }
         if me.is_some() && crate::diary::to_be_told() {
-            let words = "Your One World log goes to your friend while you play, to find bugs";
+            let words = match crate::diary::state() {
+                1 => "Your One World log goes to your friend while you play, to find bugs",
+                _ => "Your log is not sent to the host. To send it: F4, Send my log to the host",
+            };
             hook::toast("One World", words, 8.0);
         }
         if me.is_some() && GAVE_UP.swap(false, Ordering::Relaxed) {
@@ -347,6 +351,7 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
             Order::Toggle => Some(now.on),
             Order::World(part) => Some(common::is_on(*part)),
             Order::Second => Some(second::is_on()),
+            Order::Log => Some(crate::diary::state() == 1),
             _ => None,
         };
         let state = on.map_or("", |on| if on { ": ON" } else { ": OFF" });

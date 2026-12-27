@@ -60,6 +60,10 @@ const UPDATE_PLAYER_TELEPORT: usize = 0x450_AC70;
 /// `fn(person, x, y, z, flags, .., .., heading)`: what a listed move of a
 /// person ends in. The heading is in radians.
 const PLACE: usize = 0x59B_F440;
+/// What the game keeps for the poses of a thing, by its number, and which of
+/// two frames is being made.
+const POSES: usize = 0x4D9_FA40;
+const POSE_FRAME: usize = 0x9E4_0E88;
 /// Without this flag `PLACE` leaves the heading alone.
 const TURN: u32 = 0x40;
 /// With this flag `PLACE` does not end what they are doing.
@@ -797,7 +801,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 408] = [
+const EXPECTED: [(usize, &[u8]); 409] = [
     (
         OF_MISSION,
         &[
@@ -3576,6 +3580,13 @@ const EXPECTED: [(usize, &[u8]); 408] = [
             0xff, 0xff,
         ],
     ),
+    (
+        POSES,
+        &[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x09,
+            0x48, 0x8b,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4268,9 +4279,74 @@ pub unsafe fn own_life([a, b]: Handle) {
     unsafe { call(OWN_LIFE, &mut [a, b, 0, 0]) };
 }
 
+/// Whether the game still works on somebody's pose. Moving them would wait for
+/// that, without an end.
+///
+/// # Safety
+/// `person` is a living person, and this runs in place of `SCRIPTS`.
+unsafe fn poses_unfinished(person: *const u8) -> bool {
+    // What the move itself looks at, for the frame that is being made.
+    const STAGES: [usize; 4] = [0x19, 0x1B, 0x1C, 0x1D];
+    const NO_STAGE: u8 = 0x1E;
+    const WORK: usize = 0xA0;
+    const UNFINISHED: usize = 0xFE;
+    type Find = unsafe extern "system" fn(u32) -> *const u8;
+    unsafe {
+        let poses = game::<Find>(POSES)(person.add(0x9C).cast::<u32>().read());
+        if poses.is_null() {
+            return false;
+        }
+        let which = (BASE.load(Ordering::Acquire) + POSE_FRAME) as *const u8;
+        let frame = 6 * usize::from(which.read_volatile());
+        STAGES.iter().any(|stage| {
+            let at = poses.add(stage + frame).read();
+            if at >= NO_STAGE {
+                return false;
+            }
+            let work = poses
+                .add(WORK + 8 * usize::from(at))
+                .cast::<*const u8>()
+                .read();
+            !work.is_null() && work.add(UNFINISHED).read_volatile() != 0
+        })
+    }
+}
+
+/// Waits for somebody's pose, but not for ever. False when it is not finished.
+unsafe fn pose_finished(person: *const u8) -> bool {
+    const PATIENCE: Duration = Duration::from_millis(100);
+    static LATE: AtomicU32 = AtomicU32::new(0);
+    unsafe {
+        if !poses_unfinished(person) {
+            LATE.store(0, Ordering::Relaxed);
+            return true;
+        }
+        // Once it took that long the next frames don't wait as well.
+        let patience = match LATE.load(Ordering::Relaxed) {
+            0 => PATIENCE,
+            _ => Duration::from_millis(5),
+        };
+        let since = Instant::now();
+        while since.elapsed() < patience {
+            std::thread::yield_now();
+            if !poses_unfinished(person) {
+                return true;
+            }
+        }
+    }
+    let late = LATE.fetch_add(1, Ordering::Relaxed);
+    if late.is_multiple_of(100) {
+        crate::say(&format!(
+            "pose: somebody was not moved, the game does not finish their pose ({} times in a row)",
+            late + 1
+        ));
+    }
+    false
+}
+
 /// Puts a person on foot somewhere, the way a script does it. With `goes_on`
 /// they keep doing what they do: ending that in every frame crashed the game
-/// when it was only half begun.
+/// when it was only half begun. False if they were not moved.
 ///
 /// # Safety
 /// `person` is a living person, and this runs in place of `SCRIPTS`.
@@ -4280,7 +4356,7 @@ pub unsafe fn place(
     heading: f32,
     far: bool,
     goes_on: bool,
-) {
+) -> bool {
     type Place = unsafe extern "system" fn(*const u8, f32, f32, f32, u32, u8, u8, f32);
     let mut flags = TURN;
     if far {
@@ -4290,10 +4366,14 @@ pub unsafe fn place(
         flags |= KEEP_TASKS;
     }
     unsafe {
+        // Without the lock: what is waited for may need it.
+        if !pose_finished(person) {
+            return false;
+        }
         let _lock = ScriptLock::take();
         hook_catch::guarded(PLACE, || {
             game::<Place>(PLACE)(person, x, y, z, flags, 0, 1, heading);
-        });
+        })
     }
 }
 
@@ -7816,9 +7896,10 @@ unsafe extern "system" fn bled(person: *const u8, pack: u32, a: f32, b: f32, x: 
 
 static OWN_CLOTH: AtomicUsize = AtomicUsize::new(0);
 static OWN_POSE_MADE: AtomicUsize = AtomicUsize::new(0);
-/// How often clothes were moved with a pose of ours, and how often that pose
-/// did not fit what the game works with, for the log.
-pub static HUNG: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// How often clothes were moved with a pose of ours, how often that pose did
+/// not fit what the game works with, and how often the game needed none because
+/// that piece does not swing now, for the log.
+pub static HUNG: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// Who wore the last one that did not fit, and why. Without a reason the game
 /// made no pose at all while it moved them.
@@ -8059,8 +8140,13 @@ unsafe extern "system" fn cloth(job: *const u8) -> u64 {
     for (at, old) in hanging.before.into_iter().rev() {
         unsafe { at.write(old) };
     }
-    HUNG[usize::from(!hanging.fits)].fetch_add(1, Ordering::Relaxed);
-    if !hanging.fits {
+    let what = match (hanging.fits, hanging.why) {
+        (true, _) => 0,
+        (false, Some(_)) => 1,
+        (false, None) => 2,
+    };
+    HUNG[what].fetch_add(1, Ordering::Relaxed);
+    if what == 1 {
         *MISFIT.lock().unwrap_or_else(PoisonError::into_inner) = Some((by, hanging.why));
     }
     if hanging.fits {

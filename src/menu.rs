@@ -14,7 +14,7 @@ pub struct Now {
     pub flying: bool,
 }
 
-pub const LINES: [(&str, Order); 21] = [
+pub const LINES: [(&str, Order); 22] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
     ("Get into friend's car", Order::Ride),
@@ -38,6 +38,7 @@ pub const LINES: [(&str, Order); 21] = [
     ("Shared tills and loot", Order::World(common::LOOT)),
     ("Doors and marks of the guest", Order::World(common::PLACES)),
     ("Friend counts as a real player", Order::Second),
+    ("Send my log to the host, to find bugs", Order::Log),
     ("Mod on / off", Order::Toggle),
 ];
 
@@ -46,6 +47,7 @@ pub fn usable(order: Order, now: Now) -> bool {
     match order {
         Order::Toggle => true,
         Order::Bring => now.host && now.on,
+        Order::Log => !now.host,
         // The host's looks would go into the save of the story.
         Order::Looks | Order::Look(_) => !now.host && now.on,
         Order::Later | Order::Weather => now.host || !now.on,

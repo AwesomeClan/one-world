@@ -368,7 +368,10 @@ unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>) {
     }
     let far = flat(from, to.place) >= 20.0 || (from[2] - to.place[2]).abs() >= 20.0;
     unsafe {
-        hook::place(person, to.place, to.heading, far, true);
+        if !hook::place(person, to.place, to.heading, far, true) {
+            *last = None;
+            return;
+        }
         if let Some(lean) = to.lean {
             hook::lay(person, to.place, lean);
         }

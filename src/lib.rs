@@ -768,8 +768,9 @@ impl Step {
                     lean,
                     far,
                 } => {
-                    hook::place(person, to, heading, far, true);
-                    if let Some(lean) = lean {
+                    if hook::place(person, to, heading, far, true)
+                        && let Some(lean) = lean
+                    {
                         hook::lay(person, to, lean);
                     }
                 }
@@ -1860,6 +1861,8 @@ pub enum Order {
     World(usize),
     /// Whether the friend is a player for the game.
     Second,
+    /// Whether the guest's log goes to the host.
+    Log,
 }
 
 pub fn read_order(line: &str) -> Option<Order> {
@@ -2251,11 +2254,11 @@ fn report(link: &Link, since: Duration) {
             "  clothes with known rest places {hung} times, without {unknown}"
         ));
     }
-    let [hung, not] = [0, 1].map(|i| hook::HUNG[i].swap(0, Ordering::Relaxed));
+    let [hung, not, none] = [0, 1, 2].map(|i| hook::HUNG[i].swap(0, Ordering::Relaxed));
     let flown = FLOWN.swap(0, Ordering::Relaxed);
-    if hung + not > 0 {
+    if hung + not + none > 0 {
         say(&format!(
-            "  clothes moved with our pose {hung} times, {not} times it did not fit ({}), {flown} bones of it shown",
+            "  clothes moved with our pose {hung} times, {not} times it did not fit ({}), {none} times the game needed none, {flown} bones of it shown",
             hook::misfit()
         ));
     }

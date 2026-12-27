@@ -15,6 +15,54 @@ const LATE: Duration = Duration::from_secs(15);
 /// Before clothes that did not come are tried again: the PC may have been busy.
 const REST: Duration = Duration::from_secs(30);
 
+/// What the friend wears has to stay so for this long before it is put on
+/// again, and for longer when it changed often lately.
+const SETTLES: Duration = Duration::from_millis(1500);
+const SETTLES_SLOWLY: Duration = Duration::from_secs(6);
+const LATELY: Duration = Duration::from_secs(60);
+const OFTEN: usize = 3;
+
+/// What the friend wears, once it stays the same: a piece that came and went
+/// every second had all of it put on anew each time.
+#[derive(Default)]
+pub struct Steady {
+    last: Option<(Clothes, Instant)>,
+    changes: Vec<Instant>,
+}
+
+impl Steady {
+    /// Whether these may be put on by now, over `worn`.
+    pub fn settled(&mut self, wanted: &Clothes, worn: Option<&Clothes>, now: Instant) -> bool {
+        self.changes.retain(|t| now - *t < LATELY);
+        if self.last.as_ref().is_none_or(|l| l.0 != *wanted) {
+            if let Some((before, _)) = &self.last {
+                self.changes.push(now);
+                if self.changes.len() <= OFTEN {
+                    let not_in = |a: &Clothes, b: &Clothes| -> Vec<String> {
+                        let one = a.items.iter().filter(|i| !b.items.contains(i));
+                        one.take(6)
+                            .map(|i| format!("{:x} {:x}", i[0], i[1]))
+                            .collect()
+                    };
+                    crate::say(&format!(
+                        "clothes: the friend took on {:?} and off {:?}",
+                        not_in(wanted, before),
+                        not_in(before, wanted)
+                    ));
+                }
+            }
+            self.last = Some((wanted.clone(), now));
+        }
+        let since = self.last.as_ref().map_or(now, |l| l.1);
+        let wait = match (worn, self.changes.len() > OFTEN) {
+            (None, _) => Duration::ZERO,
+            (_, false) => SETTLES,
+            (_, true) => SETTLES_SLOWLY,
+        };
+        now - since >= wait
+    }
+}
+
 /// Clothes on their way onto somebody.
 struct Job {
     who: Handle,
@@ -49,6 +97,7 @@ pub struct Wardrobe {
     put_on: Option<bool>,
     /// What this game would not make.
     refused: Option<(Clothes, Instant)>,
+    steady: Steady,
 }
 
 impl Wardrobe {
@@ -130,6 +179,7 @@ impl Wardrobe {
             }
         }
         self.refused = None;
+        self.steady = Steady::default();
         if let Some(Dressed {
             handle,
             before: Some(before),
@@ -242,7 +292,9 @@ impl Wardrobe {
             }
         }
         let who = body.handle;
+        let steady = &mut self.steady;
         if !wanted.items.is_empty()
+            && steady.settled(wanted, body.wears.as_ref(), Instant::now())
             && body.wears.as_ref() != Some(wanted)
             && !(self.refused.as_ref()).is_some_and(|r| r.0 == *wanted && r.1.elapsed() < REST)
         {

@@ -1,7 +1,8 @@
 //! The guest's log goes to the host while they play, so that what went wrong
 //! can be seen on one PC. It goes over the same sealed connection as the rest,
 //! without internet addresses and names of Windows users. A file
-//! `one-world-no-log.txt` next to the mod keeps it at home.
+//! `one-world-no-log.txt` next to the mod keeps it at home, and the guest can
+//! switch it on and off in the menu.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -20,6 +21,8 @@ const MOST_KEPT: usize = 64 * 1024 * 1024;
 /// Of a log from before.
 const TAIL: usize = 24 * 1024;
 const FILE: &str = "one-world-friend.log";
+/// While this is there the log stays here.
+const NOT: &str = "one-world-no-log.txt";
 
 /// The log on its way out: a row of bytes, of which the other side has all
 /// before `done`.
@@ -188,10 +191,11 @@ fn tail(path: &std::path::Path) -> Option<String> {
 
 /// Once the role is known.
 pub fn begin(host: bool) {
-    if host || crate::beside_dll("one-world-no-log.txt").exists() {
+    if host || crate::beside_dll(NOT).exists() {
         OFF.store(true, Ordering::Relaxed);
         *locked(&OUT) = None;
         if !host {
+            TELL.store(true, Ordering::Relaxed);
             crate::say("one-world-no-log.txt is there: the log stays on this PC");
         }
         return;
@@ -221,6 +225,34 @@ pub fn begin(host: bool) {
         }
     }
     line("---- now");
+}
+
+/// The guest switched it on or off, which holds for the next times as well.
+pub fn turn() {
+    let file = crate::beside_dll(NOT);
+    if state() == 1 {
+        if let Err(e) = std::fs::write(&file, "") {
+            crate::say(&format!("the log can't be kept here: {e}"));
+        }
+        crate::say("the log stays on this PC from now on");
+        GOES.store(false, Ordering::Relaxed);
+        OFF.store(true, Ordering::Relaxed);
+        *locked(&OUT) = None;
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&file)
+        && file.exists()
+    {
+        crate::say(&format!("the log can't be switched on: {e}"));
+        return;
+    }
+    OFF.store(false, Ordering::Relaxed);
+    let until_now = tail(&crate::beside_dll("one-world.log"));
+    begin(false);
+    if let Some(text) = until_now {
+        line("---- the log of this game until now");
+        text.lines().skip(1).for_each(line);
+    }
 }
 
 /// What becomes of our log: 0 while that is not known, 1 when it goes out, 2
