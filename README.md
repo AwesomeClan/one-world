@@ -44,6 +44,23 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.6 (0.17.4 and 0.17.5 were never published). None of it has been tried in the
+real game yet:
+
+- The guest takes cars from people in the street with the game's own animations.
+- As a passenger the controls are the game's own. Groans and screams are heard in both games.
+- A lift truck keeps its lift where it was left, and a tow hook holds the same car for both.
+- When you meet or part, the people and cars around the guest are no longer deleted.
+- Somebody the guest holds is not taken away because the host looks or aims at them.
+- Bodies that were searched are searched for both, in missions too.
+- Robberies outside missions: the host's clerk puts their hands up when the guest robs theirs,
+  a smashed display case is smashed for both, and up to eight tills of a shop are shared. What
+  lies in a case or a safe can still be taken by both.
+- Things on tables can be taken by the guest. Not finished.
+- Less work for the mod indoors.
+- The logs say why a cutscene's camera does or does not show for the guest, how long each part
+  of the mod takes, and what happens in grabs and robberies.
+
 New in 0.17.3:
 
 - Your friend's car near you is a real one now: it drives with the speed, spin and weight of the
@@ -62,7 +79,7 @@ If the game closes at the start with this version, put an empty file
 `one-world-no-code-log.txt` into the `mods` folder: it turns the counting of functions off. An
 empty file `one-world-placed-cars.txt` brings back the old way your friend's car is shown.
 
-It connects to 0.17.0, 0.17.1 and 0.17.2, but both of you need 0.17.3 for the new things. Not
+It connects to 0.17.0 and later, but both of you need 0.17.6 for the new things. Not
 tried in the real game yet.
 
 New in 0.17.2:
@@ -341,7 +358,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.3`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.6`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

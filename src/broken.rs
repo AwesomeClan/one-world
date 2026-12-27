@@ -7,7 +7,7 @@ use crate::fight::Event;
 use crate::hook::{self, Loose};
 use crate::link::Link;
 use crate::skeleton::apart;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const LOOK: Duration = Duration::from_millis(100);
@@ -200,6 +200,8 @@ const MOST_NAMED: u32 = 5;
 const KEPT: Duration = Duration::from_secs(600);
 /// Between two looks at whether one of them is still so here.
 const LOOKS_AGAIN: Duration = Duration::from_secs(3);
+/// So many of them are looked at in one step.
+const AT_ONCE: usize = 8;
 /// One that will not stay so is put right this often.
 const MOST_AGAIN: u32 = 5;
 
@@ -349,9 +351,15 @@ impl Broken {
     /// What is not any more, or never was, as the other side has it.
     pub fn again(&mut self, model: impl Fn(u32) -> u64) -> Vec<Do> {
         let mut out = Vec::new();
+        let mut looked = 0;
         for kept in &mut self.kept {
             if kept.looked.elapsed() < LOOKS_AGAIN || kept.tries > MOST_AGAIN {
                 continue;
+            }
+            // The others in the next steps, not all of them in one frame.
+            looked += 1;
+            if looked > AT_ONCE {
+                break;
             }
             kept.looked = Instant::now();
             let same = |id: &u32, k: &Known| !k.piece && model(*id) == kept.model;
@@ -373,7 +381,7 @@ impl Broken {
             let mut all = self.known.iter_mut();
             let one = all.find(|(id, k)| {
                 let parts = kept.off & !k.off != 0 && k.from(kept.from) < SAME;
-                same(id, k) && quiet(k) && (parts || lies.is_some() && stands(k))
+                quiet(k) && (parts || lies.is_some() && stands(k)) && same(id, k)
             });
             let Some((id, k)) = one else {
                 let at = |k: &Known| {
@@ -381,7 +389,7 @@ impl Broken {
                     let lies = kept.lies.map_or(kept.from, |l| l.0);
                     apart(place, lies) < ALONE || apart(place, kept.from) < SAME
                 };
-                let here = self.known.iter().any(|(id, k)| same(id, k) && at(k));
+                let here = self.known.iter().any(|(id, k)| at(k) && same(id, k));
                 if here && std::mem::take(&mut kept.tries) > 0 {
                     crate::say(&format!(
                         "signs and the like: {:016x} is as the friend has it now",
@@ -438,8 +446,8 @@ impl Broken {
         model: impl Fn(&Loose) -> u64,
         push: impl Fn(&Loose) -> [f32; 3],
     ) -> Vec<Event> {
-        self.known
-            .retain(|id, _| near.iter().any(|thing| thing.id == *id));
+        let here: HashSet<u32> = near.iter().map(|thing| thing.id).collect();
+        self.known.retain(|id, _| here.contains(id));
         self.lost.retain(|lost| lost.when.elapsed() < FRESH);
         let mut events = Vec::new();
         for thing in near.iter().filter(|thing| !thing.piece) {
@@ -871,7 +879,10 @@ impl Broken {
             link.tell(event);
         }
         self.counts.told += events.len() as u32;
-        let which = |id: u32| near.iter().find(|thing| thing.id == id);
+        // Asked for every pair of things: a room full of them made the whole
+        // game stand still for a third of a second when each was searched for.
+        let by_id: HashMap<u32, &Loose> = near.iter().map(|thing| (thing.id, thing)).collect();
+        let which = |id: u32| by_id.get(&id).copied();
         // Also what hangs on something here: it is found, and then left alone.
         let plain = |thing: &Loose| unsafe { hook::entity_model(thing.at) };
         let mut acts = self.wanted(host, |id| which(id).map_or(0, plain));

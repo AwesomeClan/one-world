@@ -411,6 +411,11 @@ fn about_people(event: &Event, way: usize) {
             | Event::Enter(..)
             | Event::Take(_)
             | Event::Picked(_)
+            | Event::Gone(_)
+            | Event::Became(..)
+            | Event::Turn(..)
+            | Event::Freed(_)
+            | Event::Grip(..)
     );
     if !people {
         return;

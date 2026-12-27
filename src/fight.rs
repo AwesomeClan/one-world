@@ -145,6 +145,28 @@ pub enum Event {
     Common(crate::common::Told),
     /// Bags in the boot of a car.
     Boot(crate::boot::Boot),
+    /// What somebody does in a car: the radio, windows, the light inside.
+    Ride(crate::riding::Told),
+    /// Somebody groans or screams.
+    Groan(u32, crate::voices::Pain),
+    /// An item of ours that lay there was taken, by our own player.
+    Gone(u32),
+    /// What was taken under the first of the sender's friend's numbers is what
+    /// the sender tells of under the second.
+    Became(u32, u32),
+    /// Whether the friend may take this thing of the sender's now. Only one of
+    /// the two may at any time.
+    Turn(u32, bool),
+    /// The sender can not take this thing of the friend's any more, and has not.
+    Freed(u32),
+    /// The guest had this one around them when the two met.
+    Bring(Box<crate::street::Bring>),
+    /// The guest's number of it and the host's, 0 for none.
+    Brought(u32, u32),
+    /// The guest's player holds this one, or not any more.
+    Grip(u32, bool),
+    /// Which car hangs on the hook of ours, 0 for none any more.
+    Hook(u32, u32),
     /// Native focus starts (zero) or the targeted NPC speaks.
     Contact(u32, u32),
     Hit(Hit),
@@ -271,6 +293,13 @@ impl Event {
             Event::Boot(boot) => {
                 out.push(45);
                 boot.pack(out);
+            }
+            Event::Ride(told) => told.pack(out),
+            Event::Groan(who, pain) => {
+                out.push(49);
+                out.extend(who.to_le_bytes());
+                out.push(pain.kind);
+                floats(out, &[pain.hurt]);
             }
             Event::Contact(id, words) => {
                 out.push(35);
@@ -498,6 +527,57 @@ impl Event {
                 }
                 out.extend(flags.to_le_bytes());
             }
+            Event::Hook(truck, car) => {
+                out.push(51);
+                out.extend(truck.to_le_bytes());
+                out.extend(car.to_le_bytes());
+            }
+            Event::Became(old, new) => {
+                out.push(52);
+                out.extend(old.to_le_bytes());
+                out.extend(new.to_le_bytes());
+            }
+            Event::Turn(id, yes) => {
+                out.push(53);
+                out.extend(id.to_le_bytes());
+                out.push((*yes).into());
+            }
+            Event::Bring(what) => {
+                out.push(56);
+                out.extend(what.key.to_le_bytes());
+                out.extend(what.model.to_le_bytes());
+                let place = what.place.iter().chain(&what.turn);
+                place.for_each(|v| out.extend(v.to_le_bytes()));
+                out.push(what.look.is_some().into());
+                let look = what.look.iter().flatten();
+                look.for_each(|v| out.extend(v.to_le_bytes()));
+                let (car, seat) = what.seat.unwrap_or_default();
+                out.extend(car.to_le_bytes());
+                out.extend(seat.to_le_bytes());
+                out.push(what.clothes.items.len() as u8);
+                let items = what.clothes.items.iter().flatten();
+                let marks = what.clothes.marks.iter().flatten();
+                let all = items.chain(marks);
+                all.for_each(|v| out.extend(v.to_le_bytes()));
+            }
+            Event::Brought(key, id) => {
+                out.push(57);
+                out.extend(key.to_le_bytes());
+                out.extend(id.to_le_bytes());
+            }
+            Event::Grip(id, holds) => {
+                out.push(58);
+                out.extend(id.to_le_bytes());
+                out.push((*holds).into());
+            }
+            Event::Freed(id) => {
+                out.push(54);
+                out.extend(id.to_le_bytes());
+            }
+            Event::Gone(id) => {
+                out.push(50);
+                out.extend(id.to_le_bytes());
+            }
             Event::Picked(id) => {
                 out.push(36);
                 out.extend(id.to_le_bytes());
@@ -607,6 +687,13 @@ impl Event {
             5 => Some(Event::Health(r.byte()?)),
             6 => Some(Event::Burn),
             45 => crate::boot::Boot::read(r).map(Event::Boot),
+            49 => {
+                let (who, kind) = (number(r)?, r.byte()?);
+                let hurt = r.float(100_000.0)?;
+                (u32::from(kind) < crate::voices::KINDS)
+                    .then_some(Event::Groan(who, crate::voices::Pain { kind, hurt }))
+            }
+            what @ 46..=48 => crate::riding::Told::read(what, r).map(Event::Ride),
             7 => {
                 let [id, style, label, sprite] = [number(r)?, number(r)?, number(r)?, number(r)?];
                 let [scale, round] = [r.float(100.0)?, r.float(30_000.0)?];
@@ -752,6 +839,68 @@ impl Event {
                 let flags = u64::from_le_bytes(r.take()?);
                 crate::crowd::is_person(id).then_some(Event::Died(id, weapon, bone, flags))
             }
+            51 => {
+                let [truck, car] = r.words()?;
+                (truck != 0 && truck != car).then_some(Event::Hook(truck, car))
+            }
+            52 => {
+                let [old, new] = r.words()?;
+                Some(Event::Became(old, new))
+            }
+            53 => {
+                let id = u32::from_le_bytes(r.take()?);
+                let [yes] = r.take()?;
+                Some(Event::Turn(id, yes != 0))
+            }
+            56 => {
+                let key = u32::from_le_bytes(r.take()?);
+                let model = u64::from_le_bytes(r.take()?);
+                let mut place = [0.0; 3];
+                for v in &mut place {
+                    *v = r.float(MOST_PLACE)?;
+                }
+                let mut turn = [0.0; 4];
+                for v in &mut turn {
+                    *v = r.float(1.1)?;
+                }
+                let look = match r.byte()? {
+                    0 => None,
+                    1 => Some(r.words()?),
+                    _ => return None,
+                };
+                let car = u32::from_le_bytes(r.take()?);
+                let seat = i8::from_le_bytes(r.take()?);
+                let many = usize::from(r.byte()?);
+                let mut clothes = crate::wire::Clothes::default();
+                for _ in 0..many {
+                    clothes.items.push(r.words()?);
+                }
+                while !r.0.is_empty() {
+                    clothes.marks.push(r.words()?);
+                }
+                (key != 0 && model != 0).then(|| {
+                    Event::Bring(Box::new(crate::street::Bring {
+                        key,
+                        model,
+                        place,
+                        turn,
+                        look,
+                        seat: (car != 0).then_some((car, seat)),
+                        clothes,
+                    }))
+                })
+            }
+            57 => {
+                let [key, id] = r.words()?;
+                Some(Event::Brought(key, id))
+            }
+            58 => {
+                let [id] = r.words()?;
+                let holds = r.byte()? != 0;
+                crate::crowd::is_person(id).then_some(Event::Grip(id, holds))
+            }
+            54 => Some(Event::Freed(u32::from_le_bytes(r.take()?))),
+            50 => Some(Event::Gone(u32::from_le_bytes(r.take()?))),
             36 => Some(Event::Picked(u32::from_le_bytes(r.take()?))),
             29 => Some(Event::Take(u32::from_le_bytes(r.take()?))),
             28 => {

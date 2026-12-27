@@ -8,7 +8,7 @@ use crate::doors;
 use crate::fight::Event;
 use crate::garage::Someone;
 use crate::hook::hook_world::{self as world, Start};
-use crate::hook::{self, Handle};
+use crate::hook::{self, Handle, Take};
 use crate::link::Link;
 use crate::map;
 use crate::marks;
@@ -137,6 +137,8 @@ pub struct Known {
 /// The player there has to do with them right now.
 const BUSY: u8 = 1;
 const DEAD: u8 = 2;
+/// They hold up their hands or are scared.
+const GIVES_UP: u8 = 4;
 
 /// What the two games tell each other about all this.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +155,8 @@ pub enum Told {
         place: [f32; 3],
     },
     Emptied(u32, u8),
+    /// A case of this shop is smashed.
+    Smashed(u32, u8),
     /// Nothing is left to take from this body.
     Looted(u32),
     /// Doors, marks and the map, for an event of the guest's game.
@@ -161,6 +165,7 @@ pub enum Told {
 
 const MOST_KNOWN: usize = 16;
 const MOST_TILLS: u8 = 8;
+const MOST_CASES: u8 = 64;
 
 impl Told {
     pub fn pack(&self, out: &mut Vec<u8>) {
@@ -203,6 +208,11 @@ impl Told {
                 out.push(65);
                 out.extend(which.to_le_bytes());
                 out.push(*till);
+            }
+            Told::Smashed(which, case) => {
+                out.push(68);
+                out.extend(which.to_le_bytes());
+                out.push(*case);
             }
             Told::Looted(id) => {
                 out.push(66);
@@ -250,6 +260,7 @@ impl Told {
             },
             65 => Told::Emptied(r.words::<1>()?[0], r.byte().filter(|t| *t < MOST_TILLS)?),
             66 => Told::Looted(r.words::<1>()?[0]),
+            68 => Told::Smashed(r.words::<1>()?[0], r.byte().filter(|c| *c < MOST_CASES)?),
             67 => {
                 // Nothing else goes this way, and never one in another.
                 let event = match r.0.first()? {
@@ -552,6 +563,9 @@ struct Clerks {
     /// When our player last had to do with one.
     busy: HashMap<u32, Instant>,
     hidden: HashMap<u32, Handle>,
+    /// The host's: whose hands are up only because the friend's clerk has them
+    /// up.
+    raised: HashMap<u32, Handle>,
     /// Dead over there, and so here.
     mourned: HashSet<u32>,
     left_out: Vec<u32>,
@@ -607,6 +621,7 @@ impl Clerks {
         /// Closer than this we ask what they are up to.
         const CLOSE: f32 = 25.0;
         let aimed = unsafe { hook::aimed_person() };
+        let mut give_up = HashSet::new();
         let mut ours = Vec::new();
         for one in all.iter().filter(|o| o.ours) {
             let Some(name) = (unsafe { world::name_of(one.person) }) else {
@@ -617,9 +632,12 @@ impl Clerks {
             }
             let close = apart(one.place, me) < CLOSE;
             if close && !one.dead {
-                let gives_up = |h| unsafe { hook::surrendered(h) };
-                let handle = unsafe { hook::spare_handle(one.person) };
-                if one.person == aimed || handle.is_some_and(gives_up) {
+                // Not by the friend: that would go back and forth for ever.
+                let scared = !self.raised.contains_key(&name) && unsafe { scared(one.person) };
+                if scared {
+                    give_up.insert(name);
+                }
+                if one.person == aimed || scared {
                     self.busy.insert(name, now);
                 }
             }
@@ -633,7 +651,8 @@ impl Clerks {
                 BUSY
             } else {
                 0
-            } | if one.dead { DEAD } else { 0 },
+            } | if one.dead { DEAD } else { 0 }
+                | if give_up.contains(name) { GIVES_UP } else { 0 },
         });
         let known: Vec<Known> = known.take(MOST_KNOWN).collect();
         let same = self
@@ -668,6 +687,10 @@ impl Clerks {
             // The host's game has no copies of the guest's people.
             let deals = their.how & BUSY != 0 && !self.busy.contains_key(name);
             let theirs = !host && (story || deals);
+            if host {
+                let up = their.how & (GIVES_UP | DEAD) == GIVES_UP;
+                unsafe { self.follow(*name, one, handle, up) };
+            }
             unsafe {
                 if theirs && !one.dead {
                     if self.hidden.get(name) != Some(&handle) {
@@ -690,6 +713,9 @@ impl Clerks {
                 }
             }
         }
+        let known = |name: &u32| theirs.iter().any(|t| t.name == *name);
+        let alone = self.raised.extract_if(|name, _| !known(name));
+        alone.for_each(|(_, handle)| unsafe { lower(handle) });
         let gone: Vec<u32> = self.hidden.keys().copied().collect();
         for name in gone.iter().filter(|n| theirs.iter().all(|t| t.name != **n)) {
             unsafe { self.back(*name) };
@@ -715,6 +741,27 @@ impl Clerks {
         crate::with_street(|s| s.leave_out(&left_out));
     }
 
+    /// The host's clerk does as the one that the friend robs in their game: that
+    /// one is not to be seen here.
+    unsafe fn follow(&mut self, name: u32, one: &One, handle: Handle, up: bool) {
+        let ours = self.busy.contains_key(&name);
+        if up && !one.dead && !ours {
+            let was = self.raised.get(&name) == Some(&handle);
+            if !was && !unsafe { hook::upset(handle) || scared(one.person) } {
+                crate::say(&format!(
+                    "robbery: the friend's clerk {name:08x} gives up, ours too"
+                ));
+                unsafe { world::raise_hands(handle) };
+                self.raised.insert(name, handle);
+            }
+        } else if !up && let Some(handle) = self.raised.remove(&name) {
+            crate::say(&format!(
+                "robbery: the friend's clerk {name:08x} gives up no more"
+            ));
+            unsafe { lower(handle) };
+        }
+    }
+
     /// Shows ours again.
     unsafe fn back(&mut self, name: u32) {
         if let Some(handle) = self.hidden.remove(&name)
@@ -730,10 +777,111 @@ impl Clerks {
     unsafe fn stop(&mut self) {
         let hidden: Vec<u32> = self.hidden.keys().copied().collect();
         hidden.into_iter().for_each(|n| unsafe { self.back(n) });
+        let raised = self.raised.drain();
+        raised.for_each(|(_, handle)| unsafe { lower(handle) });
         if !std::mem::take(&mut self.left_out).is_empty() {
             crate::with_street(|s| s.leave_out(&[]));
         }
         *self = Clerks::default();
+    }
+}
+
+/// Hands up, or too scared to do anything.
+unsafe fn scared(person: *const u8) -> bool {
+    unsafe {
+        world::hands_up(person) || hook::spare_handle(person).is_some_and(|h| hook::surrendered(h))
+    }
+}
+
+/// Only what we told them to do ends.
+unsafe fn lower(handle: Handle) {
+    unsafe {
+        let person = hook::person(handle);
+        if !person.is_null() && !hook::dead(person) && world::hands_up(person) {
+            world::lower_hands(handle);
+        }
+    }
+}
+
+/// Cases of a shop: smashed in one game is smashed in both.
+#[derive(Default)]
+struct Cases {
+    looked: Option<Instant>,
+    /// Smashed, and both know.
+    known: HashSet<(u32, u8)>,
+    /// Smashed by the friend, and not yet here; and how often we tried.
+    waits: Vec<((u32, u8), Instant, u8)>,
+}
+
+impl Cases {
+    /// How often one is hit that will not break.
+    const TRIES: u8 = 5;
+
+    fn heard(&mut self, one: (u32, u8), now: Instant) {
+        self.waits.retain(|w| w.0 != one);
+        self.waits.push((one, now, 0));
+    }
+
+    /// What to tell, and which are to be smashed here.
+    fn look(&mut self, which: u32, states: &[Option<i32>], now: Instant) -> [Vec<u8>; 2] {
+        self.waits
+            .retain(|w| now - w.1 < Tills::KEPT && w.2 < Self::TRIES);
+        let [mut tell, mut smash] = [Vec::new(), Vec::new()];
+        for (case, state) in (0..MOST_CASES).zip(states) {
+            let one = (which, case);
+            let waits = self.waits.iter().position(|w| w.0 == one);
+            match state {
+                Some(0) => {
+                    // Whole again some day, and may be smashed again.
+                    self.known.remove(&one);
+                    if let Some(at) = waits {
+                        self.waits[at].2 += 1;
+                        smash.push(case);
+                    }
+                }
+                Some(_) => {
+                    let theirs = waits.map(|at| self.waits.remove(at)).is_some();
+                    if self.known.insert(one) && !theirs {
+                        tell.push(case);
+                    }
+                }
+                None => {}
+            }
+        }
+        [tell, smash]
+    }
+
+    /// # Safety
+    /// See `hook::set_clock`.
+    unsafe fn step(&mut self, link: &Link, me: [f32; 3], now: Instant) {
+        if self.looked.is_some_and(|t| now - t < LOOK) {
+            return;
+        }
+        self.looked = Some(now);
+        let Some(shop) = (unsafe { hook::store_near(me, SHOP) }) else {
+            return;
+        };
+        if shop.has[2] == 0 {
+            return;
+        }
+        let [cases, _] = unsafe { world::parts(&shop) };
+        let states: Vec<Option<i32>> = cases.iter().map(|c| c.state).collect();
+        let [tell, smash] = self.look(shop.which, &states, now);
+        for case in tell {
+            crate::say(&format!(
+                "robbery: case {case} of shop {:08x} is smashed here",
+                shop.which
+            ));
+            link.tell(&Event::Common(Told::Smashed(shop.which, case)));
+        }
+        for case in smash {
+            let done = unsafe { world::smash(shop.which, case.into()) };
+            crate::say(&format!(
+                "robbery: the friend smashed case {case} of shop {:08x}, here: {}",
+                shop.which,
+                if done { "smashed" } else { "STILL WHOLE" }
+            ));
+        }
     }
 }
 
@@ -827,15 +975,184 @@ impl Tills {
     }
 }
 
+/// What goes on in the shop we are at, only for the log: each game writes down
+/// what it knows, for the two to be laid side by side.
+#[derive(Default)]
+struct Robbery {
+    looked: Option<Instant>,
+    told: Option<String>,
+    /// The shop, its cases and its safes at the last look.
+    parts: Option<(u32, [Vec<world::Part>; 2])>,
+}
+
+impl Robbery {
+    /// Whoever has a name and stands this near may be the clerk.
+    const COUNTER: f32 = 15.0;
+
+    /// # Safety
+    /// See `hook::set_clock`; `all` is of this frame.
+    unsafe fn step(&mut self, all: &[One], me: [f32; 3], now: Instant) {
+        if self.looked.is_some_and(|t| now - t < LOOK) {
+            return;
+        }
+        self.looked = Some(now);
+        let Some(shop) = (unsafe { hook::store_near(me, SHOP) }) else {
+            self.parts = None;
+            if self.told.take().is_some() {
+                crate::say("robbery: no shop near any more");
+            }
+            return;
+        };
+        let time = crate::LINK.get().map_or(0, Link::time);
+        let parts = unsafe { world::parts(&shop) };
+        if let Some((_, was)) = self.parts.take().filter(|p| p.0 == shop.which) {
+            for ((was, is), what) in was.iter().zip(&parts).zip(["case", "safe"]) {
+                for (i, (was, is)) in was.iter().zip(is).enumerate() {
+                    if was != is {
+                        crate::say(&format!(
+                            "robbery: {what} {i} of shop {:08x}: state {:?} to {:?}, taken {} to \
+                             {}, still there {} to {}; at {time}",
+                            shop.which,
+                            was.state,
+                            is.state,
+                            was.taken,
+                            is.taken,
+                            was.there,
+                            is.there
+                        ));
+                    }
+                }
+            }
+        }
+        let sums = parts.each_ref().map(|p| p.len());
+        self.parts = Some((shop.which, parts));
+        let aimed = unsafe { hook::aimed_person() };
+        let mut people = Vec::new();
+        for one in all.iter().filter(|o| apart(o.place, me) < Self::COUNTER) {
+            let Some(name) = (unsafe { world::name_of(one.person) }) else {
+                continue;
+            };
+            if [hook::JASON, hook::LUCIA].contains(&name) {
+                continue;
+            }
+            let gives_up = !one.dead && unsafe { scared(one.person) };
+            let is = [
+                (one.ours, "of our game"),
+                (!one.ours, "of the friend's game"),
+                (one.dead, "dead"),
+                (gives_up, "gives up"),
+                (one.person == aimed, "WE AIM AT THEM"),
+            ];
+            let is: Vec<&str> = is.iter().filter(|i| i.0).map(|i| i.1).collect();
+            people.push(format!("{name:08x} {} {}", one.id, is.join(", ")));
+        }
+        people.sort();
+        let left: Vec<u32> = shop.tills.iter().map(|t| t[1]).collect();
+        let line = format!(
+            "robbery: shop {:08x}, state {}{}, left in the tills {left:?}, cases and safes {sums:?}; with a \
+             name: [{}]",
+            shop.which,
+            shop.state,
+            match u8::try_from(shop.state) {
+                Ok(state) if ROBBERY.contains(&state) => " (robbed)",
+                _ => "",
+            },
+            people.join("; ")
+        );
+        if self.told.as_ref() != Some(&line) {
+            crate::say(&format!("{line}; at {time}"));
+            self.told = Some(line);
+        }
+    }
+}
+
 /// What people leave behind.
 #[derive(Default)]
 struct Loot {
     /// The weapon each of our game's people had in hand, and since when they
     /// are dead.
     guns: HashMap<u32, (Handle, Option<Instant>)>,
-    /// Bodies with nothing left that both games know about.
-    marked: HashSet<usize>,
-    waits: Vec<(u32, Instant)>,
+}
+
+/// Bodies with nothing left, for as long as there is anything to know: the
+/// number of a new body is another one.
+#[derive(Default)]
+struct Searched {
+    /// The oldest first.
+    ids: Vec<u32>,
+    /// The game would not have these marked, which the log knows.
+    stuck: HashSet<u32>,
+    /// The host's: the guest was told of all there are.
+    told_all: bool,
+}
+
+impl Searched {
+    const MOST: usize = 256;
+
+    /// Whether it is news.
+    fn add(&mut self, id: u32) -> bool {
+        if self.ids.contains(&id) {
+            return false;
+        }
+        if self.ids.len() == Searched::MOST {
+            let old = self.ids.remove(0);
+            self.stuck.remove(&old);
+        }
+        self.ids.push(id);
+        true
+    }
+
+    /// # Safety
+    /// See `hook::set_clock`; `all` is of this frame.
+    unsafe fn step(&mut self, link: &Link, host: bool, all: &[One], me: [f32; 3]) {
+        let tell = |id| link.tell(&Event::Common(Told::Looted(id)));
+        if host {
+            self.ids
+                .retain(|id| !unsafe { hook::by_number(*id) }.is_null());
+            if !std::mem::replace(&mut self.told_all, true) {
+                const PERSONS: usize = 3;
+                for (id, body) in unsafe { hook::everyone(PERSONS) } {
+                    if unsafe { hook::dead(body) && world::looted(body) } {
+                        self.add(id);
+                    }
+                }
+                if !self.ids.is_empty() {
+                    let many = self.ids.len();
+                    crate::say(&format!("world: told the friend of {many} searched bodies"));
+                }
+                self.ids.iter().copied().for_each(tell);
+            }
+        }
+        let ids = &self.ids;
+        self.stuck.retain(|id| ids.contains(id));
+        for one in all.iter().filter(|o| o.dead && o.shared) {
+            if unsafe { world::looted(one.person) } {
+                if apart(one.place, me) < Loot::CLOSE && self.add(one.id) {
+                    crate::say(&format!("world: {} is searched", one.id));
+                    tell(one.id);
+                }
+                continue;
+            }
+            if !self.ids.contains(&one.id) {
+                continue;
+            }
+            // Done only when the game says so: else again the next time.
+            let handle = unsafe { hook::spare_handle(one.person) };
+            if let Some(handle) = handle {
+                unsafe { world::set_looted(handle) };
+            }
+            if unsafe { world::looted(one.person) } {
+                self.stuck.remove(&one.id);
+                crate::say(&format!("world: the friend searched {}", one.id));
+            } else if self.stuck.insert(one.id) {
+                let why = match handle {
+                    Some(_) => "the game did not take it",
+                    None => "no handle to spare",
+                };
+                crate::say(&format!("world: {} not marked as searched: {why}", one.id));
+            }
+        }
+    }
 }
 
 impl Loot {
@@ -845,7 +1162,7 @@ impl Loot {
 
     /// # Safety
     /// See `hook::set_clock`; `all` is of this frame.
-    unsafe fn step(&mut self, link: &Link, host: bool, all: &[One], me: [f32; 3], now: Instant) {
+    unsafe fn step(&mut self, all: &[One], me: [f32; 3], now: Instant) {
         let close = |one: &&One| apart(one.place, me) < Loot::CLOSE;
         for one in all.iter().filter(close).filter(|o| o.ours) {
             let held = unsafe { world::in_hand(one.person) };
@@ -871,35 +1188,31 @@ impl Loot {
             }
         }
         self.guns.retain(|id, _| all.iter().any(|o| o.id == *id));
-        let there: HashSet<usize> = all
-            .iter()
-            .filter(|o| o.dead)
-            .map(|o| o.person as usize)
-            .collect();
-        self.marked.retain(|p| there.contains(p));
-        self.waits.retain(|w| now - w.1 < Loot::FALLS * 2);
-        let waits = std::mem::take(&mut self.waits);
-        for (id, since) in waits {
-            let body = crate::with_street(|s| s.known(host, id));
-            let Some(one) = all.iter().find(|o| Some(o.person) == body && o.dead) else {
-                self.waits.push((id, since));
-                continue;
-            };
-            self.marked.insert(one.person as usize);
-            if !unsafe { world::looted(one.person) }
-                && let Some(handle) = unsafe { hook::spare_handle(one.person) }
-            {
-                crate::say(&format!("world: the friend searched {id}"));
-                unsafe { world::set_looted(handle) };
-            }
-        }
-        for one in all.iter().filter(close).filter(|o| o.dead && o.shared) {
-            if unsafe { world::looted(one.person) } && self.marked.insert(one.person as usize) {
-                crate::say(&format!("world: {} is searched", one.id));
-                link.tell(&Event::Common(Told::Looted(one.id)));
-            }
-        }
     }
+}
+
+/// Something that lies around the players.
+struct Item {
+    place: [f32; 3],
+    why: Why,
+}
+
+/// What became of it. All but `Told` are tried again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    New,
+    /// The friend has it too now.
+    Told,
+    /// They know it already, as something somebody had in hand.
+    Known,
+    /// A mission has a mark on it: its goal, which only the host's game counts.
+    Goal,
+    /// The game lets nobody take it now, by its reason.
+    Blocked(u32),
+    /// It only looks like something to take.
+    Never,
+    NoHandle,
+    NoItem,
 }
 
 /// Weapons that fall to the ground beside the dead of the host's game, also in
@@ -910,9 +1223,94 @@ struct Drops {
     /// When each was first seen dead.
     dead: HashMap<u32, Instant>,
     looked: Option<Instant>,
+    /// Items that lie around the players, where each was, and whether it was
+    /// told, with when they were looked for.
+    items: HashMap<u32, Item>,
+    tables: Option<Instant>,
 }
 
 impl Drops {
+    /// Items on tables and shelves: how often they are looked for, how far
+    /// from a player, and how many the friend is told of at once.
+    const TABLES: Duration = Duration::from_secs(1);
+    const TABLE: f32 = 12.0;
+    const MOST: usize = 14;
+
+    /// What lies on a table in the host's game may not be in the guest's: a
+    /// mission put it there, or chance did. The guest is told, and gets a real
+    /// one to take unless there is the same already.
+    /// Whether something can be taken the game itself says, as for its prompt:
+    /// neither the model counts nor whether somebody touched it.
+    unsafe fn tables(&mut self, us: *const u8, friend: [f32; 3], now: Instant) {
+        if self.tables.is_some_and(|t| now - t < Drops::TABLES) {
+            return;
+        }
+        self.tables = Some(now);
+        let me = place_of(&unsafe { hook::matrix(us) });
+        let mut there = unsafe { hook::loose_items(me, Drops::TABLE) };
+        if apart(me, friend) > 1.0 {
+            there.extend(unsafe { hook::loose_items(friend, Drops::TABLE) });
+        }
+        let near = |p: [f32; 3]| apart(p, me).min(apart(p, friend));
+        let mut there: Vec<_> = there
+            .into_iter()
+            .map(|(id, at)| (id, at, place_of(&unsafe { hook::matrix(at) })))
+            .collect();
+        there.sort_by(|a, b| near(a.2).total_cmp(&near(b.2)));
+        there.dedup_by_key(|t| t.0);
+        self.items.retain(|id, _| there.iter().any(|t| t.0 == *id));
+        // Only what the friend really was told of counts.
+        let mut told = 0;
+        for (id, at, place) in there {
+            let Some(known) = self.items.get_mut(&id) else {
+                let why = Why::New;
+                self.items.insert(id, Item { place, why });
+                continue;
+            };
+            // Not what flies or rolls, and each only once.
+            let lies = apart(std::mem::replace(&mut known.place, place), place) < 0.05;
+            if !lies || told >= Drops::MOST {
+                continue;
+            }
+            let (made, script) = unsafe { hook::made_for(at) };
+            let mut says = unsafe { hook::may_take(at, us) };
+            // Not for us only as long as it is the friend's turn.
+            if says == Take::Blocked(hook::NOT_US)
+                && let Some(h) = unsafe { hook::spare_handle(at) }
+                && crate::with_props(|p| p.lends(h))
+            {
+                says = Take::Yes;
+            }
+            let free = matches!(says, Take::Yes | Take::NotNow(_));
+            let handle = free.then(|| unsafe { hook::spare_handle(at) }).flatten();
+            let item = handle.and_then(|h| Some((h, unsafe { hook::as_item(h) }?)));
+            // What it was a second ago does not count: a script may let go of
+            // it, or put a mark on it, at any time.
+            let why = match (says, handle, item) {
+                (Take::Never, ..) => Why::Never,
+                (Take::Blocked(why), ..) => Why::Blocked(why),
+                (_, None, _) => Why::NoHandle,
+                (_, _, None) => Why::NoItem,
+                (_, _, Some((handle, _))) if script && unsafe { hook::has_mark(handle) } => {
+                    Why::Goal
+                }
+                (_, _, Some((handle, _))) if crate::with_props(|p| p.offer(handle)) => Why::Told,
+                _ => Why::Known,
+            };
+            told += usize::from(why == Why::Told);
+            // Said once for each answer, tried again every time.
+            if std::mem::replace(&mut known.why, why) != why {
+                let [x, y, z] = place;
+                crate::say(&format!(
+                    "items: {id:x} {:x}, item {:x}, lies at {x:.1} {y:.1} {z:.1}, made for \
+                     {made}, a script has it: {script}, can we take it: {says:?}; {why:?}",
+                    unsafe { hook::entity_model(at) },
+                    item.map_or(0, |i| i.1.kind),
+                ));
+            }
+        }
+    }
+
     const LOOKS: Duration = Duration::from_millis(250);
     /// As far as this from one of the players, metres.
     const CLOSE: f32 = 50.0;
@@ -1022,8 +1420,13 @@ pub struct Common {
     quick: Option<Instant>,
     clerks: Clerks,
     tills: Tills,
+    cases: Cases,
     loot: Loot,
+    searched: Searched,
+    robbery: Robbery,
     drops: Drops,
+    /// When what lies here of the friend was last asked for.
+    asked: Option<Instant>,
     places: Places,
 }
 
@@ -1052,7 +1455,10 @@ impl Common {
                 self.tills.waits.retain(|w| (w.0, w.1) != (which, till));
                 self.tills.waits.push((which, till, now));
             }
-            Told::Looted(id) => self.loot.waits.push((id, now)),
+            Told::Smashed(which, case) => self.cases.heard((which, case), now),
+            Told::Looted(id) => {
+                self.searched.add(id);
+            }
             // The host's own story must not hear of it while it runs.
             Told::Shared(event) if self.on && self.host && is_on(PLACES) => unsafe {
                 self.places.heard(*event)
@@ -1067,6 +1473,10 @@ impl Common {
     /// In place of the game's scripts step.
     pub unsafe fn stop(&mut self) {
         SORTS.store(false, Ordering::Relaxed);
+        // The numbers are of one meeting.
+        if !crate::LINK.get().is_some_and(Link::connected) {
+            self.searched = Searched::default();
+        }
         if self.story.is_none() && !self.on && self.looked.is_none() {
             return;
         }
@@ -1084,6 +1494,7 @@ impl Common {
         }
         self.loot = Loot::default();
         self.tills = Tills::default();
+        self.cases = Cases::default();
     }
 
     /// # Safety
@@ -1122,17 +1533,39 @@ impl Common {
         };
         if scene.host && !me.is_null() && is_on(LOOT) {
             let ours = place_of(&unsafe { hook::matrix(me) });
-            unsafe { self.drops.step(ours, friend, now) };
+            unsafe {
+                self.drops.step(ours, friend, now);
+                crate::timed(crate::Share::Items, || self.drops.tables(me, friend, now));
+            }
+        }
+        if !me.is_null() {
+            let ours = place_of(&unsafe { hook::matrix(me) });
+            unsafe { crate::bridge::step(ours) };
+        }
+        if !me.is_null() && self.asked.is_none_or(|t| now - t >= Drops::TABLES) {
+            self.asked = Some(now);
+            crate::with_props(|p| unsafe {
+                p.ask(me);
+                p.put_back();
+            });
         }
         if story || me.is_null() {
             if self.on || me.is_null() {
                 unsafe { self.rest() };
             }
-            if !me.is_null() && is_on(CLERKS) && self.quick.is_none_or(|t| now - t >= QUICK) {
+            if !me.is_null() && self.quick.is_none_or(|t| now - t >= QUICK) {
                 self.quick = Some(now);
                 let ours = place_of(&unsafe { hook::matrix(me) });
                 let all = unsafe { people(scene.host, [me, body()], ours, friend) };
-                unsafe { self.clerks.step(link, [scene.host, true], &all, ours, now) };
+                unsafe {
+                    if is_on(CLERKS) {
+                        self.clerks.step(link, [scene.host, true], &all, ours, now);
+                    }
+                    if is_on(LOOT) {
+                        self.searched.step(link, scene.host, &all, ours);
+                    }
+                    self.robbery.step(&all, ours, now);
+                }
             }
             return;
         }
@@ -1145,7 +1578,10 @@ impl Common {
             unsafe { self.places.stop() };
         }
         if is_on(LOOT) {
-            unsafe { self.tills.step(link, ours, now) };
+            unsafe {
+                self.tills.step(link, ours, now);
+                self.cases.step(link, ours, now);
+            }
         }
         if self.quick.is_some_and(|t| now - t < QUICK) {
             return;
@@ -1159,8 +1595,10 @@ impl Common {
                 self.clerks.stop();
             }
             if is_on(LOOT) {
-                self.loot.step(link, scene.host, &all, ours, now);
+                self.loot.step(&all, ours, now);
+                self.searched.step(link, scene.host, &all, ours);
             }
+            self.robbery.step(&all, ours, now);
         }
     }
 
@@ -1234,4 +1672,47 @@ unsafe fn people(host: bool, not: [*const u8; 2], me: [f32; 3], friend: [f32; 3]
         };
         near.into_iter().filter_map(one).collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_smashed_case_is_told_once_and_done_once() {
+        let now = Instant::now();
+        let mut cases = Cases::default();
+        let whole = [Some(0), Some(0)];
+        assert_eq!(cases.look(1, &whole, now), [vec![], vec![]]);
+        assert_eq!(cases.look(1, &[Some(0), Some(1)], now), [vec![1], vec![]]);
+        assert_eq!(cases.look(1, &[Some(0), Some(2)], now), [vec![], vec![]]);
+        // The friend's is smashed here and not told back.
+        cases.heard((1, 0), now);
+        assert_eq!(cases.look(2, &whole, now), [vec![], vec![]]);
+        assert_eq!(cases.look(1, &[Some(0), Some(2)], now), [vec![], vec![0]]);
+        assert_eq!(cases.look(1, &[Some(1), Some(2)], now), [vec![], vec![]]);
+        // Whole again later: a new one.
+        assert_eq!(cases.look(1, &whole, now), [vec![], vec![]]);
+        assert_eq!(cases.look(1, &[Some(1), Some(0)], now), [vec![0], vec![]]);
+    }
+
+    #[test]
+    fn a_case_that_will_not_break_is_left() {
+        let now = Instant::now();
+        let mut cases = Cases::default();
+        cases.heard((1, 0), now);
+        for _ in 0..Cases::TRIES {
+            assert_eq!(cases.look(1, &[Some(0)], now)[1], [0]);
+        }
+        assert_eq!(cases.look(1, &[Some(0)], now), [vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_smashed_case_goes_over_the_wire() {
+        let told = Told::Smashed(0xD189_66BE, 3);
+        let mut out = Vec::new();
+        told.pack(&mut out);
+        let mut r = Reader(&out[1..]);
+        assert_eq!(Told::read(out[0], &mut r), Some(told));
+    }
 }

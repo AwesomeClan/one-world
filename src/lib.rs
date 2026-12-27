@@ -9,6 +9,7 @@ pub mod arms;
 pub mod bars;
 pub mod battle;
 pub mod boot;
+pub mod bridge;
 pub mod broken;
 pub mod car;
 pub mod cash;
@@ -22,8 +23,10 @@ pub mod doors;
 pub mod drawn;
 pub mod effect;
 pub mod fight;
+mod film_log;
 pub mod gaps;
 pub mod garage;
+mod grips;
 pub mod hook;
 pub mod law;
 pub mod lights;
@@ -37,6 +40,7 @@ pub mod notice;
 pub mod overlay;
 pub mod playback;
 pub mod props;
+pub mod riding;
 pub mod saves;
 pub mod seal;
 pub mod second;
@@ -54,6 +58,7 @@ pub mod talk;
 pub mod trains;
 pub mod typing;
 mod tyres;
+pub mod voices;
 pub mod wardrobe;
 pub mod wire;
 pub mod world;
@@ -80,6 +85,9 @@ const IN_SIGHT: f32 = 150.0;
 const STREET_ENDS: f32 = 200.0;
 /// Up to here people move smoothly between two messages.
 const SMOOTH: f32 = 40.0;
+/// This close the friend sees the scenes of a mission in which neither of the
+/// two has a part.
+const SCENE_WITH: f32 = 60.0;
 /// Moves from here on are another kind for the game.
 /// The longest the screen is black for the host's story.
 const DARKEST: Duration = Duration::from_secs(20);
@@ -130,6 +138,31 @@ struct Posed {
     /// carried along with the body.
     worn: usize,
     along: usize,
+}
+
+/// A lift or a digger's arm that the friend raised in the host's game and left
+/// that way: the copy here never raised its own.
+struct Arm {
+    entity: usize,
+    /// The same number is the same car, the place in memory may be another's.
+    /// Not known until it is drawn, soon after `since`.
+    number: Option<u32>,
+    since: Instant,
+    parts: Source,
+    posed: Option<Posed>,
+}
+
+impl Arm {
+    const MOST: usize = 4;
+
+    /// The highest that a part stands above where the game here has it.
+    fn raised(posed: &Posed) -> f32 {
+        /// Up, in the place of a bone.
+        const UP: usize = 6;
+        let both = posed.own.iter().zip(&posed.written);
+        both.map(|(own, now)| (own[UP] - now[UP]).abs())
+            .fold(0.0, f32::max)
+    }
 }
 
 /// One of the host's people.
@@ -239,6 +272,7 @@ struct State {
     target: Option<Target>,
     posed: Option<Posed>,
     car_posed: Option<Posed>,
+    arms: Vec<Arm>,
     /// Cars whose parts were shown since the last step, for their tyres.
     wheels: HashMap<usize, tyres::Shown>,
     /// The host's people here, by the number of their body.
@@ -408,7 +442,12 @@ unsafe fn look(drawable: *const u8) {
     let on = ON.load(Ordering::Relaxed);
     let mut guard = state();
     let st = guard.get_or_insert_default();
-    if !on && st.posed.is_none() && st.car_posed.is_none() && st.acts_posed.is_none() {
+    if !on
+        && st.posed.is_none()
+        && st.car_posed.is_none()
+        && st.acts_posed.is_none()
+        && st.arms.is_empty()
+    {
         return;
     }
     let at = unsafe { hook::skeleton(drawable) };
@@ -435,6 +474,24 @@ unsafe fn look(drawable: *const u8) {
         if unsafe { pose_as(&skel, at as usize, &mut st.car_posed, parts) } == Some(true) {
             st.counts.car_posed += 1;
             unsafe { st.wheels.extend(wheels_of(entity, st.car_posed.as_ref())) };
+        }
+        return;
+    }
+    if let Some(i) = st.arms.iter().position(|a| a.entity == entity as usize) {
+        let arm = &mut st.arms[i];
+        let number = unsafe { hook::number_of(entity) };
+        let soon = arm.since.elapsed() < Duration::from_secs(1);
+        if arm.number.is_none() && soon {
+            arm.number = Some(number);
+        }
+        let same = arm.number == Some(number);
+        // Whoever sits in it moves it from here on.
+        let stays = on && same && entity as usize != st.ours;
+        let parts = stays.then_some(&arm.parts);
+        unsafe { pose_as(&skel, at as usize, &mut arm.posed, parts) };
+        if !stays {
+            st.arms.remove(i);
+            say(&format!("arm: {number:x} stands as our game has it again"));
         }
         return;
     }
@@ -548,6 +605,36 @@ unsafe fn wheels_of(entity: *const u8, posed: Option<&Posed>) -> Option<(usize, 
         shown: posed.written.clone(),
     };
     Some((entity as usize, shown))
+}
+
+/// The friend got out of a car: what they raised on it stays up.
+fn left_raised(st: &mut State, car: usize) {
+    /// Metres. A door or a wheel is no lift.
+    const RAISED: f32 = 0.4;
+    st.arms.retain(|a| a.entity != st.theirs);
+    let (Some(parts), Some(posed)) = (&st.their_parts, &st.car_posed) else {
+        return;
+    };
+    if car == 0 || !HOST.load(Ordering::Relaxed) {
+        return;
+    }
+    let up = Arm::raised(posed);
+    if up < RAISED {
+        return;
+    }
+    say(&format!(
+        "arm: the friend left a car with a part {up:.1} m from where our game has it, kept"
+    ));
+    if st.arms.len() >= Arm::MOST {
+        st.arms.remove(0);
+    }
+    st.arms.push(Arm {
+        entity: car,
+        number: None,
+        since: Instant::now(),
+        parts: parts.clone(),
+        posed: st.car_posed.take(),
+    });
 }
 
 unsafe fn pose_as(
@@ -682,9 +769,15 @@ fn stands_still() -> Duration {
 unsafe extern "system" fn after_scripts() {
     let since = GOES_SINCE.get_or_init(Instant::now).elapsed();
     let last = LAST_STEP.swap(since.as_millis().max(1) as u64, Ordering::Relaxed);
+    if last != 0 {
+        let whole = since.saturating_sub(Duration::from_millis(last));
+        let mut took = TOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        took.whole(whole.as_secs_f32() * 1000.0);
+    }
     hook::frame_seen(since.saturating_sub(Duration::from_millis(last)));
     hold_for_saves();
     unsafe { hook::scripts() };
+    let began = Instant::now();
     let own = || unsafe {
         join();
         orders();
@@ -692,6 +785,8 @@ unsafe extern "system" fn after_scripts() {
     if std::panic::catch_unwind(|| hook::busy(own)).is_err() {
         failed();
     }
+    let joined = Instant::now();
+    let mut looked = joined;
     // Our lock is free again before any of the game's functions run: those may
     // draw someone at once.
     match std::panic::catch_unwind(|| hook::busy(|| unsafe { next_steps() })) {
@@ -700,6 +795,7 @@ unsafe extern "system" fn after_scripts() {
             steps.push(Step::Tyres(std::mem::take(
                 &mut state().get_or_insert_default().wheels,
             )));
+            looked = Instant::now();
             let full = hook::waits_for_loading();
             for step in steps.into_iter().filter(|s| !full || !s.loads()) {
                 hook::busy(|| unsafe { step.run() });
@@ -707,10 +803,142 @@ unsafe extern "system" fn after_scripts() {
         }
         Err(_) => failed(),
     }
+    let done = Instant::now();
     hook::busy(|| unsafe {
         solid::tidy();
         seen::step();
     });
+    let parts = [
+        joined - began,
+        looked - joined,
+        done - looked,
+        done.elapsed(),
+    ];
+    let mut took = TOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let shares = SHARES.with(|s| s.replace([0.0; 3]));
+    took.add(parts.map(|p| p.as_secs_f32() * 1000.0), shares);
+}
+
+/// What is timed by itself, to find out what makes the game stand still.
+#[derive(Clone, Copy)]
+enum Share {
+    Broken,
+    Items,
+    Street,
+}
+
+thread_local! {
+    /// Milliseconds each of them took since the frame began.
+    static SHARES: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+    static TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One inside of another counts for the outer one alone, so that the three
+/// can be added up.
+fn timed<T>(what: Share, work: impl FnOnce() -> T) -> T {
+    struct Over(Share, Instant);
+    impl Drop for Over {
+        fn drop(&mut self) {
+            SHARES.with(|s| {
+                let mut all = s.get();
+                all[self.0 as usize] += self.1.elapsed().as_secs_f32() * 1000.0;
+                s.set(all);
+            });
+            TIMED.with(|t| t.set(false));
+        }
+    }
+    let _over = (!TIMED.with(|t| t.replace(true))).then(|| Over(what, Instant::now()));
+    work()
+}
+
+/// The longest frame of the whole game, and what the mod did in that very one.
+#[derive(Clone, Copy)]
+struct Slow {
+    whole: f32,
+    /// By the host's clock, which both games know: 0 without a friend.
+    clock: u64,
+    parts: [f32; 4],
+    shares: [f32; 3],
+}
+
+/// How long the mod itself keeps the game waiting, for the log.
+struct Took {
+    frames: u32,
+    sum: f32,
+    /// The longest frame, and what its time went to.
+    most: [f32; 4],
+    /// The frame that has just been.
+    last: Option<([f32; 4], [f32; 3], u64)>,
+    slow: Option<Slow>,
+}
+
+static TOOK: Mutex<Took> = Mutex::new(Took {
+    frames: 0,
+    sum: 0.0,
+    most: [0.0; 4],
+    last: None,
+    slow: None,
+});
+
+impl Took {
+    /// From the beginning of the frame before to this one.
+    fn whole(&mut self, whole: f32) {
+        if let Some((parts, shares, clock)) = self.last.take()
+            && self.slow.is_none_or(|s| whole > s.whole)
+        {
+            self.slow = Some(Slow {
+                whole,
+                clock,
+                parts,
+                shares,
+            });
+        }
+    }
+
+    fn add(&mut self, parts: [f32; 4], shares: [f32; 3]) {
+        let clock = LINK.get().map_or(0, |l| l.time());
+        self.last = Some((parts, shares, clock));
+        let all: f32 = parts.iter().sum();
+        self.frames += 1;
+        self.sum += all;
+        if all > self.most.iter().sum() {
+            self.most = parts;
+        }
+    }
+
+    fn told(&mut self) -> String {
+        let old = std::mem::replace(
+            self,
+            Took {
+                frames: 0,
+                sum: 0.0,
+                most: [0.0; 4],
+                last: self.last,
+                slow: None,
+            },
+        );
+        let slow = old.slow.map_or(String::new(), |s| {
+            let mods: f32 = s.parts.iter().sum();
+            let [broken, items, street] = s.shares;
+            let [joins, looks, does, tidies] = s.parts;
+            format!(
+                "\n  slowest frame: {:.0} ms, at {} by the host's clock; the mod had {mods:.1} ms \
+                 of that very one: broken things {broken:.1}, items {items:.1}, street \
+                 {street:.1}, all else {:.1}; or joining {joins:.1}, looking {looks:.1}, doing \
+                 {does:.1}, tidying and counting {tidies:.1}",
+                s.whole,
+                s.clock,
+                (mods - broken - items - street).max(0.0)
+            )
+        });
+        let [joins, looks, does, logs] = old.most;
+        format!(
+            "  the mod itself: {:.1} ms a frame, at most {:.1} ms: joining {joins:.1}, looking \
+             {looks:.1}, doing {does:.1}, tidying and counting {logs:.1}{slow}",
+            old.sum / old.frames.max(1) as f32,
+            old.most.iter().sum::<f32>(),
+        )
+    }
 }
 
 enum Step {
@@ -940,9 +1168,16 @@ fn picked(id: u32) {
     with_props(|p| unsafe { p.picked(id) });
 }
 
+/// The friend picked up what we had lying around.
+fn item_gone(id: u32) {
+    with_props(|p| unsafe { p.gone(id) });
+}
+
 fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
-    let mut props = PROPS.lock().unwrap_or_else(PoisonError::into_inner);
-    act(props.get_or_insert_default())
+    timed(Share::Items, || {
+        let mut props = PROPS.lock().unwrap_or_else(PoisonError::into_inner);
+        act(props.get_or_insert_default())
+    })
 }
 
 static STREET: Mutex<Option<Street>> = Mutex::new(None);
@@ -958,9 +1193,15 @@ fn with_dot<T>(work: impl FnOnce(&mut marks::Dot) -> T) -> T {
     work(&mut DOT.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+fn is_host() -> bool {
+    HOST.load(Ordering::Relaxed)
+}
+
 fn with_street<T>(act: impl FnOnce(&mut Street) -> T) -> T {
-    let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
-    act(street.get_or_insert_default())
+    timed(Share::Street, || {
+        let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
+        act(street.get_or_insert_default())
+    })
 }
 
 fn with_gaps<T>(act: impl FnOnce(&mut gaps::Gaps) -> T) -> T {
@@ -1430,8 +1671,12 @@ unsafe fn next_steps() -> Vec<Step> {
     // A scene of the story: the host tells what it shows, and lets it have the
     // friend's body; the guest sees it and stands where it has them.
     let actors = [me, real].map(|a| a.map(|a| a.handle));
+    let away = me
+        .zip(friend.as_ref())
+        .map(|(m, f)| flat(unsafe { place_of(m.person) }, f.place));
+    let with_us = away.is_some_and(|a| a < SCENE_WITH);
     let filmed = (host && friend.is_some())
-        .then(|| unsafe { hook::filmed(actors) })
+        .then(|| unsafe { hook::filmed(actors, mission && with_us, (mission, with_us, away)) })
         .flatten();
     let mut props = match filmed {
         Some((place, ..)) => unsafe { hook::scene_things(place) },
@@ -1443,7 +1688,14 @@ unsafe fn next_steps() -> Vec<Step> {
         Some(me) => unsafe { hook::flying(Some(me.person)) },
         None => Vec::new(),
     });
-    let things = with_props(|p| unsafe { p.ours(me, body.map(|b| b.handle), props) });
+    let things = with_props(|p| unsafe {
+        p.ours(
+            me,
+            body.map(|b| b.handle),
+            props,
+            friend.as_ref().map(|f| f.place),
+        )
+    });
     let mut world = host.then(|| unsafe { hook::world(real) });
     if let (Some(world), Some(us), Some(friend)) = (&mut world, &us, &friend) {
         let goal = std::mem::take(&mut world.goal);
@@ -1549,6 +1801,9 @@ unsafe fn next_steps() -> Vec<Step> {
         .as_ref()
         .and_then(|f| f.shot.clone())
         .filter(|_| !host);
+    if !host {
+        film_log::came(shot.as_ref().map(|s| s.place));
+    }
     if shot.is_some() || hook::films() {
         let seen = shot.as_ref().map(|s| (s.place, s.turn, s.wide));
         steps.push(Step::Film(seen));
@@ -1594,7 +1849,10 @@ unsafe fn next_steps() -> Vec<Step> {
     if std::mem::replace(&mut st.ours, cars.ours) != cars.ours {
         st.parts = None;
     }
-    st.theirs = cars.theirs;
+    let theirs = std::mem::replace(&mut st.theirs, cars.theirs);
+    if theirs != cars.theirs {
+        left_raised(st, theirs);
+    }
     if let Some(car) = friend
         .as_ref()
         .and_then(|f| f.car)
@@ -1628,6 +1886,9 @@ unsafe fn next_steps() -> Vec<Step> {
         });
         if let Some(m) = me.filter(|_| health != 0) {
             bars::ours(unsafe { hook::health_of(m.person) }, st.played);
+        }
+        if host {
+            film_log::sent(shot.is_some());
         }
         link.send(Player {
             place,
@@ -2370,6 +2631,7 @@ fn report(link: &Link, since: Duration) {
         "  room for models and pictures: {taken:.2} of {room:.2} GB taken, full now: {}",
         hook::still_loading()
     ));
+    say(&TOOK.lock().unwrap_or_else(PoisonError::into_inner).told());
     let (ours, left) = memory();
     say(&format!(
         "  {:.0} frames a second, the longest took {:.0} ms; memory: the game has {ours:.1} GB, Windows can still promise {left:.1} GB",
@@ -2779,6 +3041,12 @@ pub fn robbed(car: u32) {
     unsafe { hook::toast("One World", "Your friend took your car", 6.0) };
 }
 
+/// The friend's car has this one on its hook, 0 for none.
+pub fn hooks(truck: u32, car: u32) {
+    let mut garage = GARAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    garage.get_or_insert_default().their_hook = Some((truck, car, Instant::now()));
+}
+
 /// The friend is on the way into a car of ours.
 pub fn gets_in(car: u32, seat: i8) {
     let ours = {
@@ -2818,13 +3086,14 @@ fn show_name(link: &'static Link) {
     let file = beside_dll("one-world-friend-name.txt");
     let other = bars::name(&file, HOST.load(Ordering::Relaxed));
     loop {
+        // Use the same window for the focus check and for positioning.
+        let game = unsafe { GetForegroundWindow() };
         let at = names::head().filter(|_| {
             ON.load(Ordering::Relaxed)
                 && link.connected()
                 && !FILMED.load(Ordering::Relaxed)
-                && game_in_front()
+                && is_game_window(game)
         });
-        std::thread::sleep(Duration::from_millis(if at.is_some() { 8 } else { 50 }));
         let view = at.map(|_| overlay::View {
             title: names::theirs(&other),
             name: true,
@@ -2834,16 +3103,21 @@ fn show_name(link: &'static Link) {
         // SAFETY: this DLL, always from here.
         unsafe {
             let module = MODULE.load(Ordering::Relaxed) as _;
-            screen.show(module, GetForegroundWindow(), view);
+            screen.show(module, game, view);
         }
+        std::thread::sleep(Duration::from_millis(if at.is_some() { 5 } else { 16 }));
     }
 }
 
 fn game_in_front() -> bool {
+    is_game_window(unsafe { GetForegroundWindow() })
+}
+
+fn is_game_window(game: *mut c_void) -> bool {
     let mut process = 0u32;
     // SAFETY: plain queries.
     unsafe {
-        GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+        GetWindowThreadProcessId(game, &mut process);
         process == GetCurrentProcessId()
     }
 }

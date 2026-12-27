@@ -3,6 +3,7 @@
 //! shown above the head there.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Letters in a name, and bytes of them on the way.
 pub const LONGEST: usize = 16;
@@ -12,7 +13,7 @@ const FILE: &str = "one-world-my-name.txt";
 static MINE: Mutex<String> = Mutex::new(String::new());
 static THEIRS: Mutex<String> = Mutex::new(String::new());
 /// Where on the screen the friend's head is, and when that was.
-static SPOT: Mutex<Option<([f32; 2], std::time::Instant)>> = Mutex::new(None);
+static SPOT: Mutex<Option<Track>> = Mutex::new(None);
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -72,14 +73,84 @@ pub fn theirs(other: &str) -> String {
     }
 }
 
-/// The friend's head is there on the screen now, from 0 to 1.
-pub fn head_at(spot: Option<[f32; 2]>) {
-    *locked(&SPOT) = spot.map(|s| (s, std::time::Instant::now()));
+/// One update per game frame. Polling the overlay more often must not
+/// change the motion. Coordinates below are measured in a 1080p picture.
+const OLD: Duration = Duration::from_millis(110);
+const SCALE: [f32; 2] = [1920., 1080.];
+
+#[derive(Clone, Copy)]
+struct Track {
+    point: [f32; 2],
+    last: Instant,
+    jump: Option<[f32; 2]>,
+    pan: [f32; 2],
 }
 
-/// Not when it is old: the game stands still or shows nobody.
+fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]) * SCALE[0]).hypot((a[1] - b[1]) * SCALE[1])
+}
+
+fn update(track: &mut Option<Track>, next: [f32; 2], now: Instant) {
+    if !next.iter().all(|v| (0.0..=1.0).contains(v)) {
+        *track = None;
+        return;
+    }
+    let Some(t) = track.as_mut().filter(|t| now.duration_since(t.last) < OLD) else {
+        *track = Some(Track {
+            point: next,
+            last: now,
+            jump: None,
+            pan: [0.; 2],
+        });
+        return;
+    };
+    let d = distance(t.point, next);
+    // Ignore a single wild projection. A camera cut or a fast pan
+    // is confirmed by the next frame in the same direction.
+    let delta = [next[0] - t.point[0], next[1] - t.point[1]];
+    let continuing = distance(delta, t.pan) < d * 0.65;
+    if d > 18. && !continuing {
+        let confirmed = t
+            .jump
+            .is_some_and(|p| distance(next, p) < d.max(distance(p, t.point)));
+        if confirmed {
+            let p = t.jump.unwrap_or(t.point);
+            t.pan = [next[0] - p[0], next[1] - p[1]];
+            t.point = next;
+            t.last = now;
+            t.jump = None;
+        } else {
+            t.jump = Some(next);
+        }
+        return;
+    }
+    t.jump = None;
+    t.pan = delta;
+    let dt = now.duration_since(t.last).as_secs_f32();
+    t.last = now;
+    // Rest within a small radius, ease small movements and follow pans
+    // immediately. The lag is capped at three reference pixels.
+    if d <= 1.5 {
+        return;
+    }
+    let tau = 0.045 / (1. + (d / 6.).powi(2));
+    let fraction = (1. - (-dt / tau).exp()).max(1. - 3. / d);
+    for (v, target) in t.point.iter_mut().zip(next) {
+        *v += (target - *v) * fraction;
+    }
+}
+
+pub fn head_at(spot: Option<[f32; 2]>) {
+    let mut track = locked(&SPOT);
+    match spot {
+        Some(point) => update(&mut track, point, Instant::now()),
+        None => *track = None,
+    }
+}
+
 pub fn head() -> Option<[f32; 2]> {
-    const OLD: std::time::Duration = std::time::Duration::from_millis(250);
-    let spot = *locked(&SPOT);
-    spot.filter(|s| s.1.elapsed() < OLD).map(|s| s.0)
+    locked(&SPOT)
+        .as_ref()
+        .filter(|t| t.last.elapsed() < OLD)
+        .map(|t| t.point)
 }

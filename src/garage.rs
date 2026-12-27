@@ -41,8 +41,27 @@ const TURNS: Duration = Duration::from_millis(700);
 const STOPS: Duration = Duration::from_millis(500);
 /// Longer than this nobody needs.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Getting into a car of the street takes no longer than this.
-const HANGS: Duration = Duration::from_secs(4);
+/// Getting into a car of the street takes no longer than this, with the way to
+/// the door and somebody to drag out. Then the game is asked once more, and
+/// after `GIVES_UP` it is let be: nobody is put on the seat.
+const HANGS: Duration = Duration::from_secs(12);
+const GIVES_UP: Duration = Duration::from_secs(20);
+/// They sit over there for so long already, or their car is this far from their
+/// body: no time to get in any more.
+const SITS: Duration = Duration::from_millis(2500);
+/// The same while their body is still on the way.
+const FINISHES: Duration = Duration::from_secs(8);
+/// Nothing ends it while somebody is being dragged out, but this.
+const LONGEST: Duration = Duration::from_secs(30);
+/// They have been on foot here for so long: we saw them get in.
+const ON_FOOT: Duration = Duration::from_secs(1);
+/// So long their body is let be until it tries again.
+const RESTS: Duration = Duration::from_secs(3);
+/// How often the friend's body is asked to get in.
+const TRIES: u8 = 3;
+const DRIVES_OFF: f32 = 6.0;
+/// The game did not begin: it is asked once more.
+const ONCE_MORE: Duration = Duration::from_millis(600);
 /// In place of a seat: they do not get in after all.
 pub const NOT: i8 = -2;
 
@@ -53,6 +72,9 @@ struct Getting {
     seat: i8,
     since: Instant,
     begun: bool,
+    /// How often it was asked, and since when they sit in their own game.
+    tries: u8,
+    sat: Option<Instant>,
     /// Since when the game does nothing about it.
     idle: Option<Instant>,
 }
@@ -73,25 +95,85 @@ impl Getting {
             seat,
             since: now,
             begun: false,
+            tries: 1,
+            sat: None,
             idle: None,
         }
     }
 
-    fn step(&mut self, entering: bool, now: Instant) -> How {
-        if entering {
+    /// Asked once more, from the beginning.
+    fn once_more(&mut self, now: Instant) {
+        (self.since, self.begun, self.idle) = (now, false, None);
+        self.tries += 1;
+    }
+
+    /// Their body has no time left to get in by itself.
+    fn too_late(&self, entering: bool, drags: bool, away: f32, now: Instant) -> bool {
+        self.sat.is_some_and(|sat| {
+            let most = match (entering, drags) {
+                (_, true) => LONGEST,
+                (true, _) => FINISHES,
+                _ => SITS,
+            };
+            now - sat >= most || away > DRIVES_OFF
+        })
+    }
+
+    /// `drags`: somebody is being dragged out right now.
+    fn step(&mut self, entering: bool, drags: bool, now: Instant) -> How {
+        if entering || drags {
             self.begun = true;
             self.idle = None;
         }
         let long = now - self.since;
-        if long >= PATIENCE || !self.begun && long >= BEGINS {
+        let most = if drags { LONGEST } else { PATIENCE };
+        if long >= most || !self.begun && long >= BEGINS {
             return How::Failed;
         }
-        let idle = !entering && now - *self.idle.get_or_insert(now) >= STOPS;
+        let idle = !entering && !drags && now - *self.idle.get_or_insert(now) >= STOPS;
         if self.begun && idle {
             How::Stopped
         } else {
             How::Goes
         }
+    }
+}
+
+/// How the friend came to the seat they have, which says how their body gets
+/// there.
+#[derive(Default)]
+struct Entry {
+    seat: Option<Seat>,
+    body: u32,
+    /// Since when they are on foot here.
+    foot: Option<Instant>,
+    /// They sat there before we saw them, or their body did and lost the seat:
+    /// it is put there. Otherwise it only ever gets in by itself.
+    put: bool,
+    /// When their body may try once more.
+    next: Option<Instant>,
+}
+
+impl Entry {
+    /// `body`: which one shows them here, if one does.
+    fn step(&mut self, seat: Option<Seat>, body: Option<u32>, now: Instant) {
+        let other = body.is_some_and(|b| b != self.body);
+        if seat.is_none() {
+            self.put = false;
+            self.next = None;
+            if body.is_none() || other {
+                self.foot = None;
+            }
+            if body.is_some() {
+                self.foot.get_or_insert(now);
+            }
+        } else if self.seat != seat || other || body.is_none() {
+            let walked = self.foot.take().is_some_and(|t| now - t >= ON_FOOT);
+            self.put = !(self.seat.is_none() && walked && !other && body.is_some());
+            self.next = None;
+        }
+        self.seat = seat;
+        self.body = body.unwrap_or(0);
     }
 }
 
@@ -113,6 +195,33 @@ impl Pace {
             _ => *self = Pace(Some((id, place, now)), 0.0),
         }
         self.1
+    }
+}
+
+/// The friend's body gets in: whoever of the street has that seat is dragged
+/// out of it, but never one of the players.
+///
+/// # Safety
+/// In place of the game's scripts step, with what this frame has.
+unsafe fn body_enters(
+    host: bool,
+    me: Option<Someone>,
+    body: Someone,
+    vehicle: *const u8,
+    car: Handle,
+    seat: i8,
+    street: &mut Street,
+) -> Work {
+    let riders = unsafe { street.riders(host, vehicle) };
+    let on = |r: &*const u8, s: i8| unsafe { hook::seat_of(*r) } == i32::from(s);
+    let ours = me.is_some_and(|m| unsafe {
+        hook::vehicle_of(m.id) == vehicle && hook::seat_of(m.person) == i32::from(WHEEL)
+    });
+    let taken = riders.iter().any(|r| *r != body.person && on(r, seat));
+    if seat != WHEEL && taken && !ours {
+        Work::Drag(body.handle, car, seat)
+    } else {
+        Work::Enter(body.handle, car, seat)
     }
 }
 
@@ -189,6 +298,10 @@ pub enum Work {
     Sit(Handle, Handle, i8),
     /// Walks to the door and gets in.
     Enter(Handle, Handle, i8),
+    /// The same, and whoever has the seat is dragged out, on any seat.
+    Drag(Handle, Handle, i8),
+    /// Stops trying to.
+    LetBe(Handle),
     /// As damaged as it was.
     Hurt(Handle, Hurt),
     Delete(Handle),
@@ -210,13 +323,15 @@ impl Work {
                 Work::Through(one, other) => hook::pass_through(one, other),
                 Work::Pulled(car) => solid::pulled(car),
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
-                Work::Enter(who, car, seat) => hook::get_in(who, car, seat),
+                Work::Enter(who, car, seat) => hook::get_in(who, car, seat, seat == WHEEL),
+                Work::Drag(who, car, seat) => hook::get_in(who, car, seat, true),
+                Work::LetBe(who) => hook::let_be(who),
                 Work::Hurt(car, to) => {
                     if let Some(now) = hook::car_hurt(car) {
                         hook::set_car_hurt(car, &now, &to);
                     }
                 }
-                Work::Delete(car) => hook::delete_car(car),
+                Work::Delete(car) => crate::with_street(|s| s.retire_car(car)),
             }
         }
     }
@@ -256,7 +371,18 @@ pub struct Garage {
     wheel: Option<(u32, Instant, bool)>,
     /// The car of the street we are getting into, since when, and when that was
     /// last seen.
-    jack: Option<(u32, Instant, Instant)>,
+    jack: Option<(u32, Instant, Instant, i8)>,
+    /// What the friend's car has on its hook in their game, and what hangs on
+    /// it here through us, with how often that was tried.
+    pub their_hook: Option<(u32, u32, Instant)>,
+    hooked: Option<(u32, u32)>,
+    hook_tries: u32,
+    hook_asked: Option<Instant>,
+    /// When ours was last told.
+    hook_told: Option<Instant>,
+    /// How far that one got: asked, asked once more, let be.
+    jack_tries: u8,
+    entry: Entry,
     /// Take the friend's car, asked for by the player.
     pub take: bool,
     /// The one we take, until the friend is out of it.
@@ -582,38 +708,53 @@ impl Garage {
                 if v.is_null() {
                     return None;
                 }
-                let id = street.id_of(false, v)?;
-                let wheel =
-                    hook::seat_ahead(m.handle) == i32::from(WHEEL) || hook::jacking(m.handle);
+                let id = street.id_of(false, v).or_else(|| self.id_of(v))?;
+                let ahead = i8::try_from(hook::seat_ahead(m.handle)).unwrap_or(WHEEL);
+                let seat = if hook::jacking(m.handle) || !(0..16).contains(&ahead) {
+                    WHEEL
+                } else {
+                    ahead
+                };
                 let place = |at| place_of(&hook::matrix(at));
-                (wheel
-                    && their_seat != Some((id, WHEEL))
-                    && apart(place(m.person), place(v)) < WALKS)
-                    .then_some((id, v, m.handle))
+                (their_seat != Some((id, WHEEL)) && apart(place(m.person), place(v)) < WALKS)
+                    .then_some((id, v, m.handle, seat))
             });
         let now = Instant::now();
-        if let Some((id, v, who)) = target {
-            if self.jack.is_none_or(|j| j.0 != id) {
-                self.jack = Some((id, now, now));
-                out.getting = Some((id, WHEEL));
-                out.news.push(format!("getting into {id:x} of the street"));
+        if let Some((id, v, who, seat)) = target {
+            if self.jack.is_none_or(|j| j.0 != id || j.3 != seat) {
+                self.jack = Some((id, now, now, seat));
+                self.jack_tries = 1;
+                out.getting = Some((id, seat));
+                out.news
+                    .push(format!("getting into {id:x} of the street, seat {seat}"));
             }
-            street.reserved = Some(id);
-            if let Some((_, since, seen)) = &mut self.jack {
+            street.reserved = (seat == WHEEL).then_some(id);
+            if let Some((_, since, seen, _)) = &mut self.jack {
                 *seen = now;
-                if now - *since >= HANGS && again(&mut self.moved_me) {
-                    let riders = unsafe { street.riders(false, v) };
-                    let drives = |r: &*const u8| unsafe { hook::seat_of(*r) } == i32::from(WHEEL);
+                let long = now - *since;
+                // Never put on the seat: that would skip the way in, and the
+                // driver would be gone without being dragged out.
+                if self.jack_tries == 1 && long >= HANGS && !unsafe { hook::jacking(who) } {
+                    self.jack_tries = 2;
                     out.work
-                        .extend(riders.into_iter().filter(drives).map(Work::GetOut));
-                    out.work
-                        .push(Work::Sit(who, unsafe { hook::handle(v) }, WHEEL));
-                    out.news.push(format!("put at the wheel of {id:x}"));
+                        .push(Work::Enter(who, unsafe { hook::handle(v) }, seat));
+                    out.getting = Some((id, seat));
+                    out.news.push(format!(
+                        "steal: it hangs, seat {seat} of {id:x}, asked once more"
+                    ));
+                } else if self.jack_tries < 3
+                    && (long >= LONGEST || long >= GIVES_UP && !unsafe { hook::jacking(who) })
+                {
+                    self.jack_tries = 3;
+                    out.work.push(Work::LetBe(who));
+                    out.news.push(format!(
+                        "steal: NOT DONE: it hung, seat {seat} of {id:x}, let be"
+                    ));
                 }
             }
-        } else if let Some((id, since, seen)) = self.jack {
+        } else if let Some((id, since, seen, seat)) = self.jack {
             let long = (now - since).as_secs_f32();
-            if out.seat == Some((id, WHEEL)) {
+            if out.seat == Some((id, seat)) {
                 out.news
                     .push(format!("{id:x} of the street is ours after {long:.1} s"));
                 (self.jack, street.reserved) = (None, None);
@@ -659,6 +800,9 @@ impl Garage {
             None => unsafe { street.find(host, id) }.map(|(h, v)| (v, h, seat)),
         });
         let shown = friend.is_some_and(|f| near(f.place, sight));
+        let pace = theirs.map_or(0.0, |c| self.pace.step(c.id, c.place, Instant::now()));
+        self.entry
+            .step(their_seat, body.filter(|_| shown).map(|b| b.id), now);
         unsafe {
             self.their_way(
                 host,
@@ -684,7 +828,37 @@ impl Garage {
                 Some((vehicle, car, seat)) => {
                     out.seated = true;
                     let taken = mine == Some((vehicle, seat));
-                    if sits != Some((vehicle, seat)) && !taken && again(&mut self.moved_seat) {
+                    let place = |at| place_of(&unsafe { hook::matrix(at) });
+                    let away = apart(place(body.person), place(vehicle));
+                    let gone = away > DRIVES_OFF || pace >= SLOW;
+                    if sits == Some((vehicle, seat)) {
+                        // From here on it only goes back to where it was.
+                        self.entry.put = true;
+                    } else if !taken && !inside && !self.entry.put && !gone {
+                        // We saw them on foot: their body gets in by itself or
+                        // stays beside the car. Nobody is put out for it.
+                        out.led = true;
+                        if let Some((id, _)) = their_seat
+                            && self.entry.next.is_none_or(|t| now >= t)
+                        {
+                            self.entry.next = Some(now + RESTS);
+                            let mut going = Getting::new(id, seat, now);
+                            going.sat = Some(now);
+                            self.their_getting = Some(going);
+                            out.work.push(unsafe {
+                                body_enters(host, me, body, vehicle, car, seat, street)
+                            });
+                            out.news.push(format!(
+                                "steal: the friend sits on seat {seat} of {id:x}, their body gets in"
+                            ));
+                        }
+                    } else if !taken && again(&mut self.moved_seat) {
+                        if !self.entry.put {
+                            out.news.push(format!(
+                                "steal: NOT DONE: put on seat {seat}, the car goes already, \
+                                 {away:.1} m away, {pace:.1} m/s"
+                            ));
+                        }
                         // Whoever of the street has the seat loses it.
                         let riders = unsafe { street.riders(host, vehicle) };
                         out.work.extend(
@@ -728,7 +902,6 @@ impl Garage {
         } else {
             self.press = Press::default();
         }
-        let pace = theirs.map_or(0.0, |c| self.pace.step(c.id, c.place, Instant::now()));
         let walks = |vehicle: *const u8| {
             let there = place_of(&unsafe { hook::matrix(vehicle) });
             pace < SLOW && near(there, WALKS)
@@ -822,6 +995,7 @@ impl Garage {
             (id != truck).then_some((id, towed))
         });
         let now = towed.map(|t| t.0);
+        unsafe { self.hooks(host, tows, now, street, &mut out) };
         if self.tows != now {
             let what = |id: u32| match theirs.is_some_and(|c| c.id == id) {
                 true => format!("the friend's car {id:x}"),
@@ -982,6 +1156,80 @@ impl Garage {
         out
     }
 
+    /// What hangs on a hook in one game hangs on it in the other: with only
+    /// the places of both told, the hook dangled beside the car.
+    unsafe fn hooks(
+        &mut self,
+        host: bool,
+        ours: Option<(u32, Handle, *const u8)>,
+        tows: Option<u32>,
+        street: &mut Street,
+        out: &mut Shared,
+    ) {
+        const TELLS: Duration = Duration::from_secs(2);
+        const SILENT: Duration = Duration::from_secs(6);
+        const TRIES: u32 = 8;
+        let now = Instant::now();
+        if let Some((truck, _, vehicle)) = ours
+            && (self.tows != tows
+                || tows.is_some() && self.hook_told.is_none_or(|t| now - t >= TELLS))
+            && unsafe { hook::has_hook(vehicle) }
+            && let Some(link) = crate::LINK.get()
+        {
+            self.hook_told = Some(now);
+            link.tell(&crate::fight::Event::Hook(truck, tows.unwrap_or(0)));
+        }
+        self.their_hook.take_if(|t| now - t.2 >= SILENT);
+        let wanted = self
+            .their_hook
+            .filter(|t| t.1 != 0 && ours.is_none_or(|o| o.0 != t.0))
+            .map(|t| (t.0, t.1));
+        if let Some((truck, car)) = self.hooked.filter(|h| wanted != Some(*h)) {
+            self.hooked = None;
+            if let Some((vehicle, _)) = unsafe { self.car_of(host, truck, street) } {
+                unsafe { hook::hook_off(vehicle) };
+            }
+            out.news
+                .push(format!("hook: {car:x} is off the friend's {truck:x} here"));
+        }
+        let Some((truck, car)) = wanted else {
+            self.hook_tries = 0;
+            return;
+        };
+        let both = unsafe {
+            self.car_of(host, truck, street)
+                .zip(self.car_of(host, car, street))
+        };
+        let Some(((vehicle, handle), (other, _))) = both else {
+            return;
+        };
+        if unsafe { hook::towed(handle) } == other {
+            self.hooked = Some((truck, car));
+            return;
+        }
+        let place = |at| place_of(&unsafe { hook::matrix(at) });
+        if self.hook_tries >= TRIES
+            || apart(place(vehicle), place(other)) > TOWS
+            || !unsafe { hook::has_hook(vehicle) }
+            || !again(&mut self.hook_asked)
+        {
+            return;
+        }
+        self.hook_tries += 1;
+        let answer = unsafe { hook::hook_on(vehicle, other) };
+        if answer == 0 {
+            self.hooked = Some((truck, car));
+        }
+        out.news.push(match answer {
+            0 => format!("hook: {car:x} hangs on the friend's {truck:x} here too"),
+            why => format!(
+                "hook: NOT DONE: {car:x} does not go on the friend's {truck:x}, reason {why:x}, \
+                 try {}",
+                self.hook_tries
+            ),
+        });
+    }
+
     /// What the friend has on the hook, in this game: ours to put there.
     unsafe fn hangs(
         &self,
@@ -1065,7 +1313,7 @@ impl Garage {
         }
         let entering = unsafe { hook::entering(me.handle) } == vehicle;
         let now = Instant::now();
-        let how = going.step(entering, now);
+        let how = going.step(entering, unsafe { hook::jacking(me.handle) }, now);
         // Whoever only rides along never takes the car: the game may go for
         // the driver all the same, or give up at the door.
         let drags = going.seat != WHEEL
@@ -1123,7 +1371,14 @@ impl Garage {
             let car = unsafe { self.car_of(host, id, street) };
             if let (Some(body), Some((_, car)), WHEEL..) = (body, car, seat) {
                 self.their_getting = Some(Getting::new(id, seat, now));
-                out.work.push(Work::Enter(body.handle, car, seat));
+                if sits.is_none_or(|s| s.1 != seat) {
+                    let vehicle = unsafe { self.car_of(host, id, street) }.map(|c| c.0);
+                    if let Some(vehicle) = vehicle {
+                        out.work.push(unsafe {
+                            body_enters(host, me, body, vehicle, car, seat, street)
+                        });
+                    }
+                }
                 out.news.push(format!("the friend gets in, seat {seat}"));
             }
         }
@@ -1131,15 +1386,63 @@ impl Garage {
             return;
         };
         let car = unsafe { self.car_of(host, going.id, street) };
-        let (Some(body), Some((vehicle, _))) = (body, car) else {
+        let (Some(body), Some((vehicle, handle))) = (body, car) else {
             return;
         };
         let there = their_seat == Some((going.id, going.seat));
         let here = sits == Some((vehicle, going.seat));
         let entering = unsafe { hook::entering(body.handle) } == vehicle;
         // In their game they may take a little longer than here.
-        let on = here || going.step(entering, now) == How::Goes;
-        if !(there && here) && on && now - going.since < PATIENCE {
+        let asked = now - going.since;
+        if there {
+            going.sat.get_or_insert(now);
+        }
+        // In another one by now.
+        let elsewhere = their_seat.is_some_and(|s| s.0 != going.id);
+        let place = |at| place_of(&unsafe { hook::matrix(at) });
+        let away = apart(place(body.person), place(vehicle));
+        let drags = unsafe { hook::jacking(body.handle) };
+        let late = !here && (elsewhere || going.too_late(entering, drags, away, now));
+        let mut on = !late && (here || going.step(entering, drags, now) == How::Goes);
+        let slow = going.tries == 1 && !entering && !going.begun && asked >= ONCE_MORE;
+        if !late && !here && (slow || !on) && going.tries < TRIES {
+            going.once_more(now);
+            on = true;
+            out.work
+                .push(unsafe { body_enters(host, me, body, vehicle, handle, going.seat, street) });
+        }
+        // Only wants a free seat, and goes for us at the wheel instead.
+        let ours = unsafe { hook::vehicle_of(me.map_or(0, |m| m.id)) } == vehicle
+            && me.is_some_and(|m| unsafe { hook::seat_of(m.person) } == i32::from(WHEEL));
+        if drags && ours && going.seat != WHEEL && !here {
+            on = false;
+            self.entry.put = there;
+            out.work.push(Work::LetBe(body.handle));
+            out.news
+                .push("steal: the friend's body went for our seat, stopped".into());
+        }
+        let long = asked.as_secs_f32();
+        if there && here {
+            out.news.push(format!(
+                "steal: the friend got in by themselves, seat {}, {long:.1} s",
+                going.seat
+            ));
+        } else if !on {
+            out.news.push(format!(
+                "steal: NOT DONE: the friend's body did not get in by itself, seat {}: begun {}, \
+                 sits over there {there}, too late {late}, {away:.1} m from the car, try {}, \
+                 {long:.1} s",
+                going.seat, going.begun, going.tries
+            ));
+        }
+        let lasts = drags || now - going.since < PATIENCE;
+        if there && !here && !self.entry.put {
+            // Did not work this time: it is tried again, or the car goes.
+            // Never put there in the same step.
+            (out.led, out.seated) = (away <= DRIVES_OFF, true);
+            self.entry.next = Some(now + RESTS);
+        }
+        if !(there && here) && on && lasts {
             (out.led, out.seated) = (true, true);
             self.their_getting = Some(going);
         } else if let Some(me) = me
@@ -1209,25 +1512,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn time_to_drag_somebody_out() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut going = Getting::new(7, WHEEL, start);
+        // They do not sit there themselves yet.
+        assert!(!going.too_late(false, false, 50.0, at(9000)));
+        going.sat = Some(start);
+        // The body is still at it, and has given up.
+        assert!(!going.too_late(true, false, 2.0, at(5000)));
+        assert!(going.too_late(false, false, 2.0, at(5000)));
+        assert!(going.too_late(true, false, 2.0, at(8000)));
+        // Somebody is being dragged out: that is never cut short.
+        assert!(!going.too_late(true, true, 2.0, at(20_000)));
+        assert!(going.too_late(true, true, 2.0, at(30_000)));
+        // The car is gone.
+        assert!(going.too_late(true, false, 7.0, at(100)));
+        assert_eq!(going.step(false, false, at(1500)), How::Failed);
+        going.once_more(at(1500));
+        assert_eq!(going.step(false, false, at(1600)), How::Goes);
+        assert_eq!(going.tries, 2);
+    }
+
+    #[test]
+    fn seen_getting_in_or_there_already() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let seat = Some((7, 0));
+        // They walk about here, then sit: their body gets in by itself.
+        let mut seen = Entry::default();
+        seen.step(None, Some(5), at(0));
+        seen.step(None, Some(5), at(1500));
+        seen.step(seat, Some(5), at(1600));
+        assert!(!seen.put);
+        seen.step(seat, Some(5), at(9000));
+        assert!(!seen.put);
+        // Another body, another seat, or out of sight: put there.
+        seen.step(seat, Some(6), at(9100));
+        assert!(seen.put);
+        // They sat there from the start.
+        let mut late = Entry::default();
+        late.step(seat, Some(5), at(0));
+        assert!(late.put);
+        // Out and in again.
+        late.step(None, Some(5), at(100));
+        late.step(None, Some(5), at(2000));
+        late.step(seat, Some(5), at(2100));
+        assert!(!late.put);
+        late.step(seat, None, at(2200));
+        assert!(late.put);
+    }
+
+    #[test]
     fn getting_in() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         // The game never starts.
         let mut refused = Getting::new(7, 0, start);
-        assert_eq!(refused.step(false, at(1400)), How::Goes);
-        assert_eq!(refused.step(false, at(1500)), How::Failed);
+        assert_eq!(refused.step(false, false, at(1400)), How::Goes);
+        assert_eq!(refused.step(false, false, at(1500)), How::Failed);
         // Starts, has a short gap, and is let be.
         let mut stopped = Getting::new(7, 0, start);
-        assert_eq!(stopped.step(false, at(10)), How::Goes);
-        assert_eq!(stopped.step(true, at(100)), How::Goes);
-        assert_eq!(stopped.step(false, at(3000)), How::Goes);
-        assert_eq!(stopped.step(true, at(3400)), How::Goes);
-        assert_eq!(stopped.step(false, at(3500)), How::Goes);
-        assert_eq!(stopped.step(false, at(4000)), How::Stopped);
+        assert_eq!(stopped.step(false, false, at(10)), How::Goes);
+        assert_eq!(stopped.step(true, false, at(100)), How::Goes);
+        assert_eq!(stopped.step(false, false, at(3000)), How::Goes);
+        assert_eq!(stopped.step(true, false, at(3400)), How::Goes);
+        assert_eq!(stopped.step(false, false, at(3500)), How::Goes);
+        assert_eq!(stopped.step(false, false, at(4000)), How::Stopped);
         // Never ends.
         let mut stuck = Getting::new(7, WHEEL, start);
-        assert_eq!(stuck.step(true, at(9900)), How::Goes);
-        assert_eq!(stuck.step(true, at(10_000)), How::Failed);
+        assert_eq!(stuck.step(true, false, at(9900)), How::Goes);
+        assert_eq!(stuck.step(true, false, at(10_000)), How::Failed);
     }
 
     #[test]

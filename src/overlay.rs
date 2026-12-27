@@ -489,8 +489,8 @@ impl Overlay {
                 TALK => [edge, (inner.bottom * 66 / 100 - high).max(edge)],
                 THE_BARS => BARS_AT.map(px),
                 THE_NAME => [
-                    (self.spot[0] * picture[0] as f32) as i32 - wide / 2,
-                    (self.spot[1] * picture[1] as f32) as i32 - high,
+                    (self.spot[0] * picture[0] as f32).round() as i32 - wide / 2,
+                    (self.spot[1] * picture[1] as f32).round() as i32 - high,
                 ],
                 _ => [edge; 2],
             };

@@ -5587,7 +5587,8 @@ fn the_friend_goes_along() {
             ]
         );
         // What a scene shows, and the things that are in it.
-        let filmed = || unsafe { hook::filmed([Some([who, 1]), None]) };
+        let filmed =
+            || unsafe { hook::filmed([Some([who, 1]), None], false, (false, false, None)) };
         assert_eq!(filmed(), None, "in no scene");
         ACTORS.lock().unwrap().push(who);
         assert_eq!(filmed(), Some(([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], 45.0)));

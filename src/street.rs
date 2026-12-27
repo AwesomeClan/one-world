@@ -68,6 +68,8 @@ const TOLD_ON: Duration = Duration::from_millis(3500);
 /// in the host's game, is put there.
 const LIES: Duration = Duration::from_millis(2000);
 const ASTRAY: f32 = 1.5;
+/// Whoever is dragged out of a car here is left to it for so long after.
+const PULLED: Duration = Duration::from_millis(1200);
 /// Before somebody who would not die is asked once more.
 const DIES: Duration = Duration::from_millis(1000);
 const TRIES: u8 = 3;
@@ -198,6 +200,8 @@ struct PersonCopy {
     /// When the fire on them was looked at last.
     fire: Option<Instant>,
     asked_seat: Option<Instant>,
+    /// When we were last seen dragging them out of a car.
+    pulled: Option<Instant>,
     wears: Option<Arc<Clothes>>,
 }
 
@@ -252,6 +256,9 @@ pub struct Street {
     /// People and animals around the players, and how many of each were told
     /// about last.
     around: [[usize; 2]; 2],
+    /// Who of them that was. They keep their place unless others are clearly
+    /// nearer: each change is somebody deleted and somebody made over there.
+    chosen: HashSet<u32>,
     /// How often somebody's clothes could not be read.
     unread: u32,
     looks: Looks,
@@ -265,7 +272,12 @@ pub struct Street {
     /// The host's side: bodies that the guest carries.
     borne: HashMap<u32, Option<Put>>,
     /// Who was not to be had when it was looked last.
-    refused_people: HashMap<u32, Instant>,
+    refused_people: HashMap<u32, (Instant, &'static str)>,
+    /// Whom our player holds, and whom the friend's.
+    grip: crate::grips::Grip,
+    their_grip: crate::grips::Theirs,
+    /// The living one our player carries, for the log.
+    bears: Option<u32>,
     /// How often somebody stayed since the last line in the log, and why.
     stayed: BTreeMap<&'static str, u32>,
     /// The guest's: who died since the last time.
@@ -289,12 +301,17 @@ pub struct Street {
     /// People of this game alone that the sweep has to leave, and how often it
     /// was tried to get rid of them.
     alone: HashMap<u32, u8>,
+    meet: meet::Meet,
     /// People and cars of this game that went away.
     pub removed: u32,
 }
 
 // SAFETY: the pointers are looked up again in every frame, and used only there.
 unsafe impl Send for Street {}
+
+#[path = "street_meet.rs"]
+mod meet;
+pub use meet::Bring;
 
 /// Who is to be shown in which pose, by the number of their body here.
 pub type Poses = Vec<(u32, Option<Arc<Joints>>)>;
@@ -419,6 +436,70 @@ fn again(since: &mut Option<Instant>) -> bool {
 }
 
 impl PersonCopy {
+    fn new(id: u32, handle: Handle, person: *const u8, model: u64) -> PersonCopy {
+        PersonCopy {
+            id,
+            handle,
+            person,
+            own: unsafe { part_number(person) },
+            model,
+            ready: false,
+            available: false,
+            ours: None,
+            fell: false,
+            borne: false,
+            dies: None,
+            lives_on: 0,
+            rest: None,
+            called: None,
+            said: 0,
+            put: None,
+            dead: false,
+            fire: None,
+            asked_seat: None,
+            pulled: None,
+            wears: None,
+        }
+    }
+
+    /// We take the car they drive: the game drags them out, and nothing of the
+    /// host's may hold them in the seat or in its pose meanwhile.
+    unsafe fn is_pulled(&mut self, taken: Option<*const u8>) -> bool {
+        unsafe {
+            let inside = hook::vehicle_of(self.own);
+            let drives = taken.is_some_and(|t| t == inside)
+                && self::seat(self.person) == Some(crate::car::WHEEL);
+            let now = drives
+                || (!inside.is_null() || self.pulled.is_some()) && hook::being_jacked(self.handle);
+            if now {
+                if self.pulled.replace(Instant::now()).is_none() {
+                    hook::protect(self.handle, false);
+                    crate::say(&format!("steal: {:x} may be dragged out", self.id));
+                }
+                self.put = None;
+                return true;
+            }
+            let Some(last) = self.pulled else {
+                return false;
+            };
+            if last.elapsed() < PULLED {
+                return true;
+            }
+            self.pulled = None;
+            self.ready = false;
+            let where_now = if inside.is_null() {
+                "out"
+            } else {
+                "still inside"
+            };
+            crate::say(&format!(
+                "steal: {:x} is {where_now}, as in the host's game again",
+                self.id
+            ));
+            false
+        }
+    }
+
     /// They died in the host's game: here too, so that their body can be picked
     /// up and searched.
     unsafe fn die(&mut self) {
@@ -514,6 +595,7 @@ impl Street {
         self.cars.is_empty()
             && self.people.is_empty()
             && self.ordered.is_empty()
+            && self.meet.is_empty()
             && !hook::streets_calm()
     }
 
@@ -737,7 +819,14 @@ impl Street {
             all.into_iter().partition(|p| unsafe { self.is_human(p.2) });
         let told = places(some.len(), animals.len());
         self.around = [[some.len(), animals.len()], told];
+        const KEEPS: f32 = 0.7;
+        let rank = |p: &(f32, u32, *const u8)| match self.chosen.contains(&p.1) {
+            true => p.0 * KEEPS,
+            false => p.0,
+        };
+        some.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
         some.truncate(told[0]);
+        self.chosen = some.iter().map(|p| p.1).collect();
         some.extend(animals.into_iter().take(told[1]));
         some.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (away, id, person) in some {
@@ -849,8 +938,11 @@ impl Street {
                     !self.left_out.contains(&p.id) || self.people.iter().any(here)
                 })
                 .collect();
+            self.meet(&cars, &people, scene);
             self.arrivals(&cars, &people);
             self.remove(&cars, &people, scene);
+            let players = [scene.me, scene.body].map(|p| p.map_or(std::ptr::null(), |p| p.person));
+            self.clear(&players);
             hook::calm_streets(scene.live);
             if scene.live {
                 hook::empty_streets();
@@ -871,7 +963,7 @@ impl Street {
             let bodies = self
                 .people
                 .iter()
-                .filter(|p| p.ours.is_none() && (!p.fell || p.borne))
+                .filter(|p| p.ours.is_none() && (!p.fell || p.borne) && p.pulled.is_none())
                 .map(|p| {
                     let shown = people.iter().find(|s| s.id == p.id);
                     (p.own, shown.and_then(|s| s.joints.clone()))
@@ -903,7 +995,7 @@ impl Street {
                         });
                     }
                 }
-                _ => unsafe { hook::delete_car(handle) },
+                _ => unsafe { self.meet.retire(handle, true) },
             }
         }
         for (number, handle) in hook::made_street_people() {
@@ -916,31 +1008,11 @@ impl Street {
                 Some(o) if !self.people.iter().any(|p| p.id == o.id) => {
                     let person = unsafe { hook::person(handle) };
                     if !person.is_null() {
-                        self.people.push(PersonCopy {
-                            id: o.id,
-                            handle,
-                            person,
-                            own: unsafe { part_number(person) },
-                            model: o.model,
-                            ready: false,
-                            available: false,
-                            ours: None,
-                            fell: false,
-                            borne: false,
-                            dies: None,
-                            lives_on: 0,
-                            rest: None,
-                            called: None,
-                            said: 0,
-                            put: None,
-                            dead: false,
-                            fire: None,
-                            asked_seat: None,
-                            wears: None,
-                        });
+                        self.people
+                            .push(PersonCopy::new(o.id, handle, person, o.model));
                     }
                 }
-                _ => unsafe { hook::delete_person(handle) },
+                _ => unsafe { self.meet.retire(handle, false) },
             }
         }
     }
@@ -960,7 +1032,7 @@ impl Street {
                     "street: person {:x} of model {:x} goes away",
                     p.id, p.model
                 ));
-                unsafe { hook::delete_person(p.handle) };
+                unsafe { self.meet.retire(p.handle, false) };
             }
             stays
         });
@@ -975,7 +1047,7 @@ impl Street {
                     "street: car {:x} of model {:x} goes away",
                     c.id, c.model
                 ));
-                unsafe { hook::delete_car(c.handle) };
+                unsafe { self.meet.retire(c.handle, true) };
             }
             stays
         });
@@ -1140,6 +1212,7 @@ impl Street {
         let friend = scene
             .body
             .map(|b| place_of(&unsafe { hook::matrix(b.person) }));
+        let taken = self.reserved.and_then(car).map(|c| c.2);
         for copy in &mut self.people {
             let Some(to) = people.iter().find(|p| p.id == copy.id) else {
                 continue;
@@ -1158,6 +1231,9 @@ impl Street {
                 copy.ours = None;
                 copy.fell = true;
                 self.fallen.push(copy.id);
+                continue;
+            }
+            if unsafe { copy.is_pulled(taken) } {
                 continue;
             }
             let apart = scene
@@ -1435,7 +1511,8 @@ impl Street {
 
     /// The guest's game has somebody, or carries a body.
     pub fn lends(&self) -> bool {
-        !self.lent.is_empty() || !self.borne.is_empty()
+        let meets = crate::is_host() && !self.meet.is_done();
+        !self.lent.is_empty() || !self.borne.is_empty() || meets
     }
 
     /// Whose body our own player carries, looked at in every frame.
@@ -1444,9 +1521,23 @@ impl Street {
     /// See `refresh`.
     pub unsafe fn note_hands(&mut self, host: bool, me: Option<Handle>) {
         self.hands.retain(|_, seen| seen.elapsed() < TOLD_ON);
+        unsafe { self.note_grip(host, me) };
         let Some(me) = me else { return };
         unsafe {
             let body = hook::person(hook::carried(me));
+            let lives = if body.is_null() || hook::dead(body) {
+                None
+            } else {
+                self.whose(host, body)
+            };
+            if self.bears != lives.map(|l| l.0) {
+                self.bears = lives.map(|l| l.0);
+                crate::say(&match lives {
+                    Some((id, true, _)) => format!("carry: we carry {id} alive, of our game"),
+                    Some((id, ..)) => format!("carry: we carry {id} alive, of the friend's game"),
+                    None => "carry: nobody alive any more".to_owned(),
+                });
+            }
             if body.is_null() || !hook::dead(body) || hook::is_player(part_number(body)) {
                 return;
             }
@@ -1462,6 +1553,41 @@ impl Street {
                 crate::say(&format!("street: we carry the body of {id}"));
             }
         }
+    }
+
+    /// Whom our own player holds: told to the host, whose game leaves them to
+    /// us for so long.
+    unsafe fn note_grip(&mut self, host: bool, me: Option<Handle>) {
+        let held = me.and_then(|me| unsafe { hook::grips(me) });
+        let held = held.and_then(|(who, sure)| {
+            let (id, ours, _) = unsafe { self.whose(host, who) }?;
+            Some(crate::grips::Held { id, ours, sure })
+        });
+        let (tell, say) = self.grip.step(held, Instant::now());
+        say.iter().for_each(|line| crate::say(line));
+        if !host && let Some(link) = crate::LINK.get() {
+            for (id, holds) in tell {
+                link.tell(&crate::fight::Event::Grip(id, holds));
+            }
+        }
+    }
+
+    /// The host's side: the friend holds somebody, or no more.
+    pub(crate) fn gripped(&mut self, id: u32, holds: bool) {
+        if !self.their_grip.heard(id, holds, Instant::now()) {
+            return;
+        }
+        let how = match (holds, self.is_lent(id)) {
+            (false, _) => "no more".to_owned(),
+            (true, true) => "who stays with them".to_owned(),
+            (true, false) => format!(
+                "whom their game has not: {}",
+                self.refused_people
+                    .get(&id)
+                    .map_or("not known why", |r| r.1)
+            ),
+        };
+        crate::say(&format!("grab: the friend holds {id}, {how}"));
     }
 
     fn in_hands(&self, id: u32) -> bool {
@@ -1523,7 +1649,7 @@ impl Street {
             return true;
         }
         self.back.retain(|_, until| *until > Instant::now());
-        self.refused_people.retain(|_, t| t.elapsed() < STAYS);
+        self.refused_people.retain(|_, r| r.0.elapsed() < STAYS);
         let known = self.refused_people.contains_key(&id);
         if self.lent.len() >= MOST_LENT || self.back.contains_key(&id) || known && !asked {
             return false;
@@ -1548,7 +1674,8 @@ impl Street {
             // A fight belongs into the game of the one they fight.
             let with = |who: *const u8| !who.is_null() && hook::is_after(handle, hook::handle(who));
             let at_us = !how.flees && with(friend) && !with(me);
-            let why = if how.kept || !hook::by_chance(person) {
+            let brought = self.meet.holds(id);
+            let why = if !brought && (how.kept || !hook::by_chance(person)) {
                 "a script has them"
             } else if !how.human {
                 "no human"
@@ -1570,7 +1697,7 @@ impl Street {
                     ));
                 }
                 // Looked at again after a while, or when asked for.
-                self.refused_people.insert(id, Instant::now());
+                self.refused_people.insert(id, (Instant::now(), why));
                 return false;
             }
             let health = hook::health(person);
@@ -1647,6 +1774,7 @@ impl Street {
         people: &[Shown],
         who: &Players,
     ) -> Poses {
+        unsafe { self.host_meets(link, who) };
         let mut over = Vec::new();
         let mut poses = Vec::new();
         // Whom our own player turns to comes back, unless the friend has them
@@ -1663,6 +1791,13 @@ impl Street {
                 ]
             }
         };
+        let now = Instant::now();
+        if let Some(id) = self.their_grip.lapsed(now) {
+            crate::say(&format!(
+                "grab: no word any more that the friend holds {id}"
+            ));
+        }
+        let theirs = &self.their_grip;
         for (id, loan) in &mut self.lent {
             unsafe {
                 let person = hook::by_number(*id);
@@ -1676,7 +1811,8 @@ impl Street {
                     loan.heard = Instant::now();
                 }
                 let hurt = hook::dead(person) || hook::health(person) < loan.health;
-                let wanted = wants.contains(&person) && who.aim != Some(*id);
+                let wanted =
+                    wants.contains(&person) && who.aim != Some(*id) && !theirs.holds(*id, now);
                 if hurt || wanted {
                     // They have to do with us now, and do not just walk on.
                     loan.put = None;
@@ -1712,6 +1848,17 @@ impl Street {
                     hook::health(person)
                 };
                 link.tell(&crate::fight::Event::Back(id, health));
+                if self.their_grip.ended(id) {
+                    let why = match self.lent.get(&id) {
+                        _ if person.is_null() => "they are gone",
+                        _ if !who.live => "the two are not together",
+                        _ if hook::dead(person) => "they are dead",
+                        Some(loan) if health < loan.health => "they were hurt here",
+                        Some(loan) if loan.heard.elapsed() >= LOST => "no word of them",
+                        _ => "they burn",
+                    };
+                    crate::say(&format!("grab: {id} is taken from the friend: {why}"));
+                }
                 self.end_loan(id, None);
             }
         }
@@ -1828,7 +1975,8 @@ impl Street {
         };
         let aimed = unsafe { hook::aimed_person() };
         let mut there = HashSet::new();
-        for (id, person) in all.iter().filter(|e| !ours.contains(&e.1)) {
+        let not = |e: &&(u32, *const u8)| !ours.contains(&e.1) && !self.meet.is_own(e.0);
+        for (id, person) in all.iter().filter(not) {
             // Made just now, and not yet known as a copy.
             let model = unsafe { hook::entity_model(*person) };
             let comes = self.ordered.iter().any(|o| !o.car && o.model == model);
@@ -1901,13 +2049,27 @@ impl Street {
         ours.extend(scene.cars.iter().map(|c| c.2));
         ours.extend([scene.me, scene.body].iter().flatten().map(|p| p.person));
         ours.insert(scene.other);
+        ours.extend(self.meet.spared());
         let everyone = unsafe { hook::everyone(PEOPLE) };
         let taken: HashSet<*const u8> = everyone
             .iter()
             .map(|p| unsafe { hook::vehicle_of(part_number(p.1)) })
             .collect();
-        let stranger =
-            |e: &(u32, *const u8)| !ours.contains(&e.1) && unsafe { hook::by_chance(e.1) };
+        // Whoever was here before the streets became one stays, seen or not.
+        let own: HashSet<u32> = everyone
+            .iter()
+            .map(|e| e.0)
+            .chain(
+                unsafe { hook::everyone(hook::CARS) }
+                    .into_iter()
+                    .map(|c| c.0),
+            )
+            .filter(|n| self.meet.is_own(*n))
+            .collect();
+        let own = |number: u32| own.contains(&number);
+        let stranger = |e: &(u32, *const u8)| {
+            !ours.contains(&e.1) && !own(e.0) && unsafe { hook::by_chance(e.1) }
+        };
         // Not those with a name, like who stands behind a counter: a shop puts
         // them up again at once, and that went on for as long as one was near.
         let all = everyone.clone();

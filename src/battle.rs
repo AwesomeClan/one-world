@@ -17,12 +17,14 @@ use crate::lights::Lights;
 use crate::link::Link;
 use crate::map;
 use crate::marks;
+use crate::riding::{Inside, Riding};
 use crate::shed::Sheds;
 use crate::skeleton::apart;
 use crate::store::Seen;
 use crate::story::Obey;
 use crate::talk;
 use crate::trains;
+use crate::voices::Voices;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -148,6 +150,9 @@ pub struct Battle {
     /// Cars whose radio is asked for a station: which, how often, and when it
     /// was asked for the first and the last time.
     tuning: HashMap<u32, (u32, u32, [Instant; 2])>,
+    /// What who rides along does in a car.
+    riding: Riding,
+    voices: Voices,
     marks: marks::Told,
     copies: marks::Copies,
     doors: doors::Told,
@@ -161,7 +166,7 @@ pub struct Battle {
     shove: crate::shove::Shove,
     /// How well we were before the friend's last blow, and when that was.
     spared: Option<(u8, Instant)>,
-    words: HashMap<u32, u32>,
+    words: HashMap<u32, (u32, bool)>,
     listened: Option<Instant>,
     sung: Option<Instant>,
     /// The friend heard all music since they came.
@@ -189,6 +194,24 @@ pub struct Battle {
     store: Seen,
     pub common: Common,
     pub counts: Counts,
+}
+
+/// The car somebody sits in, null for none.
+///
+/// # Safety
+/// `person` is alive in this frame, or null.
+unsafe fn ridden(person: *const u8) -> *const u8 {
+    if person.is_null() || unsafe { hook::seat_of(person) } < -1 {
+        return std::ptr::null();
+    }
+    unsafe { hook::vehicle_of(person.add(0x9C).cast::<u32>().read()) }
+}
+
+/// A car of the two players that this game moves.
+fn own_car(scene: &Scene, id: u32) -> Option<(Handle, *const u8)> {
+    let theirs = scene.ours != Some(id) && scene.told.iter().any(|t| t.0 == id);
+    let car = scene.cars.iter().find(|c| c.0 == id && !c.2.is_null());
+    car.filter(|_| !theirs).map(|c| (c.1, c.2))
 }
 
 fn differs(one: [u8; 5], other: [u8; 5]) -> bool {
@@ -223,13 +246,13 @@ const SONG_TRIES: u8 = 5;
 /// Where on the screen the name of somebody goes, if we are close enough.
 ///
 /// # Safety
-/// Both are people of this frame, or `me` is null.
-unsafe fn above(them: *const u8, me: *const u8) -> Option<[f32; 2]> {
+/// The local player is current or null. On foot use the interpolated
+/// position used for drawing, before local physics can nudge the copy.
+unsafe fn above([x, y, z]: [f32; 3], me: *const u8) -> Option<[f32; 2]> {
     /// Metres from the middle of somebody to over their hair.
     const HAIR: f32 = 1.0;
     const SEEN: f32 = 120.0;
     unsafe {
-        let [x, y, z] = place_of(&hook::matrix(them));
         let far = me.is_null() || apart(place_of(&hook::matrix(me)), [x, y, z]) > SEEN;
         (!far).then(|| hook::on_screen([x, y, z + HAIR])).flatten()
     }
@@ -241,6 +264,7 @@ impl Battle {
     /// # Safety
     /// See `hook::set_clock`.
     pub unsafe fn stop(&mut self, link: Option<&Link>) {
+        crate::names::head_at(None);
         hook::set_front(None);
         hook::free_map();
         if let Some(link) = link {
@@ -308,7 +332,8 @@ impl Battle {
             }
             self.dents(link, scene, [me, car]);
             self.shapes(link, scene, [me, car]);
-            self.lamps(scene);
+            self.ride(link, scene, me);
+            self.lamps(link, scene, me);
             if scene.host && !me.is_null() {
                 let ours = place_of(&hook::matrix(me));
                 marks::tell(&mut self.marks, link, ours);
@@ -322,6 +347,7 @@ impl Battle {
                 self.their_map.step();
             }
             self.talk(link, scene, me, their);
+            self.groans(link, scene, me, their);
             self.words(link, scene.host, me, their);
             self.blood(link, scene, me);
             self.hits_on_glass(link, scene);
@@ -350,21 +376,23 @@ impl Battle {
                 self.lights.step();
             }
             if !me.is_null() {
-                self.broken.step(
-                    link,
-                    scene.host,
-                    place_of(&hook::matrix(me)),
-                    friend,
-                    // What we drive ourselves hits things by itself. Where we
-                    // only sit beside the friend it is put where it goes, and
-                    // goes through things.
-                    if their_car == car && hook::seat_of(me) == i32::from(crate::car::WHEEL) {
-                        std::ptr::null()
-                    } else {
-                        their_car
-                    },
-                    &scene.things,
-                );
+                crate::timed(crate::Share::Broken, || {
+                    self.broken.step(
+                        link,
+                        scene.host,
+                        place_of(&hook::matrix(me)),
+                        friend,
+                        // What we drive ourselves hits things by itself. Where we
+                        // only sit beside the friend it is put where it goes, and
+                        // goes through things.
+                        if their_car == car && hook::seat_of(me) == i32::from(crate::car::WHEEL) {
+                            std::ptr::null()
+                        } else {
+                            their_car
+                        },
+                        &scene.things,
+                    )
+                });
                 let held = self.held(scene.host);
                 self.swings.tell(link, place_of(&hook::matrix(me)), &held);
                 self.cash.step(link, scene.host, false);
@@ -377,7 +405,19 @@ impl Battle {
                 let cars: Vec<_> = copies.chain(theirs).collect();
                 self.shove.step(me, &cars, their_car);
             }
-            crate::names::head_at((!their.is_null()).then(|| above(their, me)).flatten());
+            let label = (!their.is_null())
+                .then(|| {
+                    // Seated players move with the car. Its transform includes
+                    // the seat offset, which the network root may not have.
+                    let anchor = if hook::seat_of(their) >= i32::from(crate::car::WHEEL) {
+                        place_of(&hook::matrix(their))
+                    } else {
+                        friend
+                    };
+                    above(anchor, me)
+                })
+                .flatten();
+            crate::names::head_at(label);
             self.copies.step();
             self.their_doors.step();
             let copies = scene.copies.iter();
@@ -528,14 +568,49 @@ impl Battle {
         let busy = |one: *const u8| talks.iter().any(|t| t.cast.iter().any(|c| c.1 == one));
         let mut known = HashMap::new();
         for (who, body) in people {
-            let words = unsafe { hook::last_words(hook::handle(body)) };
-            let new = self.words.get(&who).is_some_and(|w| *w != words);
+            let one = unsafe { hook::handle(body) };
+            let (words, speaks) = unsafe { (hook::last_words(one), hook::speaks(one)) };
+            // The same once more counts too, but a groan is no word.
+            let number = unsafe { hook::number_of(body) };
+            let again = speaks && !self.voices.just(number);
+            let known_one = self.words.get(&who);
+            let new = known_one.is_some_and(|w| w.0 != words || again && !w.1);
             if new && words != 0 && !busy(body) {
                 link.tell(&Event::Words(who, words));
             }
-            known.insert(who, words);
+            known.insert(who, (words, speaks));
         }
         self.words = known;
+    }
+
+    /// Groans and screams of those this game decides about.
+    unsafe fn groans(&mut self, link: &Link, scene: &Scene, me: *const u8, their: *const u8) {
+        let now = Instant::now();
+        let mine = if scene.host { talk::HOST } else { talk::FRIEND };
+        for (number, pain) in hook::take_groans() {
+            let person = unsafe { hook::by_number(number) };
+            if person.is_null() {
+                continue;
+            }
+            let there = place_of(&unsafe { hook::matrix(person) });
+            let near = scene.friend.is_some_and(|f| apart(there, f.0) < BLOODY);
+            let who = if !near || person == their {
+                None
+            } else if person == me {
+                Some(mine)
+            } else if scene.host {
+                let lent = crate::with_street(|s| s.is_lent(number));
+                (!lent).then_some(number)
+            } else {
+                scene.ours_now.iter().find(|p| p.0 == person).map(|p| p.1)
+            };
+            if self.voices.groaned(number, who, pain, now)
+                && let Some(who) = who
+            {
+                link.tell(&Event::Groan(who, pain));
+            }
+        }
+        unsafe { self.voices.step(now) };
     }
 
     fn hits_on_glass(&mut self, link: &Link, scene: &Scene) {
@@ -1003,7 +1078,7 @@ impl Battle {
                         && let Some(person) = copy(id)
                     {
                         unsafe { hook::say_words(hook::handle(person), words) };
-                        self.words.insert(id, words);
+                        self.words.insert(id, (words, true));
                     }
                 }
                 Event::Contact(id, words) => {
@@ -1045,7 +1120,7 @@ impl Battle {
                                 c.0 == id && c.1.elapsed() < Duration::from_secs(45)
                             }) {
                                 hook::say_words(h, words);
-                                self.words.insert(id, words);
+                                self.words.insert(id, (words, true));
                             }
                         }
                     }
@@ -1141,8 +1216,23 @@ impl Battle {
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
                 Event::Boot(boot) => crate::boot_heard(boot, link),
+                Event::Ride(told) => unsafe { self.riding.heard(told, own_car(scene, told.car())) },
                 Event::Picked(id) => crate::picked(id),
+                Event::Gone(id) => crate::item_gone(id),
+                Event::Became(old, new) => crate::with_props(|p| p.became(old, new)),
+                Event::Turn(id, yes) => crate::with_props(|p| p.turn(id, yes)),
+                Event::Bring(what) if crate::is_host() => crate::with_street(|s| s.bring(*what)),
+                Event::Brought(key, id) if !crate::is_host() => {
+                    crate::with_street(|s| s.brought(key, id))
+                }
+                Event::Bring(_) | Event::Brought(..) => {}
+                Event::Freed(id) => crate::with_props(|p| p.freed(id)),
+                Event::Grip(id, holds) if scene.host => {
+                    crate::with_street(|s| s.gripped(id, holds));
+                }
+                Event::Grip(..) => {}
                 Event::Enter(car, seat) => crate::gets_in(car, seat),
+                Event::Hook(truck, car) => crate::hooks(truck, car),
                 Event::Dent(car, dent) => self.dented.heard(car, &dent),
                 Event::Shed(car, anew, off) => self.sheds.heard(car, anew, &off),
                 Event::Broke(_) | Event::Moved(_) | Event::Knocked(_) | Event::Worn(_) => {
@@ -1180,6 +1270,13 @@ impl Battle {
                     let body = if us { me } else { whose(who) };
                     if !body.is_null() {
                         unsafe { hook::bleed(body, &blood) };
+                    }
+                }
+                Event::Groan(who, pain) => {
+                    let body = whose(who);
+                    if !body.is_null() {
+                        let number = unsafe { hook::number_of(body) };
+                        self.voices.heard(number, who, pain, Instant::now());
                     }
                 }
                 Event::Words(who, words) => {
@@ -1303,12 +1400,50 @@ impl Battle {
         self.skin = Some((body.id, Instant::now(), wanted));
     }
 
+    /// The windows of the cars that the two of us sit in.
+    unsafe fn ride(&mut self, link: &Link, scene: &Scene, me: *const u8) {
+        let mine = unsafe { ridden(me) };
+        let both = scene.cars.iter().chain(&scene.car_copies);
+        let sat = both.filter(|c| {
+            !c.2.is_null() && (c.2 == mine || [scene.ours, scene.theirs].contains(&Some(c.0)))
+        });
+        let mut inside: Vec<Inside> = sat
+            .map(|(id, handle, vehicle)| Inside {
+                id: *id,
+                handle: *handle,
+                vehicle: *vehicle,
+                theirs: scene.ours != Some(*id) && scene.told.iter().any(|t| t.0 == *id),
+                me: *vehicle == mine,
+            })
+            .collect();
+        inside.sort_by_key(|c| c.id);
+        inside.dedup_by_key(|c| c.id);
+        unsafe { self.riding.windows(link, &inside) };
+    }
+
     /// The lamps and sirens of cars that the other side moves.
-    unsafe fn lamps(&mut self, scene: &Scene) {
+    unsafe fn lamps(&mut self, link: &Link, scene: &Scene, me: *const u8) {
         let cars = || scene.cars.iter().chain(&scene.car_copies);
+        let mine = unsafe { ridden(me) };
+        let mut along = false;
         let told = scene.told.iter().filter(|t| Some(t.0) != scene.ours);
         for (id, _, lamps) in told {
             let car = cars().find(|c| c.0 == *id && !c.2.is_null());
+            let mut lamps = *lamps;
+            // What we do in it ourselves stays, until they did it too.
+            if let Some((_, _, vehicle)) = car.filter(|c| c.2 == mine) {
+                along = true;
+                let here = unsafe { hook::lamps(*vehicle) };
+                let mask = unsafe { hook::lamps_inside(*vehicle) };
+                let [dial, inside] = self.riding.along(link, *id, &here, &lamps, mask);
+                if dial {
+                    lamps.radio = here.radio;
+                }
+                if inside {
+                    lamps.on = lamps.on & !mask | here.on & mask;
+                }
+            }
+            let lamps = &lamps;
             // What this game doesn't do at once is not asked in every frame.
             let asked = self.lit_up.get(id);
             if asked.is_some_and(|(was, when)| was == lamps && when.elapsed() < LAMPS_AGAIN) {
@@ -1325,10 +1460,26 @@ impl Battle {
                 self.lit_up.insert(*id, (*lamps, Instant::now()));
             }
         }
+        if !along {
+            self.riding.alone();
+        }
+        // What somebody who rides along with us wants to hear.
+        let wanted = self.riding.wanted();
+        for (id, station) in &wanted {
+            let Some((handle, vehicle)) = own_car(scene, *id) else {
+                continue;
+            };
+            let now = unsafe { hook::radio(vehicle) };
+            unsafe { self.tune(*id, handle, vehicle, [now, *station]) };
+            if now == *station {
+                self.riding.plays(*id);
+            }
+        }
         self.lit_up
             .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
-        self.tuning
-            .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
+        self.tuning.retain(|id, _| {
+            scene.told.iter().any(|t| t.0 == *id) || wanted.iter().any(|w| w.0 == *id)
+        });
     }
 
     /// The other side's station in a car. One the game doesn't take is asked for

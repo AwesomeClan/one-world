@@ -37,6 +37,24 @@ pub(super) const SET_LOOTED: usize = 0x3C1_3A60;
 const LOOTED: usize = 0xEE;
 pub(super) const STORE_WRITE: usize = 0x446_A160;
 const TILL: u32 = 0x4DA0_B18B;
+const SAFE: u32 = 0x5678_D12F;
+const CASE: u32 = 0x9B9C_F860;
+/// `(store, kind, which, person, what)`: somebody does this to a part of a
+/// store. Nobody is all right, too.
+pub(super) const STORE_ACT: usize = 0x446_A780;
+/// Turns a whole case into a smashed one, which may set off the alarm.
+const SMASH: u32 = 0xAD3C_A73D;
+/// A part of a store by its kind and place in the list.
+pub(super) const STORE_PART: usize = 0x55_D640;
+const CASES: u32 = 0xB;
+const SAFES: u32 = 1;
+/// The stores by their numbers, 16 bytes each, and how many there are.
+const STORES: usize = 0xAB7_6980;
+const STORES_MANY: usize = 0xAB7_6988;
+/// Of a case: 0 whole, 1 smashed, 2 nothing left in it.
+const CASE_STATE: usize = 0xC0;
+/// `(person, how long, whom to look at, .., ..)`.
+pub(super) const HANDS_UP: usize = 0x44C_6A30;
 
 /// Something the game can start by itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -217,6 +235,116 @@ pub unsafe fn empty_till(which: u32, till: u32) -> bool {
         std::hint::black_box((&kind, &about));
         done
     }
+}
+
+/// What a store's part says of the things in it: taken, and still there.
+unsafe fn in_part(which: u32, part: u32, what: u32) -> Option<[u32; 2]> {
+    #[repr(C, align(16))]
+    struct About([u64; 16]);
+    let kind = [0, 0, 0, u64::from(what)];
+    let mut about = About([0; 16]);
+    about.0[0] = kind.as_ptr() as u64;
+    let to = about.0.as_mut_ptr() as u64;
+    let known = unsafe { call(STORE_READ, &mut [which.into(), part.into(), to]) } as u32 != 0;
+    std::hint::black_box((&kind, &about));
+    let word = |at: usize| (about.0[at / 8] >> (at % 8 * 8)) as u32;
+    // A case tells how many things it had first, a safe what is there.
+    let there = if what == CASE { 0x10 } else { 0x08 };
+    known.then(|| [word(0x0C), word(there)])
+}
+
+/// A case or a safe of a store.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    /// Only of a case: 0 whole, 1 smashed, 2 nothing left in it.
+    pub state: Option<i32>,
+    pub taken: u32,
+    pub there: u32,
+}
+
+/// The cases and the safes of a store, by their places in its lists.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn parts(store: &Store) -> [Vec<Part>; 2] {
+    const MOST: u32 = 64;
+    let [safes, _, cases] = store.has.map(|n| n.min(MOST));
+    let part = |which: u32, kind: u32| unsafe {
+        let state = (kind == CASES).then(|| case_state(store.which, which));
+        let what = if kind == CASES { CASE } else { SAFE };
+        let [taken, there] = in_part(store.which, which, what).unwrap_or_default();
+        Part {
+            state: state.flatten(),
+            taken,
+            there,
+        }
+    };
+    [
+        (0..cases).map(|i| part(i, CASES)).collect(),
+        (0..safes).map(|i| part(i, SAFES)).collect(),
+    ]
+}
+
+/// `None` when there is no such case here.
+unsafe fn case_state(store: u32, which: u32) -> Option<i32> {
+    type Find = unsafe extern "system" fn(*const u8, u32, u32) -> *const u8;
+    unsafe {
+        let base = BASE.load(Ordering::Acquire);
+        let _lock = ScriptLock::take();
+        let many = usize::from(((base + STORES_MANY) as *const u16).read());
+        let list = ((base + STORES) as *const *const u8).read();
+        if list.is_null() {
+            return None;
+        }
+        let one = (0..many)
+            .map(|i| list.add(i * 16))
+            .find(|one| one.cast::<u32>().read() == store)?;
+        let one = one.add(8).cast::<*const u8>().read();
+        if one.is_null() {
+            return None;
+        }
+        let case = game::<Find>(STORE_PART)(one, CASES, which);
+        (!case.is_null()).then(|| case.add(CASE_STATE).cast::<i32>().read())
+    }
+}
+
+/// Smashes a case that is whole, by nobody. Whether it is smashed now.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn smash(store: u32, which: u32) -> bool {
+    unsafe {
+        if case_state(store, which) == Some(0) {
+            let act = &mut [store.into(), CASES.into(), which.into(), 0, 0, SMASH.into()];
+            call(STORE_ACT, act);
+        }
+        case_state(store, which).is_some_and(|state| state > 0)
+    }
+}
+
+/// Whether they hold up their hands because a script told them to.
+///
+/// # Safety
+/// `person` is a living person of this frame.
+pub unsafe fn hands_up(person: *const u8) -> bool {
+    /// Its number in the list of what somebody does.
+    const UP: u16 = 0;
+    unsafe { doing(person) }.contains(&UP)
+}
+
+/// Until told otherwise, the way the scripts of the shops do it.
+///
+/// # Safety
+/// A living person. See `set_clock`.
+pub unsafe fn raise_hands([a, b]: Handle) {
+    let ever = u64::from(u32::MAX);
+    unsafe { call(HANDS_UP, &mut [a, b, ever, 0, 0, ever, 0]) };
+}
+
+/// # Safety
+/// See `raise_hands`.
+pub unsafe fn lower_hands([a, b]: Handle) {
+    unsafe { call(CLEAR_TASKS, &mut [a, b, 0, 0]) };
 }
 
 /// Whether a script here said that it is an event.
