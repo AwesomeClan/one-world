@@ -17,14 +17,6 @@ const SOON: Duration = Duration::from_millis(1500);
 const THERE: f32 = 6.0;
 /// An order again: nothing new.
 const SAME: f32 = 1.0;
-/// After a failed mission or a jump, before the friend is brought along.
-const SETTLE: Duration = Duration::from_secs(3);
-/// Metres the host moves from one frame to the next only when the story does it.
-const JUMP: f32 = 60.0;
-/// Those who changed characters are somewhere else too.
-const CHANGED: Duration = Duration::from_secs(12);
-/// Metres between the two at which nobody is brought along.
-const TOGETHER: f32 = 25.0;
 /// In a mission: when the friend is told to come closer, and until when. The
 /// first missions that fail for it do so at about 50 metres.
 const STRAYS: f32 = 40.0;
@@ -75,10 +67,7 @@ pub struct Led {
     health: Option<(Instant, u8)>,
     armed: Option<(Instant, (u32, u32))>,
     failed: bool,
-    bring: Option<Instant>,
     strays: bool,
-    /// Where we were, as whom, and since when.
-    last: Option<([f32; 3], u32, Instant)>,
 }
 
 /// How we are in this frame.
@@ -162,7 +151,6 @@ impl Led {
             }
             Order::Over => {
                 self.failed = false;
-                self.bring = Some(now);
                 None
             }
         }
@@ -207,32 +195,6 @@ impl Led {
             (true, _) => BESIDE,
         };
         self.hear(Order::Sit(id, seat), friend, now)
-    }
-
-    /// Whether the friend is brought to us now: the story moves only one.
-    pub fn bring(&mut self, us: &Us, friend: &Player, now: Instant) -> Option<Event> {
-        let last = self.last;
-        let since = match last {
-            Some((_, who, since)) if who == us.character => since,
-            Some(_) => now,
-            // Whoever just came has nothing behind them.
-            None => now - CHANGED.min(now.elapsed()),
-        };
-        self.last = Some((us.place, us.character, since));
-        let jumped = last.is_some_and(|l| l.1 == us.character && flat(l.0, us.place) > JUMP);
-        if jumped && us.mission && now - since > CHANGED {
-            self.bring = Some(now);
-        }
-        // Not while something else is on its way, nor to those who are dead.
-        let busy = self.failed || self.place.is_some() || self.seat.is_some();
-        if busy || friend.health == 0 || self.bring.is_none_or(|b| now - b < SETTLE) {
-            return None;
-        }
-        self.bring = None;
-        if flat(friend.place, us.place) <= TOGETHER {
-            return None;
-        }
-        self.call(us, friend, now)
     }
 
     /// The host wants the friend next to them, however near they are.

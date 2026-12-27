@@ -47,6 +47,7 @@ fn a_guest_leaves_the_time_alone() {
         let mut menu = Menu {
             open: true,
             at: LINES.iter().position(|l| l.1 == order).unwrap(),
+            ..Menu::default()
         };
         assert_eq!(menu.press(Key::Choose, guest), None);
     }

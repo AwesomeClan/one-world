@@ -121,22 +121,12 @@ fn failing_and_starting_again() {
     let mut led = Led::default();
     let now = Instant::now() + Duration::from_secs(60);
     let far = friend(500.0);
-    assert_eq!(led.bring(&us(0.0), &far, now), None, "apart is allowed");
     let own = || b"Get in the car".to_vec();
     assert_eq!(led.hear(Order::Failed, &far, now), None);
     let words = led.goal(own(), &us(0.0), "Jason", far.place);
     assert_eq!(words, b"Mission failed");
     led.hear(Order::Over, &far, now);
     assert_eq!(led.goal(own(), &us(0.0), "Jason", [1.0; 3]), own());
-    let soon = now + Duration::from_secs(1);
-    assert_eq!(led.bring(&us(0.0), &far, soon), None, "it still loads");
-    let then = now + Duration::from_secs(4);
-    let Some(Event::Go { place, .. }) = led.bring(&us(0.0), &far, then) else {
-        panic!("left behind")
-    };
-    assert!((place[0].powi(2) + place[1].powi(2)).sqrt() < 2.0);
-    let later = then + Duration::from_secs(20);
-    assert_eq!(led.bring(&us(0.0), &far, later), None, "once");
 }
 
 #[test]
@@ -154,28 +144,6 @@ fn the_host_calls_the_friend() {
     let mut dead = friend(500.0);
     dead.health = 0;
     assert_eq!(led.call(&us(0.0), &dead, now), None);
-}
-
-#[test]
-fn the_story_jumps() {
-    let mut led = Led::default();
-    let mut now = Instant::now() + Duration::from_secs(60);
-    let near = friend(3.0);
-    led.bend(&mut near.clone(), None, now);
-    assert_eq!(led.bring(&us(0.0), &near, now), None);
-    now += Duration::from_secs(20);
-    assert_eq!(led.bring(&us(700.0), &near, now), None);
-    now += Duration::from_secs(4);
-    assert!(led.bring(&us(701.0), &near, now).is_some());
-    // Somebody else is played now: that is no jump.
-    let mut led = Led::default();
-    let mut other = us(700.0);
-    other.character = 2;
-    led.bring(&us(0.0), &near, now);
-    now += Duration::from_secs(20);
-    led.bring(&other, &near, now);
-    now += Duration::from_secs(4);
-    assert_eq!(led.bring(&other, &near, now), None);
 }
 
 #[test]

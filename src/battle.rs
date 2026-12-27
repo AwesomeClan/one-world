@@ -172,7 +172,6 @@ pub struct Battle {
     said: talk::Heard,
     talked: Option<Instant>,
     cash: Cash,
-    wallets: Cash,
     store: Seen,
     pub common: Common,
     pub counts: Counts,
@@ -332,7 +331,6 @@ impl Battle {
                 let held = self.held(scene.host);
                 self.swings.tell(link, place_of(&hook::matrix(me)), &held);
                 self.cash.step(link, scene.host, false);
-                self.wallets.step(link, scene.host, true);
                 self.store.step(place_of(&hook::matrix(me)));
             }
             self.copies.step();
@@ -1011,7 +1009,8 @@ impl Battle {
                 Event::Mark(id, mark) if !scene.host => unsafe { self.copies.show(id, mark) },
                 Event::NoMark(id) if !scene.host => unsafe { self.copies.hide(id) },
                 Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
-                Event::Cash(true, told) => self.wallets.heard(told, scene.host),
+                // What each carries is their own, in their own game.
+                Event::Cash(true, _) => {}
                 Event::Cash(false, told) => self.cash.heard(told, scene.host),
                 Event::Music(which) if !scene.host => unsafe { hook::play_music(which) },
                 Event::Train(train) if !scene.host => self.their_trains.heard(train),

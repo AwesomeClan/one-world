@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Between two messages about the street.
 const EVERY: Duration = Duration::from_millis(40);
+/// The game had no room for one of these: it is asked again after this long.
+const REFUSED: Duration = Duration::from_secs(5);
 /// Metres around either player that are told about.
 const AROUND: f32 = 120.0;
 /// Copies are made up to here and kept up to there.
@@ -36,7 +38,7 @@ const LATE: Duration = Duration::from_secs(10);
 const ORDERS: usize = 6;
 const JOBS: usize = 3;
 /// Clothes that would not go on are tried again after this.
-const REFIT: Duration = Duration::from_secs(20);
+const REFIT: Duration = Duration::from_secs(5);
 /// Between two looks for people and cars of the guest's own game, and how many
 /// go at once.
 const SWEEP: Duration = Duration::from_millis(250);
@@ -56,6 +58,18 @@ const AT_BLOWS: f32 = 6.0;
 /// for certain.
 const REACH: f32 = 2.5;
 const PRESSED: f32 = 0.7;
+
+/// For so long after somebody let go of a body, the other game still puts its
+/// own where it is, and for so long it is told about at all.
+const FALLS: Duration = Duration::from_millis(2500);
+const TOLD_ON: Duration = Duration::from_millis(3500);
+/// A body that lies still for so long, and farther than this from where it is
+/// in the host's game, is put there.
+const LIES: Duration = Duration::from_millis(2000);
+const ASTRAY: f32 = 1.5;
+/// Before somebody who would not die is asked once more.
+const DIES: Duration = Duration::from_millis(1000);
+const TRIES: u8 = 3;
 
 /// People belong to the game of the player who is closest to them or has to do
 /// with them: it runs them, and the other one shows what they do there. All are
@@ -93,7 +107,6 @@ const POLICE: [u32; 5] = [
     0xA49E_591C,
 ];
 
-const CARS: usize = 2;
 const PEOPLE: usize = 3;
 
 /// Where somebody was put last: the place, the way they look, how they lie.
@@ -156,6 +169,12 @@ struct PersonCopy {
     ours: Option<Mood>,
     /// They died while they were ours, and stay as they fell.
     fell: bool,
+    /// The host carries their body.
+    borne: bool,
+    /// They died in the host's game: when they were to do so here, and how
+    /// often that did not work.
+    dies: Option<Instant>,
+    lives_on: u8,
     /// Where they were in the host's game when they moved last, and when.
     rest: Option<([f32; 3], Instant)>,
     /// When the host heard last that the guest has to do with them.
@@ -214,12 +233,18 @@ pub struct Street {
     pub(crate) towed: Option<u32>,
     told: Option<Instant>,
     dressed: HashMap<u32, Dressed>,
+    /// How often somebody's clothes could not be read.
+    unread: u32,
     looks: Looks,
     /// The host's side: whom the guest has, when it was looked last who is to
     /// go, and until when those stay who came back.
     lent: HashMap<u32, Loan>,
     shared: Option<Instant>,
     back: HashMap<u32, Instant>,
+    /// Bodies that our own player carries, and when that was seen last.
+    hands: HashMap<u32, Instant>,
+    /// The host's side: bodies that the guest carries.
+    borne: HashMap<u32, Option<Put>>,
     /// Who was not to be had when it was looked last.
     refused_people: HashMap<u32, Instant>,
     /// How often somebody stayed since the last line in the log, and why.
@@ -233,7 +258,7 @@ pub struct Street {
     /// Cars the host told about last.
     wanted: HashSet<u32>,
     /// Models this game would not make.
-    refused: HashSet<u64>,
+    refused: HashMap<u64, Instant>,
     jobs: Vec<Job>,
     /// How often that was since the last line in the log.
     unfit: u32,
@@ -318,6 +343,7 @@ unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Opt
                 clothes: Clothes::default(),
                 held: (away <= PARTS).then(|| gun_of(person)).flatten(),
                 burning: hook::spare_handle(person).is_some_and(|h| hook::burning(h)),
+                carried: false,
                 joints: Vec::new(),
                 reach: Vec::new(),
                 away,
@@ -355,6 +381,70 @@ fn again(since: &mut Option<Instant>) -> bool {
         *since = Some(Instant::now());
     }
     ready
+}
+
+impl PersonCopy {
+    /// They died in the host's game: here too, so that their body can be picked
+    /// up and searched.
+    unsafe fn die(&mut self) {
+        unsafe {
+            hook::release_copy(self.handle);
+            hook::drops_weapons(self.handle, false);
+            hook::bump(self.handle, true);
+            hook::set_health(self.person, self.handle, 0);
+            self.fell = hook::dead(self.person);
+        }
+        if self.fell {
+            self.put = None;
+        } else {
+            // A copy as before, until the next try.
+            self.ready = false;
+            self.lives_on += 1;
+            if self.lives_on == TRIES {
+                crate::say(&format!("street: {} would not die here", self.id));
+            }
+            unsafe { hook::bump(self.handle, false) };
+        }
+    }
+
+    /// Their body lies as it fell here, unless the host carries it or has it
+    /// somewhere else. `ours`: we carry it, or just did.
+    unsafe fn lie(&mut self, to: &Shown, ours: bool) {
+        unsafe {
+            if to.dead && to.carried {
+                if !std::mem::replace(&mut self.borne, true) {
+                    crate::say(&format!(
+                        "street: the friend carries the body of {}",
+                        self.id
+                    ));
+                    if ours {
+                        hook::let_go(self.handle);
+                    }
+                    hook::hold_body(self.handle);
+                    self.put = None;
+                }
+                put(self.person, to, &mut self.put);
+                return;
+            }
+            if std::mem::replace(&mut self.borne, false) {
+                hook::lie_free(self.handle);
+                self.put = None;
+            }
+            let still = self.rest.is_some_and(|(_, t)| t.elapsed() >= LIES);
+            let now = (to.place, to.heading, to.lean);
+            let here = place_of(&hook::matrix(self.person));
+            if to.dead
+                && still
+                && !ours
+                && to.seat.is_none()
+                && self.put != Some(now)
+                && crate::skeleton::apart(here, to.place) > ASTRAY
+                && hook::vehicle_of(self.own).is_null()
+            {
+                put(self.person, to, &mut self.put);
+            }
+        }
+    }
 }
 
 impl Street {
@@ -545,7 +635,7 @@ impl Street {
             list.truncate(most);
             list
         };
-        let mut near_cars = near(CARS, crate::crowd::MOST_CARS + 2);
+        let mut near_cars = near(hook::CARS, crate::crowd::MOST_CARS + 2);
         near_cars.retain(|c| !cars_not.contains(&(c.2 as usize)) && !garage.is_copy(c.2));
         self.looks.keep(|id| near_cars.iter().any(|c| c.1 == id));
         // Whose last look is the longest ago.
@@ -599,6 +689,7 @@ impl Street {
                 continue;
             };
             raw.seen.clothes = unsafe { self.clothes(id, person, &mut fresh) };
+            raw.seen.carried = raw.seen.dead && self.in_hands(id);
             people.push(raw);
         }
         self.dressed
@@ -614,7 +705,16 @@ impl Street {
             let Some(handle) = (unsafe { hook::spare_handle(person) }) else {
                 return known.map(|k| k.clothes.clone()).unwrap_or_default();
             };
-            let now = unsafe { hook::worn(handle) }.unwrap_or_default();
+            // Not to be read for once, like while they fall: what they had on
+            // before still counts, or a new copy of them would have nothing on.
+            let Some(now) = (unsafe { hook::worn(handle) }) else {
+                self.unread += 1;
+                let Some(known) = known else {
+                    return Clothes::default();
+                };
+                known.looked = Instant::now();
+                return known.clothes.clone();
+            };
             let looked = Instant::now();
             self.dressed.insert(
                 id,
@@ -675,7 +775,7 @@ impl Street {
             let bodies = self
                 .people
                 .iter()
-                .filter(|p| p.ours.is_none() && !p.fell)
+                .filter(|p| p.ours.is_none() && (!p.fell || p.borne))
                 .map(|p| {
                     let shown = people.iter().find(|s| s.id == p.id);
                     (p.own, shown.and_then(|s| s.joints.clone()))
@@ -730,6 +830,9 @@ impl Street {
                             available: false,
                             ours: None,
                             fell: false,
+                            borne: false,
+                            dies: None,
+                            lives_on: 0,
                             rest: None,
                             called: None,
                             said: 0,
@@ -779,7 +882,10 @@ impl Street {
     unsafe fn order(&mut self, cars: &[&Car], people: &[&Shown], away: &dyn Fn([f32; 3]) -> f32) {
         let missing = |id: u32, model: u64, place: [f32; 3]| {
             away(place) <= MAKE
-                && !self.refused.contains(&model)
+                && self
+                    .refused
+                    .get(&model)
+                    .is_none_or(|t| t.elapsed() >= REFUSED)
                 && !self.ordered.iter().any(|o| o.id == id)
         };
         let car = cars
@@ -807,8 +913,9 @@ impl Street {
             });
             if !send(self.number) {
                 self.ordered.pop();
-                self.refused.insert(model);
-                crate::say(&format!("street: the game can't make {model:x}"));
+                if self.refused.insert(model, Instant::now()).is_none() {
+                    crate::say(&format!("street: the game can't make {model:x} now"));
+                }
             }
         };
         if let Some(c) = car {
@@ -888,7 +995,14 @@ impl Street {
             let Some(to) = people.iter().find(|p| p.id == copy.id) else {
                 continue;
             };
+            let gone = copy.rest.map_or(f32::INFINITY, |(at, _)| {
+                crate::skeleton::apart(at, to.place)
+            });
+            if gone > STRAYS {
+                copy.rest = Some((to.place, Instant::now()));
+            }
             if copy.fell {
+                unsafe { copy.lie(to, self.hands.contains_key(&copy.id)) };
                 continue;
             }
             if copy.ours.is_some() && unsafe { hook::dead(copy.person) } {
@@ -914,12 +1028,6 @@ impl Street {
             let target = touched
                 || available && [focus, foe].contains(&copy.person)
                 || free && apart < AIMS && aim == copy.person;
-            let gone = copy.rest.map_or(f32::INFINITY, |(at, _)| {
-                crate::skeleton::apart(at, to.place)
-            });
-            if gone > STRAYS {
-                copy.rest = Some((to.place, Instant::now()));
-            }
             if let Some(mood) = &mut copy.ours {
                 let place = place_of(&unsafe { hook::matrix(copy.person) });
                 if mood.looked.elapsed() >= MOODS {
@@ -1020,6 +1128,10 @@ impl Street {
                 continue;
             }
             unsafe { put(copy.person, to, &mut copy.put) };
+            if to.dead && copy.lives_on < TRIES && copy.dies.is_none_or(|t| t.elapsed() >= DIES) {
+                copy.dies = Some(Instant::now());
+                unsafe { copy.die() };
+            }
         }
     }
 
@@ -1111,15 +1223,19 @@ impl Street {
     /// # Safety
     /// See `refresh`.
     pub unsafe fn tell_ours(&mut self, here: [f32; 3]) -> Option<Vec<Raw>> {
-        let some = self.people.iter().any(|p| p.ours.is_some());
+        let hands = &self.hands;
+        let told = |p: &PersonCopy| p.ours.is_some() || p.fell && hands.contains_key(&p.id);
+        let some = self.people.iter().any(told);
         if !some || self.told.is_some_and(|t| t.elapsed() < EVERY) {
             return None;
         }
         self.told = Some(Instant::now());
-        let ours = self.people.iter().filter(|p| p.ours.is_some());
+        let ours = self.people.iter().filter(|p| told(p));
         let raw = ours.filter_map(|p| unsafe {
             let away = flat(place_of(&hook::matrix(p.person)), here);
-            seen(p.id, p.person, away, None)
+            let mut raw = seen(p.id, p.person, away, None)?;
+            raw.seen.carried = raw.seen.dead && self.in_hands(p.id);
+            Some(raw)
         });
         Some(raw.collect())
     }
@@ -1156,8 +1272,83 @@ impl Street {
         std::mem::take(&mut self.unfit)
     }
 
+    /// How often clothes could not be read since this was asked last.
+    pub fn unread(&mut self) -> u32 {
+        std::mem::take(&mut self.unread)
+    }
+
+    /// The guest's game has somebody, or carries a body.
     pub fn lends(&self) -> bool {
-        !self.lent.is_empty()
+        !self.lent.is_empty() || !self.borne.is_empty()
+    }
+
+    /// Whose body our own player carries, looked at in every frame.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub unsafe fn note_hands(&mut self, host: bool, me: Option<Handle>) {
+        self.hands.retain(|_, seen| seen.elapsed() < TOLD_ON);
+        let Some(me) = me else { return };
+        unsafe {
+            let body = hook::person(hook::carried(me));
+            if body.is_null() || !hook::dead(body) || hook::is_player(part_number(body)) {
+                return;
+            }
+            let id = if host {
+                hook::number(body)
+            } else {
+                let copy = self.people.iter().find(|p| p.person == body && p.fell);
+                copy.map(|p| p.id)
+            };
+            if let Some(id) = id
+                && self.hands.insert(id, Instant::now()).is_none()
+            {
+                crate::say(&format!("street: we carry the body of {id}"));
+            }
+        }
+    }
+
+    fn in_hands(&self, id: u32) -> bool {
+        self.hands.get(&id).is_some_and(|t| t.elapsed() < FALLS)
+    }
+
+    /// The host's side: bodies that the guest carries go where they are there.
+    unsafe fn bear(&mut self, people: &[Shown], live: bool, poses: &mut Poses) {
+        let there = |id: u32| {
+            let to = people.iter().find(|p| p.id == id);
+            to.filter(|p| live && p.dead && p.carried)
+        };
+        let hands = &self.hands;
+        self.borne.retain(|id, _| {
+            let stays = there(*id).is_some() && !hands.contains_key(id);
+            let person = unsafe { hook::by_number(*id) };
+            if !stays && !person.is_null() {
+                unsafe { hook::lie_free(hook::handle(person)) };
+            }
+            stays && !person.is_null()
+        });
+        for to in people.iter().filter(|p| there(p.id).is_some()) {
+            if self.hands.contains_key(&to.id) || self.lent.contains_key(&to.id) {
+                continue;
+            }
+            unsafe {
+                let person = hook::by_number(to.id);
+                if person.is_null()
+                    || hook::is_player(part_number(person))
+                    || !hook::dead(person)
+                    || !hook::vehicle_of(part_number(person)).is_null()
+                {
+                    continue;
+                }
+                let last = self.borne.entry(to.id).or_insert_with(|| {
+                    crate::say(&format!("street: the friend carries the body of {}", to.id));
+                    hook::hold_body(hook::handle(person));
+                    None
+                });
+                put(person, to, last);
+                poses.push((part_number(person), to.joints.clone()));
+            }
+        }
     }
 
     /// Gives somebody to the guest's game, if it can have them: `asked` for
@@ -1355,6 +1546,7 @@ impl Street {
                 poses.push((own, to.joints.clone()));
             }
         }
+        unsafe { self.bear(people, who.live, &mut poses) };
         for id in over {
             unsafe {
                 let person = hook::by_number(id);
@@ -1484,9 +1676,14 @@ impl Street {
             .collect();
         let stranger =
             |e: &(u32, *const u8)| !ours.contains(&e.1) && unsafe { hook::by_chance(e.1) };
-        let people: Vec<_> = everyone.into_iter().filter(stranger).collect();
+        // Not those with a name, like who stands behind a counter: a shop puts
+        // them up again at once, and that went on for as long as one was near.
+        let people: Vec<_> = everyone
+            .into_iter()
+            .filter(|e| stranger(e) && unsafe { hook::hook_world::name_of(e.1) }.is_none())
+            .collect();
         // Those with somebody in them have to wait until they are gone.
-        let cars: Vec<_> = unsafe { hook::everyone(CARS) }
+        let cars: Vec<_> = unsafe { hook::everyone(hook::CARS) }
             .into_iter()
             .filter(|c| !taken.contains(&c.1) && stranger(c))
             // A train goes as a whole, and those of the host's stay.

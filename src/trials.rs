@@ -307,6 +307,7 @@ pub fn status(link: &Link) -> Vec<String> {
         guard.as_ref().map_or("", |s| s.hidden)
     };
     let mut lines = vec![connected];
+    lines.extend(Some(crate::looks::status()).filter(|s| !s.is_empty()));
     if !hidden.is_empty() && link.connected() {
         lines.push(format!("Not shown: {hidden}"));
     }
@@ -325,6 +326,16 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
             talk: false,
         };
     }
+    let people = menu.people.then(|| {
+        let usable = menu::usable(Order::Looks, now);
+        let from = menu.at / menu::PAGE * menu::PAGE;
+        let names = crate::looks::names(from, menu::PAGE)
+            .into_iter()
+            .enumerate();
+        names
+            .map(|(i, name)| (name, from + i == menu.at, usable))
+            .collect()
+    });
     let lines = menu::LINES.iter().enumerate().map(|(i, (text, order))| {
         let on = match order {
             Order::Fly => Some(now.flying),
@@ -341,10 +352,20 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
         "Number pad 8 / 2 move, 5 choose, 0 close".into(),
         "or Page Up / Page Down, End, Home".into(),
     ];
+    if menu.people {
+        feet.push("Number pad 4 / 6 skip many at once".into());
+    }
     feet.extend_from_slice(foot);
     overlay::View {
-        title: format!("One World {}", env!("CARGO_PKG_VERSION")),
-        lines: lines.collect(),
+        title: match menu.people {
+            true => format!(
+                "My character, {} of {}",
+                menu.at + 1,
+                crate::looks::count().max(menu.at + 1)
+            ),
+            false => format!("One World {}", env!("CARGO_PKG_VERSION")),
+        },
+        lines: people.unwrap_or_else(|| lines.collect()),
         foot: feet,
         talk: false,
     }

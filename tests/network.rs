@@ -1086,6 +1086,7 @@ fn passer(id: u32, seconds: f64, away: f32) -> Raw {
             },
             held: (id == 2).then_some(GUN),
             burning: id == 4,
+            carried: false,
             joints: Vec::new(),
             reach: Vec::new(),
             away,
@@ -1210,6 +1211,7 @@ fn people_and_cars_move_smoothly() {
             what: Some((6, Clothes::default())),
             held: None,
             burning: false,
+            carried: false,
             pose: Moves {
                 bones: 1,
                 total: 1,

@@ -555,6 +555,8 @@ struct Clerks {
     /// Dead over there, and so here.
     mourned: HashSet<u32>,
     left_out: Vec<u32>,
+    /// When each of those was in both games last.
+    paired: HashMap<u32, Instant>,
 }
 
 /// Named people as near as this to one of the players are told about, metres.
@@ -562,6 +564,8 @@ const ABOUT: f32 = 60.0;
 /// Somebody our player had to do with stays ours for so long.
 const DEALT: Duration = Duration::from_secs(20);
 const PEOPLE: Duration = Duration::from_secs(2);
+/// Ours may be gone for a moment: the friend's copy is not made that soon.
+const PAIRED: Duration = Duration::from_secs(3);
 
 /// Everybody of this frame that this part looks at.
 struct One {
@@ -672,6 +676,17 @@ impl Clerks {
         for name in gone.iter().filter(|n| theirs.iter().all(|t| t.name != **n)) {
             unsafe { self.back(*name) };
         }
+        self.paired.extend(left_out.iter().map(|id| (*id, now)));
+        // Hidden ones have the friend's in their place.
+        let shown: HashSet<u32> = theirs
+            .iter()
+            .filter(|t| self.hidden.contains_key(&t.name))
+            .map(|t| t.id)
+            .collect();
+        self.paired
+            .retain(|id, at| now - *at < PAIRED && !shown.contains(id));
+        let mut left_out: Vec<u32> = self.paired.keys().copied().collect();
+        left_out.sort_unstable();
         if left_out != self.left_out {
             crate::say(&format!(
                 "world: {} clerks are in both games",

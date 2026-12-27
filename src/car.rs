@@ -159,7 +159,7 @@ pub const PRESET: usize = 18;
 pub type Seat = (u32, i8);
 pub const WHEEL: i8 = -1;
 
-type Rows = [[f32; 3]; 3];
+pub(crate) type Rows = [[f32; 3]; 3];
 
 /// The four rows the game keeps for everything in the world: right, forward,
 /// up and place.
@@ -218,7 +218,7 @@ pub fn normal(q: [f32; 4]) -> Option<[f32; 4]> {
     (size.is_finite() && size > 1e-3).then(|| q.map(|v| v / size))
 }
 
-fn rows([x, y, z, w]: [f32; 4]) -> Rows {
+pub(crate) fn rows([x, y, z, w]: [f32; 4]) -> Rows {
     [
         [
             1.0 - 2.0 * (y * y + z * z),

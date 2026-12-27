@@ -4425,20 +4425,18 @@ fn the_friend_goes_along() {
         (0..7).for_each(|_| second());
         assert_eq!(asked(), [(11, 1); 3], "then it is left alone");
         CASH_STUCK.store(0, SeqCst);
-        // What they carry is another matter, and goes the same way.
-        let start = friend.events().into_iter().find_map(|e| match e {
-            Event::Cash(true, told) => Some(told.start),
-            _ => None,
-        });
+        // What each carries is their own: not told, and the host's word on it
+        // changes nothing.
+        let wallets = |e: &Event| matches!(e, Event::Cash(true, _));
+        assert!(!friend.events().iter().any(wallets));
         let told = one_world::cash::Told {
             now: [Some(77_800), None],
-            start: start.expect("the guest tells of the wallets"),
+            start,
             sums: [0; 2],
         };
         asks(Event::Cash(true, told));
         second();
-        assert_eq!(asked(), [(11, 23)]);
-        assert_eq!(unsafe { *money_in(0, 5) }, 77_800);
+        assert_eq!(asked(), []);
         // A scene of the host's: its camera, and we stand and move as it has us.
         let scene = |x: f32, you: bool| Player {
             shot: Some(Film {
@@ -4571,6 +4569,7 @@ fn the_friend_goes_along() {
             clothes: outfit(500),
             held: None,
             burning: false,
+            carried: false,
             joints: Vec::new(),
             reach: Vec::new(),
             away: 5.0,

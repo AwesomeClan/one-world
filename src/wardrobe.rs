@@ -44,11 +44,24 @@ pub struct Wardrobe {
     job: Option<Job>,
     /// Clothes to be given back.
     back: Vec<(Handle, Clothes)>,
+    /// What we are to wear ourselves, and what came of it.
+    own: Option<Clothes>,
+    put_on: Option<bool>,
     /// What this game would not make.
     refused: Option<(Clothes, Instant)>,
 }
 
 impl Wardrobe {
+    /// Puts something on our own body.
+    pub fn put(&mut self, clothes: Clothes) {
+        (self.own, self.put_on) = (Some(clothes), None);
+    }
+
+    /// Whether what `put` asked for is on, told once.
+    pub fn put_on(&mut self) -> Option<bool> {
+        self.put_on.take()
+    }
+
     /// Nothing is left to do while the mod is off.
     pub fn is_idle(&self) -> bool {
         self.body.is_none() && self.job.is_none() && self.back.is_empty()
@@ -69,6 +82,7 @@ impl Wardrobe {
             self.mine = Clothes::default();
             self.looked = None;
             self.wearer = wearer;
+            (self.own, self.put_on) = (None, None);
         }
         unsafe {
             self.whose(friend.map(|f| (f.0, f.1)));
@@ -86,6 +100,13 @@ impl Wardrobe {
         }
         unsafe {
             self.go_on();
+            if self.job.is_none()
+                && let Some(me) = me
+                && let Some(clothes) = self.own.take()
+                && !self.begin(me.handle, clothes)
+            {
+                self.put_on = Some(false);
+            }
             if self.job.is_none() {
                 self.next(friend.map(|f| f.2));
             }
@@ -174,6 +195,11 @@ impl Wardrobe {
     fn done(&mut self, job: Job, worn: bool) {
         // SAFETY: a list of ours, in place of the game's scripts step.
         unsafe { hook::end_list(job.list) };
+        if self.wearer.is_some_and(|w| w.1 == job.who) {
+            self.put_on = Some(worn);
+            self.looked = None;
+            return;
+        }
         let body = self.body.as_mut().filter(|b| b.handle == job.who);
         match (worn, body) {
             (true, Some(body)) => {

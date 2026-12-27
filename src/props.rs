@@ -22,10 +22,13 @@ const MOVED: f32 = 0.03;
 const STRAY: f32 = 1.0;
 /// Whoever is this close to a weapon when it goes away has picked it up.
 const REACH: f32 = 4.0;
+/// A knife of ours sticks in the friend this long. The body here never dies, so
+/// the game would leave it there for good.
+const STUCK: Duration = Duration::from_secs(3);
 /// The friend has one of ours and says no more about it.
 const SILENT: Duration = Duration::from_secs(3);
 
-const fn name(text: &str) -> u32 {
+pub const fn name(text: &str) -> u32 {
     let (text, mut hash, mut i) = (text.as_bytes(), 0u32, 0);
     while i < text.len() {
         hash = hash.wrapping_add(text[i] as u32);
@@ -66,6 +69,8 @@ struct Mine {
     turns: u16,
     /// When the friend last said that they have it.
     away: Option<Instant>,
+    /// Since when it sticks in the friend's body.
+    stuck: Option<Instant>,
     lying: Lying,
     /// The log has it.
     noted: bool,
@@ -183,7 +188,12 @@ impl Props {
     ///
     /// # Safety
     /// In place of the game's scripts step, with people of this frame.
-    pub unsafe fn ours(&mut self, me: Option<Someone>, scene: Vec<Handle>) -> Vec<Thing> {
+    pub unsafe fn ours(
+        &mut self,
+        me: Option<Someone>,
+        friend: Option<Handle>,
+        scene: Vec<Handle>,
+    ) -> Vec<Thing> {
         let Some(me) = me else {
             return Vec::new();
         };
@@ -254,6 +264,7 @@ impl Props {
                     left: None,
                     turns: 0,
                     away: None,
+                    stuck: None,
                     lying: Lying::default(),
                     noted: false,
                 });
@@ -265,6 +276,17 @@ impl Props {
             let object = unsafe { hook::object(thing.handle) };
             if object.is_null() {
                 return false;
+            }
+            let sticks = |body: Handle| unsafe { hook::hangs_on(thing.handle, body) };
+            if !friend.is_some_and(sticks) {
+                thing.stuck = None;
+            } else if thing.stuck.get_or_insert_with(Instant::now).elapsed() >= STUCK {
+                thing.stuck = None;
+                unsafe {
+                    hook::come_off(thing.handle);
+                    hook::loosen(thing.handle);
+                }
+                crate::say(&format!("things: ours {} fell off the friend", thing.id));
             }
             let matrix = unsafe { hook::matrix(object) };
             let place = place_of(&matrix);
@@ -345,6 +367,7 @@ impl Props {
             left: None,
             turns: 0,
             away: None,
+            stuck: None,
             lying: Lying::default(),
             noted: false,
         });
@@ -455,7 +478,7 @@ impl Props {
             }
         }
         // Real weapons, in place of what only looked like them.
-        for (id, handle) in hook::made_guns() {
+        for (id, handle) in hook::made_guns(|n| n < crate::arms::OURS) {
             let thing = theirs.iter().find(|t| t.id == id && t.gun.is_some());
             let copy = self
                 .copies

@@ -89,6 +89,8 @@ pub struct PersonNews {
     pub what: Option<(u64, Clothes)>,
     pub held: Option<Held>,
     pub burning: bool,
+    /// A dead body that the player of that game carries, or has just let go.
+    pub carried: bool,
     pub pose: Moves,
 }
 
@@ -155,7 +157,8 @@ pub fn pack(news: &News) -> Vec<u8> {
                 | u8::from(p.lean.is_some()) << 2
                 | u8::from(p.dead) << 3
                 | u8::from(p.held.is_some()) << 4
-                | u8::from(p.burning) << 5,
+                | u8::from(p.burning) << 5
+                | u8::from(p.carried) << 6,
         );
         floats(&mut out, &p.place);
         floats(&mut out, &[p.heading]);
@@ -276,7 +279,7 @@ fn unpack_car(r: &mut Reader) -> Option<CarNews> {
 
 fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
     let id = u32::from_le_bytes(r.take()?);
-    let has = r.byte().filter(|b| *b < 64)?;
+    let has = r.byte().filter(|b| *b < 128)?;
     let place = spot(r)?;
     let heading = r.float(10.0)?;
     let lean = if has & 4 != 0 {
@@ -324,6 +327,7 @@ fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
         what,
         held,
         burning: has & 32 != 0,
+        carried: has & 64 != 0,
         pose,
     })
 }
@@ -340,6 +344,8 @@ pub struct Seen {
     pub clothes: Clothes,
     pub held: Option<Held>,
     pub burning: bool,
+    /// A dead body that the player of that game carries, or has just let go.
+    pub carried: bool,
     pub joints: Joints,
     /// How far the body goes on after each bone, in m. Empty when not known.
     pub reach: Vec<f32>,
@@ -636,6 +642,7 @@ impl Teller {
                     what: owed.next(&(p.model, p.clothes), p.id, number, size, &mut room),
                     held: p.held,
                     burning: p.burning,
+                    carried: p.carried,
                     pose,
                 }
             })
@@ -657,6 +664,8 @@ pub struct Shown {
     pub clothes: Arc<Clothes>,
     pub held: Option<Held>,
     pub burning: bool,
+    /// A dead body that the player of that game carries, or has just let go.
+    pub carried: bool,
     /// `None` until all of the body is known.
     pub joints: Option<Arc<Joints>>,
 }
@@ -893,6 +902,7 @@ impl Stage {
                 clothes,
                 held: f.news.held,
                 burning: f.news.burning,
+                carried: f.news.carried,
                 joints: f.pose.at(part, smooth(place)),
             })
         };

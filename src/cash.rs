@@ -1,7 +1,6 @@
-//! What Jason and Lucia have in the bank (BucketMe), and what each carries. Both
-//! games keep the same accounts and the same two wallets; the wallets stay each
-//! their own. Without that the guest's cash would be gone the next time, as they
-//! play on a copy of the host's save.
+//! What Jason and Lucia have in the bank (BucketMe), the same in both games. What
+//! each player carries stays in their own game: the guest's is kept by
+//! `looks.rs`, and never gets into the host's save.
 //!
 //! The host's amounts count: they go into the host's save. What the guest pays
 //! in or spends goes to the host as one sum since the start, so that a message

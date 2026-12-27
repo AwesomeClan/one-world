@@ -6,6 +6,7 @@ use crate::hook;
 use crate::link::Link;
 use crate::skeleton::apart;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
 /// How often the host looks at them, and tells of one that did not change: the
@@ -139,6 +140,74 @@ impl Copies {
             }
             stays
         });
+    }
+}
+
+/// What is written at the friend's dot.
+const FRIEND: &CStr = c"Friend";
+/// Before the game is asked for a dot once more.
+const ASKS: Duration = Duration::from_secs(2);
+
+/// The friend's dot on both maps.
+pub struct Dot {
+    own: Option<u32>,
+    asked: Option<Instant>,
+}
+
+impl Dot {
+    pub const fn new() -> Self {
+        Self {
+            own: None,
+            asked: None,
+        }
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// # Safety
+    /// See `hook::set_clock`.
+    pub unsafe fn show(&mut self, place: Option<[f32; 3]>) {
+        // Loading takes ours away with all others.
+        self.own.take_if(|id| !unsafe { hook::mark_exists(*id) });
+        let place = place.filter(|p| p.iter().all(|v| v.is_finite()) && *p != [0.0; 3]);
+        let Some(place) = place else {
+            if let Some(id) = self.own.take() {
+                unsafe { hook::drop_mark(id) };
+                crate::say("map: the friend's dot is gone");
+            }
+            return;
+        };
+        if let Some(id) = self.own {
+            unsafe { hook::move_mark(id, place) };
+            return;
+        }
+        if self.asked.is_some_and(|t| t.elapsed() < ASKS) {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        let mark = Mark {
+            style: crate::props::name("blip_style_friendly"),
+            place,
+            ..Mark::default()
+        };
+        self.own = unsafe { hook::make_mark(&mark) };
+        if let Some(id) = self.own {
+            unsafe { hook::name_mark(id, FRIEND) };
+        }
+        let how = if self.own.is_some() {
+            "here"
+        } else {
+            "not made"
+        };
+        crate::say(&format!("map: the friend's dot is {how}"));
+    }
+}
+
+impl Default for Dot {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

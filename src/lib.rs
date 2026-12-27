@@ -5,6 +5,7 @@
 //! F6 turns it on and off, F7 goes to the friend, F8 gets into their car, and
 //! with F5 the host has the friend come to them.
 
+pub mod arms;
 pub mod battle;
 pub mod broken;
 pub mod car;
@@ -21,6 +22,7 @@ pub mod hook;
 pub mod law;
 pub mod lights;
 pub mod link;
+pub mod looks;
 pub mod map;
 pub mod marks;
 pub mod menu;
@@ -40,6 +42,7 @@ pub mod street;
 pub mod talk;
 pub mod trains;
 pub mod typing;
+mod tyres;
 pub mod wardrobe;
 pub mod wire;
 pub mod world;
@@ -217,6 +220,8 @@ struct State {
     target: Option<Target>,
     posed: Option<Posed>,
     car_posed: Option<Posed>,
+    /// Cars whose parts were shown since the last step, for their tyres.
+    wheels: HashMap<usize, tyres::Shown>,
     /// The host's people here, by the number of their body.
     street: HashMap<u32, Passer>,
     /// The street is the host's.
@@ -395,12 +400,14 @@ unsafe fn look(drawable: *const u8) {
         let parts = st.their_parts.as_ref().filter(|_| on && theirs);
         if unsafe { pose_as(&skel, at as usize, &mut st.car_posed, parts) } == Some(true) {
             st.counts.car_posed += 1;
+            unsafe { st.wheels.extend(wheels_of(entity, st.car_posed.as_ref())) };
         }
         return;
     }
     if on && let Some(car) = unsafe { car_id(entity) }.and_then(|id| st.street.get_mut(&id)) {
         if unsafe { car.show(&skel, at as usize) } {
             st.counts.car_posed += 1;
+            unsafe { st.wheels.extend(wheels_of(entity, car.posed.as_ref())) };
         }
         return;
     }
@@ -495,6 +502,16 @@ static FLOWN: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Safety
 /// The skeleton is alive.
+unsafe fn wheels_of(entity: *const u8, posed: Option<&Posed>) -> Option<(usize, tyres::Shown)> {
+    let posed = posed?;
+    let shown = tyres::Shown {
+        number: unsafe { hook::number_of(entity) },
+        own: posed.own.clone(),
+        shown: posed.written.clone(),
+    };
+    Some((entity as usize, shown))
+}
+
 unsafe fn pose_as(
     skel: &Skeleton,
     at: usize,
@@ -569,27 +586,23 @@ fn hold_for_saves() {
     ));
 }
 
-/// How far joining by itself has come: 0 waits for both, 1 is on, 2 is done.
+/// How far joining by itself has come: 0 waits for both, 2 is done.
 static JOIN: AtomicU32 = AtomicU32::new(0);
 /// After loading, before anything is done by itself.
 const CALM: Duration = Duration::from_secs(5);
-/// Closer than this there is nowhere to go.
+
+/// Closer than this to the last place there is nowhere to go.
 const TOGETHER: f32 = 15.0;
 
-/// Turns the mod on when both are there, then takes the guest to the host.
+/// Turns the mod on when both are there. Nobody is moved: F7 and F5 do that.
 unsafe fn join() {
-    let stage = JOIN.load(Ordering::Relaxed);
-    let Some(link) = LINK.get().filter(|_| stage < 2) else {
+    let Some(link) = LINK.get().filter(|_| JOIN.load(Ordering::Relaxed) == 0) else {
         return;
     };
-    let ready = match stage {
-        0 => link.connected() && hook::other_than(unsafe { hook::played() }).is_some(),
-        _ => link.friend().is_some_and(|f| f.seat.is_none()),
-    };
+    let ready = link.connected() && hook::other_than(unsafe { hook::played() }).is_some();
     let mut guard = state();
     let st = guard.get_or_insert_default();
-    let here = st.player.filter(|p| p.1.elapsed() < FRESH).map(|p| p.0);
-    if !ready || (stage == 1 && here.is_none()) {
+    if !ready {
         st.ready = None;
         return;
     }
@@ -598,20 +611,17 @@ unsafe fn join() {
     }
     st.ready = None;
     drop(guard);
-    if stage == 0 {
-        JOIN.store(1, Ordering::Relaxed);
-        ON.store(true, Ordering::Relaxed);
-        say("on by itself: you are both there");
-        return;
-    }
     JOIN.store(2, Ordering::Relaxed);
-    let apart = link.friend().zip(here).map(|(f, h)| flat(f.place, h));
-    if !HOST.load(Ordering::Relaxed) && apart.is_some_and(|a| a > TOGETHER) {
-        say("joining the friend");
-        ORDERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Order::Friend);
+    ON.store(true, Ordering::Relaxed);
+    say("on by itself: you are both there");
+    // The host's save has us where the host was. Back to our own last place.
+    if !HOST.load(Ordering::Relaxed)
+        && let Some(to) = with_me(|m| m.place())
+        && let Some(me) = unsafe { someone(hook::facts().me as *const u8) }
+        && flat(to, unsafe { place_of(me.person) }) > TOGETHER
+    {
+        say("back to where you were the last time");
+        travel(to);
     }
 }
 
@@ -629,7 +639,11 @@ unsafe extern "system" fn after_scripts() {
     // Our lock is free again before any of the game's functions run: those may
     // draw someone at once.
     match std::panic::catch_unwind(|| hook::busy(|| unsafe { next_steps() })) {
-        Ok(steps) => {
+        Ok(mut steps) => {
+            // After the cars are where they belong.
+            steps.push(Step::Tyres(std::mem::take(
+                &mut state().get_or_insert_default().wheels,
+            )));
             let full = hook::waits_for_loading();
             for step in steps.into_iter().filter(|s| !full || !s.loads()) {
                 hook::busy(|| unsafe { step.run() });
@@ -640,6 +654,12 @@ unsafe extern "system" fn after_scripts() {
 }
 
 enum Step {
+    /// The tyres of the cars that were drawn go to their wheels.
+    Tyres(HashMap<usize, tyres::Shown>),
+    /// What is the guest's own.
+    Me(looks::Now),
+    /// Where the friend's dot on the map is, if they are there.
+    Dot(Option<[f32; 3]>),
     /// Somebody's stars.
     Stars(hook::Handle, u8),
     /// The friend's body, if it may be a player for the game, and whether the
@@ -678,6 +698,8 @@ enum Step {
     /// The host's street.
     Street(Vec<crowd::ShownCar>, Vec<crowd::Shown>, Scene),
     /// The host's side: those of its people whom the guest's game has.
+    /// Whether this is the host, and our own player: whose body do they carry?
+    Hands(bool, Option<hook::Handle>),
     Share(Vec<crowd::Shown>, street::Players),
     /// The friend's things.
     Things(Vec<Thing>),
@@ -697,6 +719,7 @@ impl Step {
                 | Step::Street(..)
                 | Step::Things(_)
                 | Step::Dress(..)
+                | Step::Me(_)
         )
     }
 
@@ -747,6 +770,11 @@ impl Step {
                 Step::Dark(on) => hook::set_dark(on),
                 Step::Peace => with_battle(|b| b.stop(LINK.get())),
                 Step::Car(work) => work.run(),
+                Step::Tyres(drawn) => TYRES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert_default()
+                    .step(drawn),
                 Step::Bring(character) => hook::bring(character),
                 Step::Body(work) => work.run(),
                 Step::Sweep(from, to) => hook::sweep(from, to),
@@ -777,6 +805,12 @@ impl Step {
                         pose_street(with_street(|s| s.share(link, &people, &who)));
                     }
                 }
+                Step::Me(now) => {
+                    let mut wardrobe = WARDROBE.lock().unwrap_or_else(PoisonError::into_inner);
+                    with_me(|m| m.step(now, wardrobe.get_or_insert_default()));
+                }
+                Step::Dot(place) => with_dot(|d| d.show(place)),
+                Step::Hands(host, me) => with_street(|s| s.note_hands(host, me)),
                 Step::Things(things) => with_props(|p| p.show(&things)),
                 Step::Dress(me, friend) => {
                     let friend = friend.as_ref().map(|(who, own, on)| (*who, *own, on));
@@ -826,6 +860,7 @@ fn waited(since: &mut Option<Instant>) -> bool {
 }
 
 /// Only the scripts step takes it, so the game may draw meanwhile.
+static TYRES: Mutex<Option<tyres::Tyres>> = Mutex::new(None);
 static GARAGE: Mutex<Option<Garage>> = Mutex::new(None);
 static WARDROBE: Mutex<Option<Wardrobe>> = Mutex::new(None);
 static PROPS: Mutex<Option<props::Props>> = Mutex::new(None);
@@ -841,6 +876,17 @@ fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
 }
 
 static STREET: Mutex<Option<Street>> = Mutex::new(None);
+
+fn with_me<T>(work: impl FnOnce(&mut looks::Me) -> T) -> T {
+    static ME: Mutex<Option<looks::Me>> = Mutex::new(None);
+    let mut me = ME.lock().unwrap_or_else(PoisonError::into_inner);
+    work(me.get_or_insert_default())
+}
+
+fn with_dot<T>(work: impl FnOnce(&mut marks::Dot) -> T) -> T {
+    static DOT: Mutex<marks::Dot> = Mutex::new(marks::Dot::new());
+    work(&mut DOT.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 fn with_street<T>(act: impl FnOnce(&mut Street) -> T) -> T {
     let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1100,10 +1146,6 @@ unsafe fn lead(
         say("the host calls the friend over");
         link.tell(&event);
     }
-    if let Some(event) = us.and_then(|us| st.led.bring(us, friend, now)) {
-        say("the story went on somewhere else, the friend is brought along");
-        link.tell(&event);
-    }
     if let Some(car) = st.led.boards() {
         let car = Some(unsafe { hook::vehicle(car) }).filter(|c| !c.is_null());
         let ours = car.and_then(|car| unsafe {
@@ -1195,6 +1237,12 @@ unsafe fn next_steps() -> Vec<Step> {
         steps.push(Step::Peace);
         steps.push(Step::Film(None));
         steps.extend(darken(&mut state().get_or_insert_default().dark, false));
+        if with_me(|m| m.is_fetching()) {
+            unsafe { with_me(|m| m.stop()) };
+        }
+        if with_dot(|d| d.is_there()) {
+            steps.push(Step::Dot(None));
+        }
         let left = GARAGE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1257,6 +1305,8 @@ unsafe fn next_steps() -> Vec<Step> {
     if let Some(friend) = &mut friend {
         unsafe { trains::along(friend, host) };
     }
+    let dot = friend.as_ref().filter(|_| me.is_some()).map(|f| f.place);
+    steps.push(Step::Dot(dot));
     let story = unsafe { hook::mission_runs() };
     let mission = host && story;
     let us = me.map(|m| unsafe {
@@ -1296,7 +1346,7 @@ unsafe fn next_steps() -> Vec<Step> {
         Some(me) => unsafe { hook::flying(Some(me.person)) },
         None => Vec::new(),
     });
-    let things = with_props(|p| unsafe { p.ours(me, props) });
+    let things = with_props(|p| unsafe { p.ours(me, body.map(|b| b.handle), props) });
     let mut world = host.then(|| unsafe { hook::world(real) });
     if let (Some(world), Some(us), Some(friend)) = (&mut world, &us, &friend) {
         let goal = std::mem::take(&mut world.goal);
@@ -1365,6 +1415,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 cars: their_cars(),
                 live,
             };
+            steps.push(Step::Hands(false, me.map(|m| m.handle)));
             steps.push(Step::Street(shown_cars, people, scene));
         }
         if let (Some(here), Some(link)) = (here, LINK.get())
@@ -1385,6 +1436,7 @@ unsafe fn next_steps() -> Vec<Step> {
             scene: filmed.is_some(),
             live: here.is_none_or(|h| flat(h, friend.place) <= STREET_ENDS),
         };
+        steps.push(Step::Hands(true, me.map(|m| m.handle)));
         steps.push(Step::Share(people.map_or(Vec::new(), |p| p.1), who));
     } else if with_street(|s| s.lends()) {
         steps.push(Step::Share(Vec::new(), street::Players::default()));
@@ -1581,6 +1633,17 @@ unsafe fn next_steps() -> Vec<Step> {
         .map(|(friend, body)| (*body, st.apart, friend.clothes.clone()))
         .or(acting.map(|(body, clothes)| (body, false, clothes)));
     steps.push(Step::Dress(me, dressed));
+    if let Some(me) = me.filter(|_| !host && hook::other_than(facts.played).is_some()) {
+        let trip = TRAVEL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        steps.push(Step::Me(looks::Now {
+            me,
+            character: facts.played,
+            busy: story || trip || trials::flying() || hook::films(),
+        }));
+    }
     match shown {
         Err(why) => st.hidden = why,
         Ok((friend, Someone { person, id, handle })) => {
@@ -1663,6 +1726,9 @@ pub enum Order {
     Later,
     Weather,
     Toast,
+    /// The list of people to look like, and one of them.
+    Looks,
+    Look(usize),
     /// A part of `common.rs`, on or off.
     World(usize),
     /// Whether the friend is a player for the game.
@@ -1764,6 +1830,8 @@ unsafe fn orders() {
                 }
                 None => say("there is no marker on the map"),
             },
+            Order::Look(which) => looks::choose(which),
+            Order::Looks => unsafe { looks::list_people() },
             Order::Fly if travel.is_some() => say("noclip: wait until you have arrived"),
             _ => unsafe { trials::order(order) },
         }
@@ -1925,6 +1993,12 @@ fn report(link: &Link, since: Duration) {
     if unfit > 0 {
         say(&format!(
             "  clothes that would not go on people of the street: {unfit}"
+        ));
+    }
+    let unread = with_street(|s| s.unread());
+    if unread > 0 {
+        say(&format!(
+            "  clothes of people of the street that could not be read: {unread}"
         ));
     }
     if let Some(line) = with_street(|s| s.shares()) {
@@ -2272,18 +2346,20 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     const ALT: i32 = 0x12;
     use menu::Key;
     // Of the number pad, and above the arrows for those who have none.
-    const KEYS: [(i32, Key); 9] = [
+    const KEYS: [(i32, Key); 11] = [
         (F4, Key::Open),
         (0x68, Key::Up),
         (0x21, Key::Up),
         (0x62, Key::Down),
         (0x22, Key::Down),
+        (0x64, Key::Less),
+        (0x66, Key::More),
         (0x65, Key::Choose),
         (0x23, Key::Choose),
         (0x60, Key::Back),
         (0x24, Key::Back),
     ];
-    let mut held = [false; 9];
+    let mut held = [false; 11];
     let mut the_menu = menu::Menu::default();
     let mut screen = overlay::Overlay::default();
     let mut talk_screen = overlay::Overlay::for_talk();

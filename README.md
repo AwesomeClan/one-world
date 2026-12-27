@@ -44,6 +44,26 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.16.0:
+
+- The guest has things of their own, kept on their PC and not in the host's save: looks,
+  clothes, cash, place, and guns with their parts and bullets, for Jason and Lucia apart.
+  The first time they are what the host's save has. Guns in a car's boot are not kept.
+- The guest can look like any person of the game: **F4**, test menu.
+- Bodies one of you picks up and carries are carried in both games.
+- Nobody is moved to the friend by itself any more. A dot with "friend" under it shows on
+  the small and the big map where they are; **F7** and **F5** still take you there.
+- Shop clerks no longer vanish and come back several times a second in the guest's game.
+  That is the likely cause of a guest's game that hung in a gun store.
+- If something the mod asks of the game crashes, that is given up and the game tries to go
+  on. The log says `CAUGHT a crash`. Crashes of the game's own threads are not caught.
+- Tyres stay on the wheels of a friend's car, a car the game could not make is tried again,
+  a thrown knife falls off your friend after a while, and people keep their last known
+  clothes when they can't be read.
+
+Both of you need 0.16.0, it doesn't connect to older versions. Not tried in the real game
+yet: make a manual save first.
+
 New in 0.15.3:
 
 - Fixed a crash that 0.15.2 brought: the game ended when the mod asked whom somebody near
@@ -229,14 +249,15 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.15.3`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.16.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
 - To remove it: close larp and delete `one-world.dll` from `mods`. A guest should read
-  "Saves" below first.
+  "Saves" below first. `one-world-me.txt` there holds the guest's own things.
 
-It turns itself on when both are in the game and takes the guest to the host.
+It turns itself on when both are in the game. A guest who played before is put back where
+they were the last time.
 **F6** turns it on or off, **F7** takes you to your friend, **F8** gets you into
 their car. **F5** is for the host only and brings the friend over.
 **F4** opens the test menu, **T** the chat. While the chat is open, and only then, the mod

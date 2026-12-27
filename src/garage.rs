@@ -16,6 +16,9 @@ const AGAIN: Duration = Duration::from_millis(1500);
 /// How often it is looked at how damaged our car is.
 const LOOK: Duration = Duration::from_millis(100);
 const LATE: Duration = Duration::from_secs(10);
+/// The game makes no car while it has too many. That passes, so it is asked
+/// again after this long: the friend would sit in the air for good.
+const REFUSED: Duration = Duration::from_secs(2);
 
 /// The key is held this long to take the car away from the friend.
 const LONG: Duration = Duration::from_millis(500);
@@ -186,7 +189,7 @@ pub struct Garage {
     drove: Option<u32>,
     ordered: Option<(u32, Instant)>,
     /// A model this game would not make.
-    refused: Option<u64>,
+    refused: Option<(u64, Instant)>,
     number: u32,
     looks: Looks,
     moved_seat: Option<Instant>,
@@ -377,7 +380,17 @@ impl Garage {
         for known in &mut self.list {
             known.vehicle = unsafe { hook::vehicle(known.handle) };
         }
-        self.list.retain(|k| !k.vehicle.is_null());
+        let drives = theirs.map(|c| c.id);
+        self.list.retain(|k| {
+            let there = !k.vehicle.is_null();
+            if !there && drives == Some(k.id) {
+                out.news.push(format!(
+                    "the game took the friend's car away, it counts {} cars",
+                    hook::cars_counted()
+                ));
+            }
+            there
+        });
 
         let mine = me.and_then(|m| unsafe { self.sits(m) });
         if let Some((vehicle, seat)) = mine.filter(|_| friend.is_some()) {
@@ -875,7 +888,9 @@ impl Garage {
             return;
         }
         if hook::waits_for_loading()
-            || self.refused == Some(car.model)
+            || self
+                .refused
+                .is_some_and(|r| r.0 == car.model && r.1.elapsed() < REFUSED)
             || self.ordered.is_some_and(|o| o.1.elapsed() < LATE)
         {
             return;
@@ -887,9 +902,15 @@ impl Garage {
             out.news
                 .push(format!("making the friend's car {:x}", car.model));
         } else {
-            self.refused = Some(car.model);
-            out.news
-                .push(format!("the game can't make the car {:x}", car.model));
+            let again = self.refused.is_some_and(|r| r.0 == car.model);
+            self.refused = Some((car.model, Instant::now()));
+            if !again {
+                out.news.push(format!(
+                    "the game can't make the car {:x} now, it counts {} cars",
+                    car.model,
+                    hook::cars_counted()
+                ));
+            }
         }
     }
 }

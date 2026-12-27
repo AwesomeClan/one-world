@@ -3,6 +3,7 @@
 
 use crate::Order;
 use crate::common;
+use crate::looks;
 use std::time::{Duration, Instant};
 
 /// What the lines are about, as it is now.
@@ -13,13 +14,14 @@ pub struct Now {
     pub flying: bool,
 }
 
-pub const LINES: [(&str, Order); 20] = [
+pub const LINES: [(&str, Order); 21] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
     ("Get into friend's car", Order::Ride),
     ("Take friend's car", Order::Take),
     ("Bring friend here", Order::Bring),
     ("Go to my map marker", Order::Marker),
+    ("Change my character", Order::Looks),
     ("Get a car", Order::GetCar),
     ("Repair my car", Order::Repair),
     ("Full health", Order::Heal),
@@ -44,6 +46,8 @@ pub fn usable(order: Order, now: Now) -> bool {
     match order {
         Order::Toggle => true,
         Order::Bring => now.host && now.on,
+        // The host's looks would go into the save of the story.
+        Order::Looks | Order::Look(_) => !now.host && now.on,
         Order::Later | Order::Weather => now.host || !now.on,
         Order::Friend | Order::Ride | Order::Take => now.on,
         _ => true,
@@ -55,6 +59,9 @@ pub enum Key {
     Open,
     Up,
     Down,
+    /// Many at once, in the long list of people.
+    Less,
+    More,
     Choose,
     Back,
 }
@@ -64,25 +71,57 @@ pub fn newly(held: &mut bool, now: bool) -> bool {
     !std::mem::replace(held, now) && now
 }
 
+/// So many people the menu shows at once.
+pub const PAGE: usize = 14;
+
 #[derive(Default)]
 pub struct Menu {
     pub open: bool,
     pub at: usize,
+    /// The list of people to look like is shown.
+    pub people: bool,
 }
 
 impl Menu {
+    /// Back to the first list, where we came from.
+    fn leave(&mut self) {
+        if std::mem::replace(&mut self.people, false) {
+            let from = LINES.iter().position(|l| l.1 == Order::Looks);
+            self.at = from.unwrap_or(0);
+        }
+    }
+
     pub fn press(&mut self, key: Key, now: Now) -> Option<Order> {
         if key == Key::Open {
             self.open = !self.open;
+            self.leave();
             return None;
         }
         if !self.open {
             return None;
         }
+        let many = if self.people {
+            looks::count()
+        } else {
+            LINES.len()
+        };
         match key {
-            Key::Up => self.at = (self.at + LINES.len() - 1) % LINES.len(),
-            Key::Down => self.at = (self.at + 1) % LINES.len(),
+            Key::Up => self.at = (self.at + many - 1) % many,
+            Key::Down => self.at = (self.at + 1) % many,
+            Key::Less if self.people => self.at = self.at.saturating_sub(PAGE),
+            Key::More if self.people => self.at = (self.at + PAGE).min(many - 1),
+            Key::Less | Key::More => {}
+            Key::Back if self.people => self.leave(),
             Key::Back => self.open = false,
+            Key::Choose if self.people => {
+                return Some(Order::Look(self.at)).filter(|o| usable(*o, now));
+            }
+            Key::Choose if LINES[self.at].1 == Order::Looks => {
+                if usable(Order::Looks, now) {
+                    (self.people, self.at) = (true, 0);
+                    return Some(Order::Looks);
+                }
+            }
             Key::Choose => return Some(LINES[self.at].1).filter(|o| usable(*o, now)),
             Key::Open => {}
         }
