@@ -193,8 +193,34 @@ const CHECKS: Duration = Duration::from_millis(500);
 /// have had it yet.
 const MOST_TRIES: u32 = 40;
 
-/// So many that are not found are named in the log.
-const MOST_NAMED: u32 = 40;
+/// So many of each kind that are not found are named in the log.
+const MOST_NAMED: u32 = 5;
+
+/// How the other side has something stays known for this long.
+const KEPT: Duration = Duration::from_secs(600);
+/// Between two looks at whether one of them is still so here.
+const LOOKS_AGAIN: Duration = Duration::from_secs(3);
+/// One that will not stay so is put right this often.
+const MOST_AGAIN: u32 = 5;
+
+/// How the other side has one thing. What was done here once is not always
+/// what is there later: the game makes things anew, or they never came loose.
+struct Kept {
+    model: u64,
+    /// Where it stood at first.
+    from: [f32; 3],
+    /// Where it came to rest.
+    lies: Option<([f32; 3], [f32; 4])>,
+    off: u64,
+    heard: Instant,
+    looked: Instant,
+    tries: u32,
+}
+
+/// 1 upright, 0 on its side.
+fn up(q: [f32; 4]) -> f32 {
+    1.0 - 2.0 * (q[0] * q[0] + q[1] * q[1])
+}
 
 struct Check {
     id: u32,
@@ -217,6 +243,12 @@ struct Counts {
     /// It was so already.
     already: u32,
     stuck: u32,
+    /// It was right once and had to be put right again.
+    again: u32,
+    /// It hangs on something else here.
+    hangs: u32,
+    /// The same, so nothing was told of it.
+    kept_back: u32,
 }
 
 #[derive(Default)]
@@ -235,6 +267,11 @@ pub struct Broken {
     lost: Vec<Lost>,
     /// How often things of a kind moved by themselves here.
     drifted: HashMap<u64, (u32, Instant)>,
+    kept: Vec<Kept>,
+    /// How many of a kind were named in the log.
+    named: HashMap<u64, u32>,
+    /// The same for those that came off their base here.
+    based: HashMap<u64, u32>,
 }
 
 /// What is to be done to one thing here.
@@ -252,7 +289,139 @@ impl Broken {
         if self.told.len() >= MOST {
             self.told.remove(0);
         }
+        self.keep(&event);
         self.told.push((event, Instant::now()));
+    }
+
+    fn kept(&mut self, model: u64, at: [f32; 3]) -> Option<usize> {
+        self.kept.retain(|k| k.heard.elapsed() < KEPT);
+        self.kept.iter().position(|k| {
+            let lies = k.lies.is_some_and(|l| apart(l.0, at) < SAME);
+            k.model == model && (lies || apart(k.from, at) < SAME)
+        })
+    }
+
+    /// What the other side says of a thing is how it has to be from now on.
+    fn keep(&mut self, event: &Event) {
+        let (model, from, lies, off) = match event {
+            Event::Moved(m) => (m.model, m.from, Some((m.place, m.turn)), 0),
+            Event::Broke(b) => (b.model, b.place, None, b.off),
+            _ => return,
+        };
+        // Each game has its own of those that drift about.
+        if self.drifted.get(&model).is_some_and(|d| d.0 >= DRIFTS) {
+            return;
+        }
+        let now = Instant::now();
+        let at = self.kept(model, from).unwrap_or_else(|| {
+            if self.kept.len() >= MOST {
+                self.kept.remove(0);
+            }
+            self.kept.push(Kept {
+                model,
+                from,
+                lies: None,
+                off: 0,
+                heard: now,
+                looked: now,
+                tries: 0,
+            });
+            self.kept.len() - 1
+        });
+        let kept = &mut self.kept[at];
+        kept.lies = lies.or(kept.lies);
+        kept.off |= off;
+        (kept.heard, kept.looked, kept.tries) = (now, now, 0);
+    }
+
+    /// Whoever moved it last says how it is: this time that was us.
+    fn forget(&mut self, event: &Event) {
+        let (model, from) = match event {
+            Event::Moved(m) => (m.model, m.from),
+            Event::Knocked(k) if k.piece.is_none() => (k.model, k.from),
+            _ => return,
+        };
+        if let Some(at) = self.kept(model, from) {
+            self.kept.remove(at);
+        }
+    }
+
+    /// What is not any more, or never was, as the other side has it.
+    pub fn again(&mut self, model: impl Fn(u32) -> u64) -> Vec<Do> {
+        let mut out = Vec::new();
+        for kept in &mut self.kept {
+            if kept.looked.elapsed() < LOOKS_AGAIN || kept.tries > MOST_AGAIN {
+                continue;
+            }
+            kept.looked = Instant::now();
+            let same = |id: &u32, k: &Known| !k.piece && model(*id) == kept.model;
+            let quiet = |k: &Known| k.flies.is_none() && k.still >= STILL;
+            let there = |k: &Known| apart(place_of(&k.now), kept.from) < SAME;
+            let lies = kept.lies.filter(|(place, turn)| {
+                // Only what can be told apart from one that nobody touched, and
+                // not when it lies there already.
+                let far = apart(*place, kept.from) > 2.0 * SAME;
+                let down = |k: &Known| {
+                    apart(place_of(&k.now), *place) < ALONE && (far || k.now[2][2] < 0.7)
+                };
+                (up(*turn) < 0.7 || far) && !self.known.iter().any(|(id, k)| down(k) && same(id, k))
+            });
+            let stands = |k: &Known| {
+                let tipped = lies.is_some_and(|(_, turn)| up(turn) < 0.7);
+                there(k) && (!tipped || k.now[2][2] > 0.9)
+            };
+            let mut all = self.known.iter_mut();
+            let one = all.find(|(id, k)| {
+                let parts = kept.off & !k.off != 0 && k.from(kept.from) < SAME;
+                same(id, k) && quiet(k) && (parts || lies.is_some() && stands(k))
+            });
+            let Some((id, k)) = one else {
+                let at = |k: &Known| {
+                    let place = place_of(&k.now);
+                    let lies = kept.lies.map_or(kept.from, |l| l.0);
+                    apart(place, lies) < ALONE || apart(place, kept.from) < SAME
+                };
+                let here = self.known.iter().any(|(id, k)| same(id, k) && at(k));
+                if here && std::mem::take(&mut kept.tries) > 0 {
+                    crate::say(&format!(
+                        "signs and the like: {:016x} is as the friend has it now",
+                        kept.model
+                    ));
+                }
+                continue;
+            };
+            kept.tries += 1;
+            let given_up = kept.tries > MOST_AGAIN;
+            let [x, y, z] = kept.from;
+            crate::say(&format!(
+                "signs and the like: {:016x} at {x:.1} {y:.1} {z:.1} is not as the friend has it \
+                 (rooted {}, upright {:.1}, parts off {:x}, there {:x}), {}",
+                kept.model,
+                k.rooted,
+                k.now[2][2],
+                k.off,
+                kept.off,
+                match given_up {
+                    true => "given up".into(),
+                    false => format!("put right, try {}", kept.tries),
+                }
+            ));
+            if given_up {
+                continue;
+            }
+            let missing = kept.off & !k.off;
+            if missing != 0 && k.from(kept.from) < SAME {
+                k.theirs |= missing;
+                out.push(Do::Break(*id, missing));
+            }
+            if let Some((place, turn)) = lies.filter(|_| there(k)) {
+                out.push(Do::Move(*id, place, turn));
+            }
+            k.flies = Some(Flies::Theirs);
+            k.remote_launch = None;
+            k.still = 0;
+        }
+        out
     }
 
     fn flies(&self, id: u32) -> bool {
@@ -421,6 +590,7 @@ impl Broken {
                 }));
             }
         }
+        let all = events.len();
         events.retain(|event| match event {
             Event::Broke(Broke { model, .. })
             | Event::Moved(Moved { model, .. })
@@ -428,6 +598,7 @@ impl Broken {
             | Event::Worn(Worn { model, .. }) => *model != 0,
             _ => false,
         });
+        self.counts.kept_back += (all - events.len()) as u32;
         events
     }
 
@@ -436,6 +607,7 @@ impl Broken {
         let mut out = Vec::new();
         let known = &mut self.known;
         let counts = &mut self.counts;
+        let names = &mut self.named;
         let me = self.me;
         self.told.retain_mut(|(event, since)| {
             let (which, first, piece) = match event {
@@ -461,7 +633,7 @@ impl Broken {
             // Hit before it was first looked at: it did not stand where they say.
             let alone = || {
                 let mut close = known.iter().filter(|(id, k)| {
-                    !k.piece && k.rooted && k.from(first) < ALONE && model(**id) == which
+                    !k.piece && k.from(first) < ALONE && model(**id) == which
                 });
                 let one = close.next().map(|(id, _)| *id);
                 one.filter(|_| close.next().is_none())
@@ -482,7 +654,12 @@ impl Broken {
                 let wait = if piece.is_some() { FRESH } else { WAIT };
                 let waits = since.elapsed() < wait;
                 counts.not_here += u32::from(!waits);
-                if !waits && piece.is_none() && counts.not_here <= MOST_NAMED {
+                let mut unnamed = || {
+                    let named = names.entry(which).or_insert(0);
+                    *named += 1;
+                    *named <= MOST_NAMED
+                };
+                if !waits && piece.is_none() && unnamed() {
                     let kind = known.iter().filter(|(id, _)| model(**id) == which);
                     let kind = kind.map(|(_, k)| k.from(first)).reduce(f32::min);
                     let kind = kind.map_or("none of its kind is here".into(), |far| {
@@ -517,7 +694,6 @@ impl Broken {
                         }
                         thing.local_fall = false;
                         thing.remote_launch = None;
-                        let up = |q: [f32; 4]| 1. - 2. * (q[0] * q[0] + q[1] * q[1]);
                         let tipped = up(moved.turn) < 0.7;
                         let simulated = if tipped {
                             thing.now[2][2] < 0.7
@@ -635,7 +811,8 @@ impl Broken {
             crate::say(&format!(
                 "signs and the like: told {}, heard {}, done here {}, run over by the friend's \
                  car {}, not found here {}, ours counts {}, so already {}, did not come loose {}, \
-                 waiting {}",
+                 waiting {}, put right again {}, hangs on something here {}, not told as it \
+                 hangs on something {}, kept in mind {}",
                 c.told,
                 c.heard,
                 c.done,
@@ -644,7 +821,11 @@ impl Broken {
                 c.ours,
                 c.already,
                 c.stuck,
-                self.told.len()
+                self.told.len(),
+                c.again,
+                c.hangs,
+                c.kept_back,
+                self.kept.len()
             ));
             self.said = Some((c, Instant::now()));
         }
@@ -685,11 +866,19 @@ impl Broken {
         };
         let push = |thing: &Loose| unsafe { hook::push_of(thing.at) };
         let events = self.look(&near, seconds, model, push);
-        events.iter().for_each(|event| link.tell(event));
+        for event in &events {
+            self.forget(event);
+            link.tell(event);
+        }
         self.counts.told += events.len() as u32;
         let which = |id: u32| near.iter().find(|thing| thing.id == id);
-        let mut acts = self.wanted(host, |id| which(id).map_or(0, model));
+        // Also what hangs on something here: it is found, and then left alone.
+        let plain = |thing: &Loose| unsafe { hook::entity_model(thing.at) };
+        let mut acts = self.wanted(host, |id| which(id).map_or(0, plain));
         self.counts.done += acts.len() as u32;
+        let again = self.again(|id| which(id).map_or(0, model));
+        self.counts.again += again.len() as u32;
+        acts.extend(again);
         let last_car = self.their_car.take();
         if !car.is_null() {
             let now = unsafe { hook::matrix(car) };
@@ -741,6 +930,10 @@ impl Broken {
             let Some(thing) = which(id) else {
                 continue;
             };
+            if unsafe { hook::is_held_or_door(thing.at) } {
+                self.counts.hangs += 1;
+                continue;
+            }
             let to = match &act {
                 Do::Knock(_, k) => Some((k.place, k.turn)),
                 Do::Move(_, place, turn) => Some((*place, *turn)),
@@ -761,9 +954,22 @@ impl Broken {
                     None => {}
                 }
             }
+            if thing.rooted && matches!(act, Do::Knock(..) | Do::Move(..)) {
+                let named = self.based.entry(model(thing)).or_insert(0);
+                *named += 1;
+                if *named <= MOST_NAMED {
+                    let [x, y, z] = place_of(&thing.matrix);
+                    let how = unsafe { hook::how_it_stands(thing.at) };
+                    crate::say(&format!(
+                        "signs and the like: {:016x} at {x:.1} {y:.1} {z:.1} comes off its base \
+                         ({how})",
+                        model(thing)
+                    ));
+                }
+            }
             unsafe {
                 match act {
-                    Do::Break(_, parts) => hook::break_parts(hook::handle(thing.at), parts),
+                    Do::Break(_, parts) => hook::break_parts(thing.at, parts),
                     Do::Wear(_, parts) => hook::wear_parts(thing.at, parts),
                     Do::Knock(_, k) => hook::knock(thing.at, k.place, k.turn, k.push, k.spin),
                     // Off its base first, and what still flies here stops.

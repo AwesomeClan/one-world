@@ -44,6 +44,27 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.3:
+
+- Your friend's car near you is a real one now: it drives with the speed, spin and weight of the
+  real car, and a crash pushes both cars, in both games.
+- Towing works both ways, also with somebody sitting in the towed car, and so do trailers.
+- Riding along at high speed no longer stutters.
+- Light poles and signs break off in both games.
+- Punches and cars make the other player react. You still can't hurt each other.
+- Dents on your friend's car, and the radio station of a car you share, follow.
+- Things that fall from somebody who dies are there for both.
+- The logs say much more: where both of you are, every difference between the two games, and
+  which functions of the game ran and how often. The guest's log goes to the host while you
+  play, as before; **F4** switches that off.
+
+If the game closes at the start with this version, put an empty file
+`one-world-no-code-log.txt` into the `mods` folder: it turns the counting of functions off. An
+empty file `one-world-placed-cars.txt` brings back the old way your friend's car is shown.
+
+It connects to 0.17.0, 0.17.1 and 0.17.2, but both of you need 0.17.3 for the new things. Not
+tried in the real game yet.
+
 New in 0.17.2:
 
 - Pick your own name: **F4**, "My name". Your friend sees it above your head and at your
@@ -320,7 +341,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.2`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.3`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -353,6 +374,8 @@ $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create
 ## Build
 
 `cargo build --release`, then rename `one_world.dll` to `one-world.dll`.
+`src/hook_places.rs` here is a short stand-in: a DLL you build yourself counts next to nothing
+of what the game runs, everything else is the same.
 `tests/real_code.rs` needs `POSE_TEST_IMAGE`, larp's image of the game.
 
 Only works with the one build of the game it was made for, and does nothing on others.

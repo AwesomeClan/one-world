@@ -7,6 +7,7 @@ use crate::fight::{About, Looks};
 use crate::garage::{Garage, Someone};
 use crate::hook::{self, Dressing, Handle, List};
 use crate::skeleton::{Skeleton, Source, seen_from};
+use crate::solid;
 use crate::wire::Clothes;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -118,6 +119,15 @@ struct Mood {
     looked: Instant,
 }
 
+/// Cars this close to the one we drive have their weight, and a second of its way
+/// more, up to the most. A bit farther before they lose it.
+const HEAVY: f32 = 18.0;
+const HEAVY_MOST: f32 = 50.0;
+const HEAVY_STAYS: f32 = 6.0;
+/// Between cars the other game moves, metres, and how many the game can take.
+const THROUGH: f32 = 14.0;
+const MOST_THROUGH: usize = 16;
+
 /// Somebody of the host's whom the guest's game has.
 struct Loan {
     heard: Instant,
@@ -145,6 +155,8 @@ pub struct Players {
     pub scene: bool,
     /// The two are together.
     pub live: bool,
+    /// The friend's car, as it is over there.
+    pub car: Option<Car>,
 }
 
 struct CarCopy {
@@ -220,6 +232,8 @@ pub struct Scene {
     pub other: *const u8,
     /// The cars that belong to the two players.
     pub cars: Vec<(u32, Handle, *const u8)>,
+    /// The friend's, as it is over there.
+    pub theirs: Option<Car>,
     /// The street is the host's now.
     pub live: bool,
 }
@@ -233,6 +247,11 @@ pub struct Street {
     pub(crate) towed: Option<u32>,
     told: Option<Instant>,
     dressed: HashMap<u32, Dressed>,
+    /// Which models of people are no animals.
+    human: HashMap<u64, bool>,
+    /// People and animals around the players, and how many of each were told
+    /// about last.
+    around: [[usize; 2]; 2],
     /// How often somebody's clothes could not be read.
     unread: u32,
     looks: Looks,
@@ -267,6 +286,9 @@ pub struct Street {
     swept: Option<Instant>,
     /// Who was here at the last look already.
     strangers: HashSet<u32>,
+    /// People of this game alone that the sweep has to leave, and how often it
+    /// was tried to get rid of them.
+    alone: HashMap<u32, u8>,
     /// People and cars of this game that went away.
     pub removed: u32,
 }
@@ -279,6 +301,16 @@ pub type Poses = Vec<(u32, Option<Arc<Joints>>)>;
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// The game's birds and dogs are people to it as well, and a roof full of birds
+/// took most of the places. They get this many, and more when there are not
+/// enough people: how many of the nearest of each are told about.
+pub fn places(people: usize, animals: usize) -> [usize; 2] {
+    const ANIMALS: usize = 8;
+    const ALL: usize = crate::crowd::MOST_PEOPLE;
+    let animals = animals.min(ANIMALS.max(ALL.saturating_sub(people)));
+    [people.min(ALL - animals), animals]
 }
 
 /// The number of an entity's parts: which kind it is, and its place.
@@ -586,6 +618,26 @@ impl Street {
             .map(|p| p.id)
     }
 
+    /// For the log, what is here of the host's street.
+    pub fn here(&self) -> crate::gaps::Here {
+        let (ours, theirs) = self
+            .people
+            .iter()
+            .partition::<Vec<_>, _>(|p| p.ours.is_some() || p.fell);
+        [
+            self.cars.iter().map(|c| (c.id, c.vehicle)).collect(),
+            theirs.iter().map(|p| (p.id, p.person)).collect(),
+            ours.iter().map(|p| (p.id, p.person)).collect(),
+        ]
+    }
+
+    /// For the log, whom the guest's game has now.
+    pub fn over_there<'a>(&self, people: &'a [Shown]) -> Vec<(&'a Shown, *const u8)> {
+        let lent = people.iter().filter(|p| self.is_lent(p.id));
+        lent.filter_map(|p| Some((p, self.known(true, p.id)?)))
+            .collect()
+    }
+
     pub fn car_copies(&self) -> Vec<(u32, Handle, *const u8)> {
         let cars = self.cars.iter();
         cars.map(|c| (c.id, c.handle, c.vehicle)).collect()
@@ -679,10 +731,16 @@ impl Street {
             .collect();
         let mut fresh = 2;
         let mut people = Vec::new();
-        for (away, id, person) in near(PEOPLE, crate::crowd::MOST_PEOPLE + 2) {
-            if not.contains(&person) || people.len() == crate::crowd::MOST_PEOPLE {
-                continue;
-            }
+        let mut all = near(PEOPLE, usize::MAX);
+        all.retain(|p| !not.contains(&p.2));
+        let (mut some, animals): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|p| unsafe { self.is_human(p.2) });
+        let told = places(some.len(), animals.len());
+        self.around = [[some.len(), animals.len()], told];
+        some.truncate(told[0]);
+        some.extend(animals.into_iter().take(told[1]));
+        some.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (away, id, person) in some {
             let inside = unsafe { hook::vehicle_of(part_number(person)) };
             if !inside.is_null() && unsafe { hook::is_train(hook::entity_model(inside)) } {
                 continue;
@@ -703,6 +761,32 @@ impl Street {
         self.dressed
             .retain(|id, _| people.iter().any(|p| p.seen.id == *id));
         Some((cars, people))
+    }
+
+    /// Asked once for each model.
+    unsafe fn is_human(&mut self, person: *const u8) -> bool {
+        let model = unsafe { hook::entity_model(person) };
+        if let Some(human) = self.human.get(&model) {
+            return *human;
+        }
+        // One without a handle counts as a person until there is one to ask.
+        let Some(handle) = (unsafe { hook::spare_handle(person) }) else {
+            return true;
+        };
+        let human = unsafe { hook::is_human(handle) };
+        self.human.insert(model, human);
+        human
+    }
+
+    /// For the log, the host's side.
+    pub fn around(&self) -> Option<String> {
+        let [[people, animals], [told, beasts]] = self.around;
+        (people + animals > 0).then(|| {
+            format!(
+                "  within {AROUND:.0} m of either player: {people} people, {animals} animals; \
+                 the friend is told of the nearest {told} and {beasts}"
+            )
+        })
     }
 
     /// Reading them is slow: only `fresh` people at a time.
@@ -774,6 +858,7 @@ impl Street {
                 self.sweep(scene);
             } else {
                 self.strangers.clear();
+                self.alone.clear();
             }
             self.move_cars(&cars, scene);
             self.move_people(&people, scene);
@@ -871,6 +956,10 @@ impl Street {
         self.people.retain(|p| {
             let stays = people.iter().any(|s| s.id == p.id && s.model == p.model);
             if !stays {
+                crate::say(&format!(
+                    "street: person {:x} of model {:x} goes away",
+                    p.id, p.model
+                ));
                 unsafe { hook::delete_person(p.handle) };
             }
             stays
@@ -881,6 +970,11 @@ impl Street {
                 || used.contains(&c.vehicle)
                 || cars.iter().any(|s| s.id == c.id && s.model == c.model);
             if !stays {
+                // Written at once, so the last one is known after a crash.
+                crate::say(&format!(
+                    "street: car {:x} of model {:x} goes away",
+                    c.id, c.model
+                ));
                 unsafe { hook::delete_car(c.handle) };
             }
             stays
@@ -956,6 +1050,36 @@ impl Street {
             .map(|p| (unsafe { hook::vehicle_of(part_number(p)) }, p))
             .collect();
         riders.retain(|r| !r.0.is_null());
+        // Around the car we drive they are real ones, that a crash moves.
+        let ours = scene.me.filter(|_| scene.live).and_then(|me| unsafe {
+            let car = hook::vehicle_of(part_number(me.person));
+            let drives = !car.is_null() && hook::seat_of(me.person) == i32::from(crate::car::WHEEL);
+            let fast = drives
+                .then(|| hook::push_of(car))?
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>();
+            Some((
+                place_of(&hook::matrix(car)),
+                (HEAVY + fast.sqrt()).min(HEAVY_MOST),
+            ))
+        });
+        // The friend's car and these have the same way as over there, and there
+        // they hit each other already.
+        let theirs = scene
+            .theirs
+            .and_then(|t| scene.cars.iter().find(|c| c.0 == t.id));
+        let theirs = theirs.filter(|c| solid::is(c.2));
+        if let Some((_, handle, vehicle)) = theirs {
+            let there = place_of(&unsafe { hook::matrix(*vehicle) });
+            let close = |c: &&CarCopy| {
+                crate::skeleton::apart(place_of(&unsafe { hook::matrix(c.vehicle) }), there)
+                    < THROUGH
+            };
+            for copy in self.cars.iter().filter(close).take(MOST_THROUGH) {
+                unsafe { hook::pass_through(*handle, copy.handle) };
+            }
+        }
         for copy in &mut self.cars {
             if self.towed == Some(copy.id) {
                 if std::mem::take(&mut copy.frozen) {
@@ -967,11 +1091,20 @@ impl Street {
             let Some(to) = cars.iter().find(|c| c.id == copy.id) else {
                 continue;
             };
-            if !std::mem::replace(&mut copy.frozen, true) {
-                unsafe { hook::freeze(copy.handle, true) };
+            let more = if solid::is(copy.vehicle) {
+                HEAVY_STAYS
+            } else {
+                0.0
+            };
+            let solid = ours
+                .is_some_and(|(at, far)| crate::skeleton::apart(at, to.place) < far + more)
+                && unsafe { solid::may(copy.vehicle, copy.handle, scene.here, to.place) };
+            if std::mem::replace(&mut copy.frozen, !solid) == solid {
+                unsafe { hook::freeze(copy.handle, !solid) };
             }
             // Parked ones cost nothing.
-            if copy.put.replace((to.place, to.turn)) == Some((to.place, to.turn)) {
+            let put = (!solid).then_some((to.place, to.turn));
+            if std::mem::replace(&mut copy.put, put) == put && !solid {
                 continue;
             }
             let inside: Vec<*const u8> = riders
@@ -979,7 +1112,12 @@ impl Street {
                 .filter(|r| r.0 == copy.vehicle)
                 .map(|r| r.1)
                 .collect();
-            unsafe { hook::drive(copy.vehicle, to, &inside) };
+            unsafe {
+                match solid {
+                    true => solid::drive(copy.handle, copy.vehicle, to, &inside, true),
+                    false => hook::drive(copy.vehicle, to, &inside),
+                }
+            }
         }
     }
 
@@ -1675,6 +1813,82 @@ impl Street {
         }
     }
 
+    /// People of this game that the friend can't see and the sweep leaves, such
+    /// as those a script made. Whoever of them fights our player, or is aimed
+    /// at, goes: to the friend our player would fight nobody.
+    unsafe fn only_here(
+        &mut self,
+        all: &[(u32, *const u8)],
+        ours: &HashSet<*const u8>,
+        scene: &Scene,
+    ) {
+        const TRIES: u8 = 3;
+        let Some(me) = scene.me else {
+            return;
+        };
+        let aimed = unsafe { hook::aimed_person() };
+        let mut there = HashSet::new();
+        for (id, person) in all.iter().filter(|e| !ours.contains(&e.1)) {
+            // Made just now, and not yet known as a copy.
+            let model = unsafe { hook::entity_model(*person) };
+            let comes = self.ordered.iter().any(|o| !o.car && o.model == model);
+            if comes || unsafe { hook::by_chance(*person) || hook::dead(*person) } {
+                continue;
+            }
+            there.insert(*id);
+            let name = unsafe { hook::hook_world::name_of(*person) };
+            let new = !self.alone.contains_key(id);
+            let tries = self.alone.entry(*id).or_insert(0);
+            if new {
+                let (why, held) = unsafe { hook::made_for(*person) };
+                let place = place_of(&unsafe { hook::matrix(*person) });
+                let far = scene.here.map_or(f32::INFINITY, |h| flat(h, place));
+                crate::say(&format!(
+                    "street: only here: {id}, model {model:016x}, made for {why}, held by a \
+                     script {held}, name {:08x}, in a car {}, {far:.0} m from us",
+                    name.unwrap_or(0),
+                    !unsafe { hook::vehicle_of(part_number(*person)) }.is_null(),
+                ));
+                continue;
+            }
+            if name.is_some() || *tries >= TRIES {
+                continue;
+            }
+            // Asked only of those with a handle: whoever has a task from a
+            // script has one.
+            let after = unsafe {
+                hook::has_handle(*person) && hook::is_after(hook::handle(*person), me.handle)
+            };
+            let how = match (after, aimed == *person) {
+                (true, _) => "is after us",
+                (_, true) if crate::common::story_there() => "is aimed at",
+                _ => continue,
+            };
+            *tries += 1;
+            let gone = unsafe { hook::remove_person(*person) };
+            self.removed += u32::from(gone);
+            // Then at least nobody the friend can't see is a danger to us.
+            if !gone && *tries == TRIES {
+                unsafe {
+                    let handle = hook::handle(*person);
+                    if handle != Handle::default() {
+                        hook::set_health(*person, handle, 0);
+                        hook::hook_world::show(handle, false);
+                    }
+                }
+            }
+            crate::say(&format!(
+                "street: {id} is only here and {how}: {}",
+                match (gone, *tries == TRIES) {
+                    (true, _) => "taken away",
+                    (_, true) => "the game keeps them, dead and not shown now",
+                    _ => "the game keeps them, trying again",
+                }
+            ));
+        }
+        self.alone.retain(|id, _| there.contains(id));
+    }
+
     /// Takes this game's own street away: only what it made by chance and no
     /// script holds on to, and only what was here at the last look too.
     unsafe fn sweep(&mut self, scene: &Scene) {
@@ -1696,10 +1910,12 @@ impl Street {
             |e: &(u32, *const u8)| !ours.contains(&e.1) && unsafe { hook::by_chance(e.1) };
         // Not those with a name, like who stands behind a counter: a shop puts
         // them up again at once, and that went on for as long as one was near.
+        let all = everyone.clone();
         let people: Vec<_> = everyone
             .into_iter()
             .filter(|e| stranger(e) && unsafe { hook::hook_world::name_of(e.1) }.is_none())
             .collect();
+        unsafe { self.only_here(&all, &ours, scene) };
         // Those with somebody in them have to wait until they are gone.
         let cars: Vec<_> = unsafe { hook::everyone(hook::CARS) }
             .into_iter()

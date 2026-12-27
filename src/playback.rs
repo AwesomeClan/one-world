@@ -171,8 +171,9 @@ fn jumps(a: &Player, b: &Player) -> bool {
 
 fn between(a: &Player, b: &Player, part: f32) -> Player {
     use std::f32::consts::{PI, TAU};
-    let changed = a.body.slots != b.body.slots || a.body.pieces != b.body.pieces;
-    if jumps(a, b) || a.seat != b.seat || a.character != b.character || changed {
+    // Then only the pose has to wait for the next moment: a car must not.
+    let same = a.body.slots == b.body.slots && a.body.pieces == b.body.pieces;
+    if jumps(a, b) || a.seat != b.seat || a.character != b.character {
         return Player {
             shot: shot_between(a.shot.as_ref(), b.shot.as_ref(), part),
             ..a.clone()
@@ -197,6 +198,15 @@ fn between(a: &Player, b: &Player, part: f32) -> Player {
             blend(&mut parts.pose, &to.pose, part);
         }
     }
+    if let (Some(towed), Some(to)) = (out.trailer.as_mut(), b.trailer)
+        && towed.id == to.id
+        && flat(towed.place, to.place) < CAR_JUMP
+    {
+        for i in 0..3 {
+            towed.place[i] += (to.place[i] - towed.place[i]) * part;
+        }
+        towed.turn = car::turn_between(towed.turn, to.turn, part);
+    }
     if let (Some(ride), Some(to)) = (out.ride.as_mut(), b.ride)
         && (ride.train, ride.carriage) == (to.train, to.carriage)
     {
@@ -209,7 +219,9 @@ fn between(a: &Player, b: &Player, part: f32) -> Player {
         *lean = car::turn_between(*lean, to, part);
     }
     out.heading += ((b.heading - a.heading + PI).rem_euclid(TAU) - PI) * part;
-    blend(&mut out.body.pose, &b.body.pose, part);
+    if same {
+        blend(&mut out.body.pose, &b.body.pose, part);
+    }
     for thing in &mut out.things {
         let to = b
             .things

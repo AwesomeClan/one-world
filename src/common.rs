@@ -534,7 +534,7 @@ pub fn holds() -> bool {
     !is_on(STARTS) || story_there()
 }
 
-fn story_there() -> bool {
+pub fn story_there() -> bool {
     let story = gate().story;
     !story.is_some_and(|(runs, at)| !runs && at.elapsed() < OLD)
 }
@@ -590,9 +590,20 @@ pub struct Scene {
 }
 
 impl Clerks {
+    /// `story`: a mission of the host runs. The host's own people are the only
+    /// ones then: the guest sees those, and what the guest's game does with its
+    /// own of the same name is nothing to the mission.
+    ///
     /// # Safety
     /// See `hook::set_clock`; `all` is of this frame.
-    unsafe fn step(&mut self, link: &Link, host: bool, all: &[One], me: [f32; 3], now: Instant) {
+    unsafe fn step(
+        &mut self,
+        link: &Link,
+        [host, story]: [bool; 2],
+        all: &[One],
+        me: [f32; 3],
+        now: Instant,
+    ) {
         /// Closer than this we ask what they are up to.
         const CLOSE: f32 = 25.0;
         let aimed = unsafe { hook::aimed_person() };
@@ -634,6 +645,9 @@ impl Clerks {
             link.tell(&Event::Common(Told::People(known.clone())));
             self.told = Some((known, now));
         }
+        if host && story {
+            return;
+        }
         let theirs = self
             .theirs
             .as_ref()
@@ -652,13 +666,17 @@ impl Clerks {
                 continue;
             };
             // The host's game has no copies of the guest's people.
-            let theirs = !host && their.how & BUSY != 0 && !self.busy.contains_key(name);
+            let deals = their.how & BUSY != 0 && !self.busy.contains_key(name);
+            let theirs = !host && (story || deals);
             unsafe {
                 if theirs && !one.dead {
                     if self.hidden.get(name) != Some(&handle) {
-                        crate::say(&format!("world: the friend deals with clerk {name:08x}"));
+                        crate::say(&format!(
+                            "world: {name:08x} is the friend's now, ours is not shown"
+                        ));
                         self.hidden.insert(*name, handle);
                         world::show(handle, false);
+                        hook::protect(handle, true);
                     }
                 } else {
                     left_out.push(their.id);
@@ -702,7 +720,10 @@ impl Clerks {
         if let Some(handle) = self.hidden.remove(&name)
             && !unsafe { hook::person(handle) }.is_null()
         {
-            unsafe { world::show(handle, true) };
+            unsafe {
+                world::show(handle, true);
+                hook::protect(handle, false);
+            }
         }
     }
 
@@ -881,6 +902,55 @@ impl Loot {
     }
 }
 
+/// Weapons that fall to the ground beside the dead of the host's game, also in
+/// the middle of a mission. The guest's game has only their copies, and a copy
+/// drops nothing.
+#[derive(Default)]
+struct Drops {
+    /// When each was first seen dead.
+    dead: HashMap<u32, Instant>,
+    looked: Option<Instant>,
+}
+
+impl Drops {
+    const LOOKS: Duration = Duration::from_millis(250);
+    /// As far as this from one of the players, metres.
+    const CLOSE: f32 = 50.0;
+    /// So far from the body.
+    const FALLS: f32 = 3.0;
+
+    /// # Safety
+    /// In place of the game's scripts step.
+    unsafe fn step(&mut self, me: [f32; 3], friend: [f32; 3], now: Instant) {
+        if self.looked.is_some_and(|t| now - t < Drops::LOOKS) {
+            return;
+        }
+        self.looked = Some(now);
+        let mut there = HashSet::new();
+        for (id, person) in unsafe { hook::everyone(3) } {
+            let place = place_of(&unsafe { hook::matrix(person) });
+            let close = apart(place, me) < Drops::CLOSE || apart(place, friend) < Drops::CLOSE;
+            if !close || !unsafe { hook::dead(person) } {
+                continue;
+            }
+            there.insert(id);
+            if now - *self.dead.entry(id).or_insert(now) > Loot::FALLS {
+                continue;
+            }
+            for gun in unsafe { hook::loose_guns(place, Drops::FALLS) } {
+                if let Some(handle) = unsafe { hook::spare_handle(gun) } {
+                    crate::say(&format!(
+                        "things: a weapon lies beside {id}, {:.1} m from the body, told",
+                        apart(place_of(&unsafe { hook::matrix(gun) }), place)
+                    ));
+                    crate::with_props(|p| p.fell(handle));
+                }
+            }
+        }
+        self.dead.retain(|id, _| there.contains(id));
+    }
+}
+
 /// Doors, marks and pieces of the map that an event of the guest's game sets,
 /// for the host. The other way round `battle.rs` does it.
 #[derive(Default)]
@@ -953,6 +1023,7 @@ pub struct Common {
     clerks: Clerks,
     tills: Tills,
     loot: Loot,
+    drops: Drops,
     places: Places,
 }
 
@@ -1043,9 +1114,25 @@ impl Common {
         let me = scene
             .me
             .map_or(std::ptr::null(), |m| unsafe { hook::person(m.handle) });
+        const QUICK: Duration = Duration::from_millis(250);
+        let body = || {
+            scene
+                .body
+                .map_or(std::ptr::null(), |b| unsafe { hook::person(b.handle) })
+        };
+        if scene.host && !me.is_null() && is_on(LOOT) {
+            let ours = place_of(&unsafe { hook::matrix(me) });
+            unsafe { self.drops.step(ours, friend, now) };
+        }
         if story || me.is_null() {
-            if self.on {
+            if self.on || me.is_null() {
                 unsafe { self.rest() };
+            }
+            if !me.is_null() && is_on(CLERKS) && self.quick.is_none_or(|t| now - t >= QUICK) {
+                self.quick = Some(now);
+                let ours = place_of(&unsafe { hook::matrix(me) });
+                let all = unsafe { people(scene.host, [me, body()], ours, friend) };
+                unsafe { self.clerks.step(link, [scene.host, true], &all, ours, now) };
             }
             return;
         }
@@ -1060,18 +1147,14 @@ impl Common {
         if is_on(LOOT) {
             unsafe { self.tills.step(link, ours, now) };
         }
-        const QUICK: Duration = Duration::from_millis(250);
         if self.quick.is_some_and(|t| now - t < QUICK) {
             return;
         }
         self.quick = Some(now);
-        let body = scene
-            .body
-            .map_or(std::ptr::null(), |b| unsafe { hook::person(b.handle) });
-        let all = unsafe { people(scene.host, [me, body], ours, friend) };
+        let all = unsafe { people(scene.host, [me, body()], ours, friend) };
         unsafe {
             if is_on(CLERKS) {
-                self.clerks.step(link, scene.host, &all, ours, now);
+                self.clerks.step(link, [scene.host, false], &all, ours, now);
             } else {
                 self.clerks.stop();
             }

@@ -13,6 +13,7 @@ pub mod broken;
 pub mod car;
 pub mod cash;
 pub mod chat;
+pub mod clock;
 pub mod common;
 pub mod crowd;
 pub mod dented;
@@ -21,6 +22,7 @@ pub mod doors;
 pub mod drawn;
 pub mod effect;
 pub mod fight;
+pub mod gaps;
 pub mod garage;
 pub mod hook;
 pub mod law;
@@ -38,10 +40,12 @@ pub mod props;
 pub mod saves;
 pub mod seal;
 pub mod second;
+pub mod seen;
 pub mod setup;
 pub mod shed;
 pub mod shove;
 pub mod skeleton;
+pub mod solid;
 pub mod stand_in;
 pub mod store;
 pub mod story;
@@ -194,6 +198,10 @@ struct Counts {
     posed: u32,
     /// The friend's bones the last time, see `Posed`.
     worn: (usize, usize),
+    /// From where the friend's car was put to where it is drawn, and from there
+    /// to our own player who rides in it.
+    car_drawn: Spread,
+    rides: Spread,
     /// The same for the friend's car.
     car_posed: u32,
     /// The same for people of the street, and those without a pose.
@@ -238,6 +246,9 @@ struct State {
     /// The street is the host's.
     street_live: bool,
     counts: Counts,
+    time: clock::Clock,
+    /// How the friend's car goes here, for the log.
+    glide: clock::Glide,
     asked_switch: Option<Instant>,
     effect: effect::Effect,
     stand_in: stand_in::StandIn,
@@ -273,6 +284,8 @@ struct State {
     stepped: Option<Instant>,
     /// When the log last said who and what is around us.
     around: Option<Instant>,
+    /// When the log last said where both players are, and those places.
+    both: Option<(Instant, [[f32; 3]; 2])>,
     notices: notice::Notices,
 }
 
@@ -408,6 +421,10 @@ unsafe fn look(drawable: *const u8) {
         st.parts = Some(unsafe { source_of(&skel) });
     }
     let theirs = entity as usize == st.theirs;
+    if theirs && let Some(put) = st.glide.put() {
+        let drawn = skeleton::apart(put, unsafe { place_of(entity) });
+        st.counts.car_drawn.add(drawn);
+    }
     if theirs
         || st
             .car_posed
@@ -433,6 +450,10 @@ unsafe fn look(drawable: *const u8) {
     };
     let place = unsafe { place_of(entity) };
     if unsafe { hook::is_player(id) } {
+        if st.seat.is_some() && st.car.is_none() && st.theirs != 0 {
+            let car = unsafe { place_of(st.theirs as *const u8) };
+            st.counts.rides.add(skeleton::apart(place, car));
+        }
         if on && st.drawn.is_none() {
             let heading = unsafe { heading_of(entity) };
             // In a scene of the host's the picture shows another pose.
@@ -686,6 +707,10 @@ unsafe extern "system" fn after_scripts() {
         }
         Err(_) => failed(),
     }
+    hook::busy(|| unsafe {
+        solid::tidy();
+        seen::step();
+    });
 }
 
 enum Step {
@@ -834,11 +859,20 @@ impl Step {
                     Act::Stars(to) => hook::set_stars(to),
                 },
                 Step::Street(cars, people, scene) => {
-                    pose_street(with_street(|s| s.show(&cars, &people, &scene)));
+                    let (poses, mut here) =
+                        with_street(|s| (s.show(&cars, &people, &scene), s.here()));
+                    pose_street(poses);
+                    here[0].extend(scene.cars.iter().map(|c| (c.0, c.2)));
+                    with_gaps(|g| g.guest(&here, (&cars, &people), &scene));
                 }
                 Step::Share(people, who) => {
                     if let Some(link) = LINK.get() {
                         pose_street(with_street(|s| s.share(link, &people, &who)));
+                        let cars: Vec<_> = their_cars().iter().map(|c| (c.0, c.2)).collect();
+                        let lent = with_street(|s| s.over_there(&people));
+                        if who.friend.is_some() {
+                            with_gaps(|g| g.host(who.car.as_ref(), &cars, &lent));
+                        }
                     }
                 }
                 Step::Me(now) => {
@@ -927,6 +961,12 @@ fn with_dot<T>(work: impl FnOnce(&mut marks::Dot) -> T) -> T {
 fn with_street<T>(act: impl FnOnce(&mut Street) -> T) -> T {
     let mut street = STREET.lock().unwrap_or_else(PoisonError::into_inner);
     act(street.get_or_insert_default())
+}
+
+fn with_gaps<T>(act: impl FnOnce(&mut gaps::Gaps) -> T) -> T {
+    static GAPS: Mutex<Option<gaps::Gaps>> = Mutex::new(None);
+    let mut gaps = GAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    act(gaps.get_or_insert_default())
 }
 
 static BATTLE: Mutex<Option<battle::Battle>> = Mutex::new(None);
@@ -1215,6 +1255,22 @@ unsafe fn release(target: &Target) -> Vec<Step> {
     steps
 }
 
+/// Which moment this frame is, learned from a car that we drive ourselves.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn keep_time(link: &Link, me: Option<Someone>) {
+    let drives = me.and_then(|m| unsafe {
+        let car = hook::vehicle_of(m.id);
+        let ours = !car.is_null() && hook::seat_of(m.person) == i32::from(car::WHEEL);
+        ours.then(|| Some((car_id(car)?, place_of(car))))?
+    });
+    let game = unsafe { hook::game_time() };
+    let mut guard = state();
+    let clock = &mut guard.get_or_insert_default().time;
+    link.frame(clock.step(link.now(), game, drives));
+}
+
 /// Follows the host's black screen, but not for ever.
 fn darken(ours: &mut Option<(Instant, bool)>, wanted: bool) -> Option<Step> {
     match (&mut *ours, wanted) {
@@ -1306,6 +1362,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 body,
                 other: std::ptr::null(),
                 cars: their_cars(),
+                theirs: None,
                 live: false,
             };
             steps.push(Step::Street(Vec::new(), Vec::new(), scene));
@@ -1333,8 +1390,11 @@ unsafe fn next_steps() -> Vec<Step> {
         return steps;
     }
     let facts = unsafe { hook::facts() };
-    let mut friend = LINK.get().and_then(Link::friend);
     let me = unsafe { someone(facts.me as *const u8) };
+    if let Some(link) = LINK.get() {
+        unsafe { keep_time(link, me) };
+    }
+    let mut friend = LINK.get().and_then(Link::friend);
     let real =
         unsafe { someone(facts.person as *const u8) }.filter(|b| !unsafe { hook::is_player(b.id) });
     let host = HOST.load(Ordering::Relaxed);
@@ -1450,6 +1510,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 body,
                 other: facts.person as *const u8,
                 cars: their_cars(),
+                theirs: friend.as_ref().and_then(|f| f.car),
                 live,
             };
             steps.push(Step::Hands(false, me.map(|m| m.handle)));
@@ -1472,6 +1533,7 @@ unsafe fn next_steps() -> Vec<Step> {
             both: [me, body].map(|p| p.map(|p| p.handle)),
             scene: filmed.is_some(),
             live: here.is_none_or(|h| flat(h, friend.place) <= STREET_ENDS),
+            car: friend.car,
         };
         steps.push(Step::Hands(true, me.map(|m| m.handle)));
         steps.push(Step::Share(people.map_or(Vec::new(), |p| p.1), who));
@@ -1533,6 +1595,16 @@ unsafe fn next_steps() -> Vec<Step> {
         st.parts = None;
     }
     st.theirs = cars.theirs;
+    if let Some(car) = friend
+        .as_ref()
+        .and_then(|f| f.car)
+        .filter(|_| st.theirs != 0)
+        && let Some(link) = LINK.get()
+    {
+        let here = unsafe { place_of(st.theirs as *const u8) };
+        let now = link.moment().drawn;
+        st.glide.step(car.id, car.place, here, now);
+    }
     st.their_parts = friend.as_ref().and_then(|f| f.parts.clone());
     let slips = friend.as_ref().map(|f| f.slips.clone());
     hook::show_slips(st.theirs, slips.unwrap_or_default());
@@ -1638,6 +1710,17 @@ unsafe fn next_steps() -> Vec<Step> {
             aim: f.aim,
         });
         unsafe { st.notices.step(host, m, them) };
+    }
+    if let (Some(m), Some(f)) = (me, &friend)
+        && st.both.is_none_or(|b| b.0.elapsed() >= BOTH)
+    {
+        let now = Instant::now();
+        let place = unsafe { place_of(m.person) };
+        let before = st.both.replace((now, [place, f.place]));
+        let before = before.map(|(then, places)| (places, (now - then).as_secs_f32()));
+        let us = us.as_ref().map_or(f32::NAN, |u| u.heading);
+        let cars = [cars.ours, cars.theirs];
+        unsafe { say_both((m, place, us), (st.played, st.seat), f, body, cars, before) };
     }
     if let Some(m) = me
         && st.around.is_none_or(|t| t.elapsed() >= AROUND)
@@ -2082,6 +2165,79 @@ unsafe fn damage(car: *const u8) -> Option<String> {
 /// Between two looks at who and what is around us, for the log.
 const AROUND: Duration = Duration::from_secs(10);
 
+/// The same for where both players are.
+const BOTH: Duration = Duration::from_secs(5);
+
+/// Where both players are, how far off the friend's body is here, and what
+/// weather and radio stations each game has.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn say_both(
+    (me, place, heading): (Someone, [f32; 3], f32),
+    (played, seat): (u32, Option<Seat>),
+    friend: &Player,
+    body: Option<Someone>,
+    cars: [usize; 2],
+    before: Option<([[f32; 3]; 2], f32)>,
+) {
+    let ride = unsafe { hook::vehicle_of(me.id) };
+    let model = match ride.is_null() {
+        true => 0,
+        false => unsafe { hook::entity_model(ride) },
+    };
+    let us = gaps::Side {
+        who: name_of(played),
+        place,
+        heading,
+        health: unsafe { hook::health(me.person) },
+        seat,
+        model,
+        clock: unsafe { hook::facts() }.clock,
+    };
+    let them = gaps::Side {
+        who: name_of(friend.character),
+        place: friend.place,
+        heading: friend.heading,
+        health: friend.health,
+        seat: friend.seat,
+        model: friend.car.map_or(0, |c| c.model),
+        clock: friend.clock,
+    };
+    let time = LINK.get().map_or(0, Link::time);
+    say(&format!(
+        "both at {time}: {}",
+        gaps::both(&us, &them, before)
+    ));
+    let here = body.map_or("none".into(), |b| unsafe {
+        let [x, y, z] = place_of(b.person);
+        let off = skeleton::apart([x, y, z], friend.place);
+        let health = hook::health(b.person);
+        format!("at {x:.1} {y:.1} {z:.1}, {off:.2} m off, health {health}")
+    });
+    let weather = |w: Option<world::Weather>| match w {
+        Some(w) => format!("{:08x} to {:08x} {:.2}", w.from, w.to, w.part),
+        None => "not known".into(),
+    };
+    let ours = weather(unsafe { hook::world(None) }.weather);
+    let theirs = friend.world.as_ref().map(|w| weather(w.weather));
+    let theirs = theirs.map_or(String::new(), |w| format!(", the host's {w}"));
+    let radio = |car: usize| match car {
+        0 => "no car".into(),
+        car => match unsafe { hook::tuned(car as *const u8) } {
+            Some(tuned) => tuned.to_string(),
+            None => "no radio".into(),
+        },
+    };
+    let asked = friend.car.map_or(0, |c| c.lamps.radio);
+    say(&format!(
+        "  the friend's body here: {here}; weather {ours}{theirs}; radio of our car: {}; of the \
+         friend's: {asked:08x} over there, here {}",
+        radio(cars[0]),
+        radio(cars[1])
+    ));
+}
+
 /// The nearest people, cars and things with the numbers the host has them by,
 /// so that the logs of both games can be laid side by side. `own` is what only
 /// this game has.
@@ -2193,6 +2349,7 @@ fn report(link: &Link, since: Duration) {
     let c = std::mem::take(&mut st.counts);
     let (hidden, played) = (st.hidden, st.played);
     let brief = std::mem::take(&mut st.brief);
+    let (glide, clock) = (st.glide.told(), st.time.told());
     drop(guard);
     let connected = if link.connected() {
         "connected"
@@ -2240,6 +2397,15 @@ fn report(link: &Link, since: Duration) {
             "  their clothes: {} bones as over there, {} carried along, {} the game left out",
             c.worn.0, c.worn.1, c.left_out
         ));
+    }
+    if let Some(line) = glide {
+        say(&format!(
+            "{line}; from there to where it was drawn, m: {}; from it to us: {}",
+            c.car_drawn, c.rides
+        ));
+    }
+    if let Some(line) = clock {
+        say(&line);
     }
     let (people, cars, removed) = with_street(|s| {
         let (people, cars) = s.count();
@@ -2291,6 +2457,12 @@ fn report(link: &Link, since: Duration) {
         say(&format!(
             "  clothes of people of the street: {read} known, {not} not known, {unread} times not to be read"
         ));
+    }
+    if friend.is_some()
+        && HOST.load(Ordering::Relaxed)
+        && let Some(line) = with_street(|s| s.around())
+    {
+        say(&line);
     }
     if let Some(line) = with_street(|s| s.shares()) {
         say(&line);
@@ -2349,6 +2521,12 @@ fn report(link: &Link, since: Duration) {
     }
     if let Some(line) = link::told_and_heard() {
         say(&line);
+    }
+    if let Some((many, since)) = link.waits().filter(|w| w.1 >= Duration::from_secs(1)) {
+        say(&format!(
+            "  TROUBLE: {many} events wait for the friend's game, the oldest for {:.1} s",
+            since.as_secs_f32()
+        ));
     }
     let lost = n.lost_events.load(Ordering::Relaxed);
     if lost > 0 {
@@ -2529,6 +2707,11 @@ pub fn talk_key(key: chat::Typed) {
             );
         }
     });
+}
+
+/// The time both games count, 0 without a connection.
+fn link_time() -> u64 {
+    LINK.get().map_or(0, Link::time)
 }
 
 /// The friend takes the car we drive.

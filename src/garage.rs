@@ -4,6 +4,7 @@
 use crate::car::{Car, PRESET, Seat, WHEEL, place_of, turn_of};
 use crate::fight::{Hurt, Looks};
 use crate::hook::{self, Handle};
+use crate::solid;
 use crate::street::Street;
 use crate::wire::Player;
 use std::time::{Duration, Instant};
@@ -146,6 +147,11 @@ const COMES: f32 = 130.0;
 const TAKEN: f32 = 60.0;
 /// Farther from the host than this there may be no ground under it.
 const LOOSE: f32 = 150.0;
+/// A tow truck or a helicopter and what hangs on it, metres. The other side
+/// throws away what says more than 35.
+const TOWS: f32 = 33.0;
+/// A towed one that is farther off here is another matter.
+const HUNG: f32 = 15.0;
 /// So many cars the guest left are remembered.
 const LEFT: usize = 6;
 
@@ -174,6 +180,12 @@ pub enum Work {
     Freeze(Handle, bool),
     Paint(Handle, u32),
     Drive(*const u8, Car, Vec<*const u8>),
+    /// The same for one that goes there by its own weight.
+    Roll(Handle, *const u8, Car, Vec<*const u8>),
+    /// These two go through each other in this step.
+    Through(Handle, Handle),
+    /// It hangs on our hook, with the friend in it.
+    Pulled(Handle),
     Sit(Handle, Handle, i8),
     /// Walks to the door and gets in.
     Enter(Handle, Handle, i8),
@@ -192,6 +204,11 @@ impl Work {
                 Work::Freeze(car, on) => hook::freeze(car, on),
                 Work::Paint(car, preset) => hook::paint(car, preset),
                 Work::Drive(vehicle, to, riders) => hook::drive(vehicle, &to, &riders),
+                Work::Roll(car, vehicle, to, riders) => {
+                    solid::drive(car, vehicle, &to, &riders, false)
+                }
+                Work::Through(one, other) => hook::pass_through(one, other),
+                Work::Pulled(car) => solid::pulled(car),
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
                 Work::Enter(who, car, seat) => hook::get_in(who, car, seat),
                 Work::Hurt(car, to) => {
@@ -232,6 +249,11 @@ pub struct Garage {
     pub ride: bool,
     press: Press,
     threatened: Option<(u32, Instant)>,
+    /// What hangs on our car, and what of this game hangs on the friend's.
+    tows: Option<u32>,
+    hung: Option<u32>,
+    /// What we drive, since when, and whether the log has it.
+    wheel: Option<(u32, Instant, bool)>,
     /// The car of the street we are getting into, since when, and when that was
     /// last seen.
     jack: Option<(u32, Instant, Instant)>,
@@ -536,6 +558,17 @@ impl Garage {
             out.seat = Some((id, seat));
             if seat == WHEEL {
                 self.drove = Some(id);
+                let since = self.wheel.filter(|w| w.0 == id).map(|w| w.1);
+                let since = since.unwrap_or_else(Instant::now);
+                // Said when it is let go of, some steps after we got in.
+                if self.wheel.is_none_or(|w| w.0 != id || !w.2) {
+                    let say = since.elapsed() > Duration::from_secs(1);
+                    self.wheel = Some((id, since, say));
+                    if say {
+                        let what = unsafe { hook::machine(vehicle) };
+                        out.news.push(format!("we drive {id:x}: {what}"));
+                    }
+                }
             }
         }
         // A driver of the host's street who is dragged out is not put back, and
@@ -592,6 +625,7 @@ impl Garage {
             }
         }
         let at_wheel = out.seat.filter(|s| s.1 == WHEEL).map(|s| s.0);
+        self.wheel.take_if(|_| at_wheel.is_none());
         // Player and crowd snapshots arrive independently. Never let a
         // stale street pose reclaim the other player's seat.
         street.remote_seat = their_seat;
@@ -772,8 +806,43 @@ impl Garage {
             out.news.push(news.into());
         }
 
+        // What hangs on our car goes where that pulls it.
+        let tows = at_wheel
+            .and_then(|id| self.by_id(id))
+            .map(|k| (k.id, k.handle, k.vehicle));
+        let towed = tows.and_then(|(truck, handle, _)| {
+            let towed = unsafe { hook::towed(handle) };
+            if towed.is_null() {
+                return None;
+            }
+            let id = match self.id_of(towed) {
+                Some(id) => id,
+                None => unsafe { street.id_of(host, towed) }?,
+            };
+            (id != truck).then_some((id, towed))
+        });
+        let now = towed.map(|t| t.0);
+        if self.tows != now {
+            let what = |id: u32| match theirs.is_some_and(|c| c.id == id) {
+                true => format!("the friend's car {id:x}"),
+                false => format!("car {id:x}"),
+            };
+            out.news.push(match (self.tows, now) {
+                (_, Some(id)) => format!("we tow {} now", what(id)),
+                (Some(id), None) => format!("we don't tow {} any more", what(id)),
+                (None, None) => String::new(),
+            });
+            self.tows = now;
+        }
+
         // Cars go where the friend has them, the others belong to the game.
         for known in &mut self.list {
+            if theirs.is_some_and(|c| c.id == known.id) && now == Some(known.id) {
+                known.frozen = false;
+                out.theirs = known.vehicle as usize;
+                out.work.push(Work::Pulled(known.handle));
+                continue;
+            }
             let to = theirs.filter(|c| {
                 c.id == known.id
                     && at_wheel != Some(known.id)
@@ -784,7 +853,10 @@ impl Garage {
             let alone = known.copy
                 && self.left.iter().any(|l| l.car.id == known.id)
                 && !near(place_of(&unsafe { hook::matrix(known.vehicle) }), LOOSE);
-            let holds = to.is_some() || alone;
+            // Close to us it is a real one, and hits what it hits.
+            let solid = to
+                .is_some_and(|c| unsafe { solid::may(known.vehicle, known.handle, here, c.place) });
+            let holds = to.is_some() && !solid || alone;
             if known.frozen != holds {
                 known.frozen = holds;
                 out.work.push(Work::Freeze(known.handle, known.frozen));
@@ -808,7 +880,10 @@ impl Garage {
                         riders.push(rider);
                     }
                 }
-                out.work.push(Work::Drive(known.vehicle, to, riders));
+                out.work.push(match solid {
+                    true => Work::Roll(known.handle, known.vehicle, to, riders),
+                    false => Work::Drive(known.vehicle, to, riders),
+                });
             }
         }
 
@@ -863,44 +938,81 @@ impl Garage {
         });
         // Without the car the other side could do nothing with a seat in it.
         out.car.take_if(|c| c.model == 0);
-        street.towed = None;
-        if !host
+        street.towed = now.filter(|_| !host);
+        // The host's street tells of the host's own.
+        if let Some((id, vehicle)) = towed
+            && (!host || theirs.is_some_and(|c| c.id == id))
             && let Some(truck) = out.car.filter(|c| Some(c.id) == at_wheel)
-            && let Some(k) = self.by_id(truck.id)
         {
-            let v = unsafe { hook::trailer(k.handle) };
-            if !v.is_null()
-                && let Some(id) = unsafe { street.id_of(false, v) }
-                && id != truck.id
-            {
-                let matrix = unsafe { hook::matrix(v) };
-                let model = unsafe { hook::model(hook::handle(v)) };
-                if model != 0 && apart(truck.place, place_of(&matrix)) < 35. {
-                    street.towed = Some(id);
-                    out.trailer = Some(Car {
-                        id,
-                        model,
-                        place: place_of(&matrix),
-                        turn: turn_of(&matrix),
-                        ..truck
-                    });
-                }
+            let matrix = unsafe { hook::matrix(vehicle) };
+            let model = unsafe { hook::model(hook::handle(vehicle)) };
+            // Farther than the other side believes.
+            if model != 0 && crate::skeleton::apart(truck.place, place_of(&matrix)) < TOWS {
+                out.trailer = Some(Car {
+                    id,
+                    model,
+                    place: place_of(&matrix),
+                    turn: turn_of(&matrix),
+                    ..truck
+                });
             }
         }
-        if host
-            && let Some(t) = friend.and_then(|p| p.trailer)
-            && let Some(truck) =
-                theirs.filter(|c| their_seat == Some((c.id, WHEEL)) && out.theirs != 0)
-            && t.id != truck.id
-            && self.by_id(t.id).is_none()
-            && let Some((h, v)) = unsafe { street.find(true, t.id) }
-            && unsafe { hook::model(h) } == t.model
-            && apart(place_of(&unsafe { hook::matrix(v) }), t.place) < 15.
-            && unsafe { street.riders(true, v) }.is_empty()
-        {
-            out.work.push(Work::Drive(v, t, Vec::new()));
+        let pulls = theirs.filter(|c| their_seat == Some((c.id, WHEEL)) && out.theirs != 0);
+        let told = friend.and_then(|p| p.trailer);
+        let told = told.filter(|t| pulls.is_some_and(|truck| truck.id != t.id));
+        // Two that pull each other: the host's word counts.
+        let told = told.filter(|t| !(host && now == pulls.map(|p| p.id)) && now != Some(t.id));
+        let hung = told.and_then(|t| unsafe { self.hangs(host, &t, street, here) });
+        if self.hung != hung.as_ref().map(|h| h.0) {
+            self.hung = hung.as_ref().map(|h| h.0);
+            out.news.push(match (&hung, self.drove) {
+                (Some((id, ..)), drove) if drove == Some(*id) => {
+                    format!("the friend tows our car {id:x} now, it goes where they pull it")
+                }
+                (Some((id, ..)), _) => format!("the friend tows car {id:x} now"),
+                _ => "the friend tows nothing of ours any more".into(),
+            });
+        }
+        if let Some((_, car, works)) = hung {
+            out.work.push(works);
+            if let Some(truck) = self.list.iter().find(|k| k.vehicle as usize == out.theirs) {
+                out.work.push(Work::Through(car, truck.handle));
+            }
         }
         out
+    }
+
+    /// What the friend has on the hook, in this game: ours to put there.
+    unsafe fn hangs(
+        &self,
+        host: bool,
+        to: &Car,
+        street: &Street,
+        here: Option<[f32; 3]>,
+    ) -> Option<(u32, Handle, Work)> {
+        let ours = self.drove == Some(to.id);
+        let (handle, vehicle) = match self.by_id(to.id) {
+            Some(k) if ours || host && !k.frozen => (k.handle, k.vehicle),
+            // The host's street has the others, and tells the guest.
+            None if host => unsafe { street.find(true, to.id) }?,
+            _ => return None,
+        };
+        unsafe {
+            let from = place_of(&hook::matrix(vehicle));
+            if hook::model(handle) != to.model || apart(from, to.place) > HUNG {
+                return None;
+            }
+            let riders = street.riders(host, vehicle);
+            // Somebody of the street who drives has a will of their own.
+            if !ours && !riders.is_empty() {
+                return None;
+            }
+            let work = match solid::may(vehicle, handle, here, to.place) {
+                true => Work::Roll(handle, vehicle, *to, riders),
+                false => Work::Drive(vehicle, *to, riders),
+            };
+            Some((to.id, handle, work))
+        }
     }
 
     /// Whether we drove it last.

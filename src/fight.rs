@@ -34,7 +34,8 @@ const MOST_KIND: i32 = 1000;
 pub struct Hit {
     pub victim: u32,
     pub attacker: u32,
-    /// Before armour and all that the victim's game works out.
+    /// Before armour and all that the victim's game works out. Below zero it is
+    /// one player's blow on the other, which is felt and does no harm.
     pub amount: f32,
     pub weapon: u32,
     /// The game's number for the bone's name, 0 for none.
@@ -557,7 +558,8 @@ impl Event {
                 let [victim, attacker, weapon, bone] = r.words()?;
                 let amount = r.float(MOST_HARM)?;
                 let flags = u64::from_le_bytes(r.take()?);
-                (amount >= 0.0 && victim != NOBODY).then_some(Event::Hit(Hit {
+                let felt = victim == YOURS && attacker == MINE;
+                ((amount >= 0.0 || felt) && victim != NOBODY).then_some(Event::Hit(Hit {
                     victim,
                     attacker,
                     amount,
@@ -954,7 +956,7 @@ pub fn read_shots(bytes: &[u8]) -> Option<Vec<Shot>> {
 #[derive(Default)]
 pub struct Outbox {
     next: u32,
-    waiting: VecDeque<(u32, Vec<u8>)>,
+    waiting: VecDeque<(u32, Vec<u8>, Instant)>,
     /// The first that never went out.
     fresh: u32,
     sent: Option<Instant>,
@@ -1011,18 +1013,28 @@ impl Outbox {
         }
         let mut bytes = (one.len() as u16).to_le_bytes().to_vec();
         bytes.extend(one);
-        self.waiting.push_back((self.next, bytes));
+        self.waiting.push_back((self.next, bytes, Instant::now()));
         self.next = self.next.wrapping_add(1);
         true
     }
 
-    /// The other side has all before `next`.
-    pub fn got(&mut self, next: u32) {
+    /// The other side has all before `next`. Gives back the kind of each, and
+    /// since when it was waiting.
+    pub fn got(&mut self, next: u32) -> Vec<(u8, Instant)> {
         let first = self.next.wrapping_sub(self.waiting.len() as u32);
         let done = next.wrapping_sub(first) as usize;
-        if done <= self.waiting.len() {
-            self.waiting.drain(..done);
+        if done > self.waiting.len() {
+            return Vec::new();
         }
+        let done = self.waiting.drain(..done);
+        done.map(|(_, bytes, since)| (bytes[LENGTH], since))
+            .collect()
+    }
+
+    /// How many are on the way, and since when the oldest is.
+    pub fn waits(&self) -> Option<(usize, Instant)> {
+        let oldest = self.waiting.front()?.2;
+        Some((self.waiting.len(), oldest))
     }
 
     /// Nobody is there. The numbers go on, so that the other side can tell old
@@ -1044,7 +1056,7 @@ impl Outbox {
         self.sent = Some(now);
         self.fresh = self.next;
         let (mut out, mut count) = (Vec::new(), 0);
-        for (_, bytes) in self.waiting.iter().take(MOST_TOGETHER) {
+        for (_, bytes, _) in self.waiting.iter().take(MOST_TOGETHER) {
             if out.len() + bytes.len() > crate::wire::PART {
                 break;
             }
@@ -1194,6 +1206,14 @@ pub const NONE: u32 = 0x1_FFFF;
 impl Front {
     fn is(&self, one: One, number: u32) -> bool {
         one.0 != 0 && one.1 == number
+    }
+
+    /// Whether our player hits the friend themselves, not with a car.
+    pub fn between_us(&self, victim: usize, attacker: u32) -> bool {
+        victim != 0
+            && victim == self.friend.0
+            && attacker & NONE != NONE
+            && self.is(self.me, attacker)
     }
 
     /// `blast`: something blew up near them just now.

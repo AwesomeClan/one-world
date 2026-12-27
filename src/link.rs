@@ -1,6 +1,7 @@
 //! The connection to the other player, straight from one PC to the other over
 //! UDP. Both send first, which opens most home routers for the answer.
 
+use crate::clock::Moment;
 use crate::crowd::{self, Raw, RawCar, Seen, SeenCar, Shown, ShownCar, Stage, Teller};
 use crate::fight::{Event, Inbox, MOST_SHOTS, Outbox, Shot, pack_shots, read_shots};
 use crate::playback::Playback;
@@ -142,7 +143,13 @@ enum Out {
 pub struct Link {
     shared: Arc<Shared>,
     out: SyncSender<(u64, Out)>,
+    /// The moment of this frame, and when that was, by `now`.
+    moment: Mutex<Option<(Moment, u64)>>,
 }
+
+/// So long the moment of a frame counts, in millionths of a second. After that
+/// the game stands still.
+const FRAME: u64 = 500_000;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -202,11 +209,46 @@ impl Link {
         std::thread::Builder::new()
             .name("one-world receive".into())
             .spawn(move || receive(&b))?;
-        Ok(Link { shared, out })
+        let moment = Mutex::new(None);
+        Ok(Link {
+            shared,
+            out,
+            moment,
+        })
     }
 
     pub fn counts(&self) -> &Counts {
         &self.shared.counts
+    }
+
+    /// Events the friend's game does not have yet, and since when.
+    pub fn waits(&self) -> Option<(usize, Duration)> {
+        let (many, since) = locked(&self.shared.outbox).waits()?;
+        Some((many, since.elapsed()))
+    }
+
+    /// By this side's clock, in millionths of a second.
+    pub fn now(&self) -> u64 {
+        self.shared.now()
+    }
+
+    /// A new frame: all that is told and shown until the next one is of this
+    /// moment.
+    pub fn frame(&self, moment: Moment) {
+        *locked(&self.moment) = Some((moment, self.now()));
+    }
+
+    /// Of this frame, or now when there are no frames.
+    pub fn moment(&self) -> Moment {
+        let now = self.now();
+        let frame = locked(&self.moment).filter(|m| now.saturating_sub(m.1) < FRAME);
+        frame.map_or(
+            Moment {
+                world: now,
+                drawn: now,
+            },
+            |m| m.0,
+        )
     }
 
     pub fn playback(&self) -> MutexGuard<'_, Playback> {
@@ -245,14 +287,14 @@ impl Link {
     /// Never waits: a player that can't go out now is old news anyway.
     pub fn send(&self, player: Player) {
         let out = Out::Player(Box::new(player));
-        let _ = self.out.try_send((self.shared.now(), out));
+        let _ = self.out.try_send((self.moment().world, out));
     }
 
     /// The host's side: everyone and every car around, at this moment. The
     /// guest's: those of the host's people whom it has.
     pub fn send_street(&self, cars: Vec<RawCar>, people: Vec<Raw>) {
         let out = Out::Street(cars, people);
-        let _ = self.out.try_send((self.shared.now(), out));
+        let _ = self.out.try_send((self.moment().world, out));
     }
 
     /// Reaches the other side, or they are gone.
@@ -298,26 +340,53 @@ impl Link {
 
     /// The other player as they are to be shown now.
     pub fn friend(&self) -> Option<Player> {
-        let now = self.shared.now();
+        let now = self.moment().drawn;
         self.playback().at(now)
     }
 }
 
-type Kind = std::mem::Discriminant<Event>;
-/// For the log: every kind of event, how many went out and how many came.
-static KINDS: Mutex<Vec<(Kind, String, [u32; 2])>> = Mutex::new(Vec::new());
+/// For the log: every kind of event, by its first byte, how many went out and
+/// how many came, and how long those that went out took until the other game had
+/// them: how many of them, all their time and the longest.
+struct Kind {
+    first: u8,
+    name: String,
+    many: [u32; 2],
+    took: (u32, Duration, Duration),
+}
+
+static KINDS: Mutex<Vec<Kind>> = Mutex::new(Vec::new());
+
+fn took(kinds: Vec<(u8, Instant)>) {
+    let mut all = locked(&KINDS);
+    for (first, since) in kinds {
+        if let Some(kind) = all.iter_mut().find(|k| k.first == first) {
+            let time = since.elapsed();
+            let (many, sum, most) = kind.took;
+            kind.took = (many + 1, sum + time, most.max(time));
+        }
+    }
+}
 
 fn count(event: &Event, way: usize) {
-    let kind = std::mem::discriminant(event);
+    let mut bytes = Vec::new();
+    event.pack(&mut bytes);
+    let first = bytes.first().copied().unwrap_or(u8::MAX);
     let mut all = locked(&KINDS);
-    let at = all.iter().position(|k| k.0 == kind).unwrap_or_else(|| {
+    let at = all.iter().position(|k| k.first == first);
+    let at = at.unwrap_or_else(|| {
         let name = format!("{event:?}");
         let end = name.find(|c: char| !c.is_alphanumeric());
         let name = name[..end.unwrap_or(name.len())].to_owned();
-        all.push((kind, name, [0; 2]));
+        all.push(Kind {
+            first,
+            name,
+            many: [0; 2],
+            took: Default::default(),
+        });
         all.len() - 1
     });
-    all[at].2[way] += 1;
+    all[at].many[way] += 1;
     drop(all);
     about_people(event, way);
 }
@@ -365,15 +434,35 @@ fn about_people(event: &Event, way: usize) {
 pub fn told_and_heard() -> Option<String> {
     let mut all = locked(&KINDS);
     let ways = [0, 1].map(|way| {
-        let some = all.iter().filter(|k| k.2[way] > 0);
-        some.map(|k| format!("{} {}", k.1, k.2[way]))
+        let some = all.iter().filter(|k| k.many[way] > 0);
+        some.map(|k| format!("{} {}", k.name, k.many[way]))
             .collect::<Vec<_>>()
             .join(", ")
     });
-    all.iter_mut().for_each(|k| k.2 = [0; 2]);
+    let slow: Vec<_> = all
+        .iter()
+        .filter(|k| k.took.0 > 0)
+        .map(|k| {
+            let (many, sum, most) = k.took;
+            let usual = (sum / many).as_millis();
+            format!("{} {usual} and {}", k.name, most.as_millis())
+        })
+        .collect();
+    for kind in all.iter_mut() {
+        (kind.many, kind.took) = ([0; 2], Default::default());
+    }
     let [told, heard] = ways.map(|w| if w.is_empty() { "nothing".into() } else { w });
-    (told != "nothing" || heard != "nothing")
-        .then(|| format!("  events told: {told}; heard: {heard}"))
+    if told == "nothing" && heard == "nothing" && slow.is_empty() {
+        return None;
+    }
+    let slow = match slow.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\n  ms until the friend's game had them, usual and longest: {}",
+            slow.join(", ")
+        ),
+    };
+    Some(format!("  events told: {told}; heard: {heard}{slow}"))
 }
 
 impl Shared {
@@ -642,7 +731,10 @@ fn receive(shared: &Shared) {
                     }
                 }
             }
-            Some(Packet::Got(next)) => locked(&shared.outbox).got(next),
+            Some(Packet::Got(next)) => {
+                let done = locked(&shared.outbox).got(next);
+                took(done);
+            }
             Some(Packet::Log { run, at, data }) => {
                 if shared.host {
                     let next = crate::diary::heard(run, at, data);

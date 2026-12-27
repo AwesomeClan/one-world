@@ -27,8 +27,12 @@ use std::time::{Duration, Instant};
 mod hook_catch;
 #[path = "hook_guns.rs"]
 pub mod hook_guns;
+#[path = "hook_places.rs"]
+mod hook_places;
 #[path = "hook_player.rs"]
 pub mod hook_player;
+#[path = "hook_tiny.rs"]
+pub mod hook_tiny;
 #[path = "hook_world.rs"]
 pub mod hook_world;
 
@@ -144,6 +148,8 @@ const STUNNED: usize = 0x4BC_FDC0;
 const CARRIES: usize = 0x4BC_FE40;
 const FALLS: usize = 0x4BD_0500;
 const RAGDOLL: usize = 0x4BD_1410;
+/// Makes somebody fall by the physics, in one of a few ways and for so long.
+const GO_LIMP: usize = 0x4BD_49E0;
 const SHOOTS: usize = 0x4BD_1930;
 const GRAPPLED: usize = 0x4BC_CDB0;
 const GRAPPLES: usize = 0x4BC_CF40;
@@ -365,7 +371,17 @@ const CONTROLS_OF: usize = 0xA3_35D0;
 const LOADS_AROUND: usize = 0x227_9E50;
 const CONTROL_OFF: usize = 0x198_C8A0;
 const CAR_HARM: usize = 0x4DB_7A10;
+/// `fn()`: the time the game goes by, in thousandths of a second, as it is
+/// without slow motion.
+const REAL_TIME: usize = 0x7_08D0;
 const CAR_DENTED: usize = 0x1A4_4210;
+/// `fn(body)`: 17 bytes, for the car and 16 parts of it, whether it may have
+/// dents now. The game gives that out in every frame to those that move by
+/// themselves, up to so many; a car that was frozen from the start never has it.
+const MAY_DENT: usize = 0x1B_CBF0;
+/// How many dented cars there may be at once, and what counts them.
+const MOST_DENTED: usize = 0x6BC_E960;
+const DENTED: usize = 0xABB_F348;
 /// The lock around the shapes of everything that moves: the physics hold it on
 /// other threads while they work with them. `fn(lock)`, `fn(&lock)`.
 const SHAPES_LOCK: usize = 0xA95_DE00;
@@ -523,6 +539,8 @@ const DOOR_BY: usize = 0x135_EE10;
 const RADIO: usize = 0x183_B4C0;
 /// Station and on or off for one car, as scripts ask for it.
 const TUNE: usize = 0x4BF_73E0;
+/// `fn(car, request) -> bool`: the inner half of it, for this car alone.
+const TUNE_CAR: usize = 0x197_6F50;
 /// `fn(all stations, name) -> station`, `fn(station) -> what it plays`, and of
 /// that where it is and how long it is, in seconds; then the place set by name.
 const STATIONS: usize = 0xAB5_CDF8;
@@ -686,6 +704,9 @@ const WEAR_PART: usize = 0x269_0870;
 /// `fn(body, how)`: something that stands still begins to move, also off its
 /// base when `how` says so.
 const SET_LOOSE: usize = 0x53F_8770;
+/// `fn(body, by whom)`: takes a thing off its base, as a hard hit does. It is
+/// no longer fixed then, counts as off, and its physics start.
+const OFF_BASE: usize = 0x153_25D0;
 /// Script functions: how fast something moves; push it, spin it.
 /// How fast the body of something moves: `fn(its physics, out)`.
 const PUSH_OF: usize = 0x4E4_0A00;
@@ -694,6 +715,18 @@ const PUSH_OF: usize = 0x4E4_0A00;
 const BARE: usize = 0x66C_7160;
 const PUSH: usize = 0x3C1_4F10;
 const SPIN: usize = 0x3C1_2E90;
+/// Script functions: how long this step of the game is, whether the ground
+/// around something is there, whether two go through each other, and how well a
+/// car's tyres hold (below zero: as they are).
+const FRAME_TIME: usize = 0x3E8_5740;
+/// `GET_ENTITY_ATTACHED_TO_CARGOBOB(car)`: it doesn't ask what kind of car it
+/// is, so it has what hangs on a tow truck as well.
+const ON_THE_HOOK: usize = 0x4A8_2F40;
+/// What a car has to pull or lift others with, by its number.
+const HOLDS: usize = 0x4E4_F2E0;
+const GROUND_LOADED: usize = 0x3C0_CE60;
+const PASS_THROUGH: usize = 0x3C1_4850;
+const GRIP: usize = 0x4A9_3420;
 /// What scripts change about the map, in the order of `map`.
 const MAP: [usize; 9] = [
     0x446_9F30, 0x446_9D40, 0x3E8_2440, 0x3E9_3140, 0x3C0_6BC0, 0x3C0_6B50, 0x3C1_1140, 0x3C0_6C30,
@@ -805,7 +838,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 411] = [
+const EXPECTED: [(usize, &[u8]); 428] = [
     (
         OF_MISSION,
         &[
@@ -3605,6 +3638,125 @@ const EXPECTED: [(usize, &[u8]); 411] = [
             0x44, 0x48,
         ],
     ),
+    (
+        TUNE_CAR,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0xe8, 0x63, 0x45, 0xec, 0xff, 0x48,
+            0x85, 0xc0,
+        ],
+    ),
+    (
+        MAY_DENT,
+        &[
+            0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x2e, 0xf6, 0x81, 0x54, 0x01, 0x00,
+            0x00, 0x01,
+        ],
+    ),
+    (
+        REAL_TIME,
+        &[
+            0x8b, 0x05, 0x92, 0x2e, 0x8d, 0x0a, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+            0xcc, 0xcc,
+        ],
+    ),
+    (
+        GO_LIMP,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5e, 0x48,
+        ],
+    ),
+    (
+        OFF_BASE,
+        &[
+            0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x81, 0xa8, 0x01,
+            0x00, 0x00,
+        ],
+    ),
+    (
+        FRAME_TIME,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x1e,
+            0xe8, 0xcd,
+        ],
+    ),
+    (
+        GROUND_LOADED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3c, 0x48,
+        ],
+    ),
+    (
+        PASS_THROUGH,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x48, 0x48,
+        ],
+    ),
+    (
+        GRIP,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x37, 0x48,
+        ],
+    ),
+    (
+        ON_THE_HOOK,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
+            0x78, 0x47,
+        ],
+    ),
+    (
+        HOLDS,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x23,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        hook_tiny::NEWS,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x80, 0x3d, 0xf6,
+            0x66, 0xf4,
+        ],
+    ),
+    (
+        hook_tiny::HOLD[0],
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x88,
+        ],
+    ),
+    (
+        hook_tiny::HOLD[1],
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30,
+            0x8a, 0x81,
+        ],
+    ),
+    (
+        hook_tiny::HOLD[2],
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xb9, 0x88,
+            0x00, 0x00,
+        ],
+    ),
+    (
+        hook_tiny::THREAD_NOW,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x7c, 0x24, 0x2c, 0x48, 0x89,
+            0xce, 0x48,
+        ],
+    ),
+    (
+        hook_tiny::THREAD,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x85, 0xc9, 0x75, 0x08, 0x31, 0xc0, 0x48, 0x83, 0xc4,
+            0x20, 0x5e,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -3739,7 +3891,7 @@ pub fn mismatch(base: usize) -> Option<usize> {
 }
 
 /// A page the five-byte jump at `from` can reach.
-fn page_near(from: usize) -> Option<*mut u8> {
+fn page_near(from: usize, size: usize) -> Option<*mut u8> {
     const STEP: usize = 0x1_0000;
     let start = from & !(STEP - 1);
     (1..0x7000usize)
@@ -3747,7 +3899,7 @@ fn page_near(from: usize) -> Option<*mut u8> {
         .flatten()
         .find_map(|at| {
             // SAFETY: asks for a free page; null when the place is taken.
-            let page = unsafe { VirtualAlloc(at as _, STUBS, COMMIT_RESERVE, READWRITE) };
+            let page = unsafe { VirtualAlloc(at as _, size, COMMIT_RESERVE, READWRITE) };
             (!page.is_null()).then_some(page.cast())
         })
 }
@@ -3799,7 +3951,7 @@ pub fn refusals() -> u32 {
 
 /// Takes the places.
 pub fn install(base: usize, drawn: Drawn, scripts: Scripts) -> Result<(), String> {
-    let page = page_near(base + HAND_OVER).ok_or("no free memory near the game's code")?;
+    let page = page_near(base + HAND_OVER, STUBS).ok_or("no free memory near the game's code")?;
     // SAFETY: `page` is ours, and `STUBS` counts every place.
     unsafe {
         for (i, to) in [drawn as usize, scripts as usize].into_iter().enumerate() {
@@ -3835,7 +3987,9 @@ pub fn install(base: usize, drawn: Drawn, scripts: Scripts) -> Result<(), String
         hook_player::ask_for_either(base)?;
         redirect(base + MISSION, page as usize + 128)?;
         redirect(base + HAND_OVER, page as usize)?;
-        redirect(base + SCRIPTS, page as usize + 64)
+        redirect(base + SCRIPTS, page as usize + 64)?;
+        crate::say(&hook_tiny::begin_all(base));
+        Ok(())
     }
 }
 
@@ -3910,7 +4064,13 @@ unsafe fn call_wide(at: usize, args: &mut [u64]) -> [u64; 4] {
     let before = BY_MOD.replace(true);
     let whole = unsafe {
         hook_catch::guarded(at, || {
-            game::<unsafe extern "system" fn(*mut Call)>(at)(&mut call)
+            type Function = unsafe extern "system" fn(*mut Call);
+            let own = game::<Function>(at);
+            // What this mod asks for is not counted as what the game did.
+            match hook_tiny::past(at) {
+                0 => own(&mut call),
+                past => std::mem::transmute::<usize, Function>(past)(&mut call),
+            }
         })
     };
     BY_MOD.set(before);
@@ -3992,6 +4152,15 @@ impl Drop for PhysicsLock {
         // SAFETY: taken in `take`.
         unsafe { game::<Free>(SHAPES_FREE)(&lock) };
     }
+}
+
+/// The game's own clock, in thousandths of a second. It stands still when the
+/// game does.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn game_time() -> i32 {
+    unsafe { game::<unsafe extern "system" fn() -> i32>(REAL_TIME)() }
 }
 
 /// What the mod has to know about the game in each frame.
@@ -4994,6 +5163,48 @@ pub unsafe fn trailer([a, b]: Handle) -> *const u8 {
     std::ptr::null()
 }
 
+/// For the log: what kind of thing somebody drives now, and what it can hold.
+///
+/// # Safety
+/// `vehicle` is a car of this frame. See `set_clock`.
+pub unsafe fn machine(vehicle: *const u8) -> String {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let holds = game::<unsafe extern "system" fn(u32) -> *const u8>(HOLDS)(number_of(vehicle));
+        let (hitch, hook) = if holds.is_null() {
+            (false, false)
+        } else {
+            let there = |at: usize| !holds.add(at).cast::<*const u8>().read().is_null();
+            (there(0x88), there(0xD8))
+        };
+        format!(
+            "model {:x}, kind {}, {}, trailer hitch {hitch}, hook {hook}",
+            entity_model(vehicle),
+            vehicle.add(0xFA).read(),
+            if body_of(vehicle).is_some_and(|b| fixed(b)) {
+                "held in place"
+            } else {
+                "free to move"
+            }
+        )
+    }
+}
+
+/// The car behind a truck, on the hook of a tow truck or under a helicopter.
+///
+/// # Safety
+/// Live towing vehicle during the script step.
+pub unsafe fn towed([a, b]: Handle) -> *const u8 {
+    unsafe {
+        let behind = trailer([a, b]);
+        if !behind.is_null() {
+            return behind;
+        }
+        let back = call_wide(ON_THE_HOOK, &mut [a, b]);
+        vehicle([back[0], back[1]])
+    }
+}
+
 /// Nothing but the mod moves it, or the game does again.
 ///
 /// # Safety
@@ -5094,6 +5305,32 @@ pub unsafe fn slide(person: *const u8, to: [f32; 3]) {
     }
 }
 
+/// Somebody falls over and lies for this long, in milliseconds. The game's own
+/// story does this with our player when a car hits them. False when the game
+/// has no use for it now.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn go_limp([a, b]: Handle, long: u32) -> bool {
+    /// The name `relax`.
+    const RELAX: u64 = 0x4349_E22B;
+    #[repr(C, align(16))]
+    struct How([u64; 16]);
+    let mut how = How([0; 16]);
+    // The way, the least and the most of it.
+    how.0[0] = RELAX | u64::from(long) << 32;
+    how.0[1] = long.into();
+    unsafe { call(GO_LIMP, &mut [a, b, (&raw const how) as u64]) & 0xFF != 0 }
+}
+
+/// Whether the physics have somebody, falling or lying.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn is_limp([a, b]: Handle) -> bool {
+    unsafe { call(RAGDOLL, &mut [a, b]) & 0xFF != 0 }
+}
+
 /// `SET_ENTITY_VELOCITY(thing, speed)`, in metres a second.
 ///
 /// # Safety
@@ -5101,6 +5338,58 @@ pub unsafe fn slide(person: *const u8, to: [f32; 3]) {
 pub unsafe fn set_velocity([a, b]: Handle, [x, y, z]: [f32; 3]) {
     let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
     unsafe { call(SET_VELOCITY, &mut [a, b, xy, z.to_bits().into()]) };
+}
+
+/// The same for its spin: radians a second around the world's axes.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn set_spin([a, b]: Handle, [x, y, z]: [f32; 3]) {
+    let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+    unsafe { call(SPIN, &mut [a, b, xy, z.to_bits().into()]) };
+}
+
+/// How long this step of the game is, in seconds.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn frame_time() -> f32 {
+    f32::from_bits(unsafe { call(FRAME_TIME, &mut [0]) } as u32)
+}
+
+/// Whether there is something to stand on around it.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn ground_loaded([a, b]: Handle) -> bool {
+    unsafe { call(GROUND_LOADED, &mut [a, b]) & 0xFF != 0 }
+}
+
+/// These two don't touch each other for now.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn pass_through([a, b]: Handle, [c, d]: Handle) {
+    unsafe { call(PASS_THROUGH, &mut [a, b, c, d, 1]) };
+}
+
+/// How well the tyres of a car hold, below zero for the game's own way.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn grip([a, b]: Handle, how: f32) {
+    unsafe { call(GRIP, &mut [a, b, how.to_bits().into()]) };
+}
+
+/// Nothing moves it: the physics leave it out.
+///
+/// # Safety
+/// `thing` is a living thing of this frame. See `set_clock`.
+pub unsafe fn is_fixed(thing: *const u8) -> bool {
+    unsafe {
+        let _lock = ScriptLock::take();
+        body_of(thing).is_none_or(|body| fixed(body))
+    }
 }
 
 /// Where on the screen a place in the world is, from 0 to 1, if it is on it.
@@ -6659,6 +6948,22 @@ pub unsafe fn by_chance(entity: *const u8) -> bool {
     }
 }
 
+/// What the game made an entity for, in its own numbers, and whether a script
+/// holds on to it.
+///
+/// # Safety
+/// `entity` is a living person or car. See `set_clock`.
+pub unsafe fn made_for(entity: *const u8) -> (u32, bool) {
+    type Find = unsafe extern "system" fn(*const u8, u32) -> *const u8;
+    unsafe {
+        let why = entity.add(0xE8).cast::<u32>().read() >> 18 & 15;
+        let _lock = ScriptLock::take();
+        let kind = (BASE.load(Ordering::Acquire) + SCRIPT_PART_KIND) as *const u32;
+        let held = !game::<Find>(SCRIPT_PART)(entity.add(0x10), kind.read()).is_null();
+        (why, held)
+    }
+}
+
 /// False when the game keeps them for something.
 ///
 /// # Safety
@@ -7010,7 +7315,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 62;
+const HOOKS: usize = 66;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -7296,6 +7601,30 @@ fn fights() -> [Fight; HOOKS] {
             5,
             hook_player::watch as *const () as usize,
             &hook_player::OWN_WATCH,
+        ),
+        (
+            hook_tiny::NEWS,
+            5,
+            hook_tiny::news as *const () as usize,
+            &hook_tiny::OWN_NEWS,
+        ),
+        (
+            hook_tiny::HOLD[0],
+            6,
+            hook_tiny::hold::<0> as *const () as usize,
+            &hook_tiny::OWN_HOLD[0],
+        ),
+        (
+            hook_tiny::HOLD[1],
+            6,
+            hook_tiny::hold::<1> as *const () as usize,
+            &hook_tiny::OWN_HOLD[1],
+        ),
+        (
+            hook_tiny::HOLD[2],
+            5,
+            hook_tiny::hold::<2> as *const () as usize,
+            &hook_tiny::OWN_HOLD[2],
         ),
     ]
 }
@@ -7616,8 +7945,26 @@ fn slip_shown(vehicle: usize, wheel: i16) -> Option<Slip> {
     slips.copied().find(|s| s.wheel == wheel)
 }
 
+/// Cars of the other game that move by their own weight here. How their tyres
+/// slide is only known over there: here they roll.
+static ROLLING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static MANY_ROLL: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_rolling(cars: Vec<usize>) {
+    MANY_ROLL.store(cars.len(), Ordering::Release);
+    *ROLLING.lock().unwrap_or_else(PoisonError::into_inner) = cars;
+}
+
+fn rolls(vehicle: usize) -> bool {
+    MANY_ROLL.load(Ordering::Acquire) != 0
+        && ROLLING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&vehicle)
+}
+
 /// In place of `WHEELS_ON_GROUND`, on many threads: each car is on one. The
-/// friend's car has no physics of its own, so the game would leave it out.
+/// friend's car may have no physics of its own, and the game would leave it out.
 unsafe extern "system" fn wheels_on_ground(effects: *mut u8, vehicle: *const u8) {
     type Own = unsafe extern "system" fn(*mut u8, *const u8);
     unsafe {
@@ -7647,6 +7994,15 @@ unsafe extern "system" fn wheel_on_ground(known: *mut u8) {
         let wheel = known.add(0x80).cast::<i32>().read() as i16;
         if let Some(slip) = slip_shown(vehicle, wheel) {
             slip_into(known, &slip);
+        } else if rolls(vehicle) {
+            // The way it goes is the way the tyre goes.
+            let speed = known.add(0x11C).cast::<f32>().read();
+            let radius = known.add(0x84).cast::<f32>().read().max(0.05);
+            known.add(0x8C).cast::<f32>().write(speed / radius);
+            known.add(0x90).cast::<f32>().write(speed);
+            known.add(0x1E0).cast::<f32>().write(0.0);
+            let way = known.add(0x180).cast::<[f32; 4]>().read();
+            known.add(0x190).cast::<[f32; 4]>().write(way);
         }
         let own = OWN_WHEEL_ON_GROUND.load(Ordering::Acquire);
         std::mem::transmute::<usize, unsafe extern "system" fn(*mut u8)>(own)(known);
@@ -7734,7 +8090,7 @@ unsafe extern "system" fn wheel_sounds(
 
 /// The wheel these sounds are of, if the friend's game has it slip.
 unsafe fn sounding(sounds: *const u8, wheels: *const u8) -> Option<(*mut u8, Slip)> {
-    if SLIPPING.load(Ordering::Acquire) == 0 {
+    if SLIPPING.load(Ordering::Acquire) == 0 && MANY_ROLL.load(Ordering::Acquire) == 0 {
         return None;
     }
     unsafe {
@@ -7750,7 +8106,17 @@ unsafe fn sounding(sounds: *const u8, wheels: *const u8) -> Option<(*mut u8, Sli
         }
         let vehicle = wheel.add(WHEEL_CAR).cast::<usize>().read();
         let number = wheel.add(WHEEL_NUMBER).cast::<i16>().read();
-        Some((wheel, slip_shown(vehicle, number)?))
+        let slip = slip_shown(vehicle, number).or_else(|| {
+            rolls(vehicle).then(|| {
+                let own = slip_of(wheel);
+                Slip {
+                    now: [0.0; 2],
+                    tread: own.moves,
+                    ..own
+                }
+            })
+        });
+        Some((wheel, slip?))
     }
 }
 
@@ -7780,6 +8146,31 @@ struct Caught {
     blasts: Vec<CaughtBlast>,
     /// Explosions of the last second.
     fresh: Vec<(Instant, [f32; 3])>,
+    /// Hits that count neither here nor there, for the log.
+    refused: Vec<Refused>,
+}
+
+pub struct Refused {
+    victim: &'static str,
+    number: u32,
+    attacker: u32,
+    amount: f32,
+    weapon: u32,
+    flags: u64,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "on {} {:x} by {:x}, weapon {:08x}, {:.1}, flags {:x}",
+            self.victim, self.number, self.attacker, self.weapon, self.amount, self.flags
+        )
+    }
+}
+
+pub fn take_refused() -> Vec<Refused> {
+    caught(|c| std::mem::take(&mut c.refused))
 }
 
 static CAUGHT: Mutex<Option<Caught>> = Mutex::new(None);
@@ -8544,6 +8935,7 @@ unsafe fn judged(sum: *const u8, victim: *const u8) -> bool {
             sum.add(0x70).cast::<f32>().read(),
         )
     };
+    let mut between = false;
     let verdict = caught(|c| {
         let front = c.front.as_ref()?;
         let blown = !c.fresh.is_empty() && {
@@ -8553,11 +8945,43 @@ unsafe fn judged(sum: *const u8, victim: *const u8) -> bool {
                 .iter()
                 .any(|f| new(f.0) && apart(f.1, at) < BLAST_REACH)
         };
+        between = front.between_us(victim as usize, attacker);
         Some(front.judge(victim as usize, attacker, blown))
     });
+    if verdict == Some(Verdict::Refuse) && !between {
+        const MOST: usize = 16;
+        // SAFETY: as above, and the victim is there while it is hit.
+        let (number, weapon, flags) = unsafe {
+            (
+                number_of(victim),
+                sum.add(0x7C).cast::<u32>().read(),
+                sum.add(0x10).cast::<u64>().read(),
+            )
+        };
+        caught(|c| {
+            let is = |one: crate::fight::One| one.0 == victim as usize;
+            let who = match &c.front {
+                Some(f) if is(f.me) => "us",
+                Some(f) if is(f.friend) => "the friend",
+                Some(f) if is(f.friend_car) => "the friend's car",
+                _ => "a copy",
+            };
+            if c.refused.len() < MOST {
+                c.refused.push(Refused {
+                    victim: who,
+                    number,
+                    attacker,
+                    amount,
+                    weapon,
+                    flags,
+                });
+            }
+        });
+    }
     let told = match verdict {
         Some(Verdict::Tell { victim, attacker }) => Some((victim, attacker)),
         Some(Verdict::Keep(victim)) => Some((victim, KEPT)),
+        _ if between => Some((crate::fight::YOURS, crate::fight::MINE)),
         _ => None,
     };
     if let Some((victim, attacker)) = told
@@ -8575,6 +8999,13 @@ unsafe fn judged(sum: *const u8, victim: *const u8) -> bool {
                 sum.add(0x7C).cast::<u32>().read(),
                 sum.add(0x10).cast::<u64>().read(),
             )
+        };
+        // Of what we do to the friend only a blow is told, to be felt and not to
+        // hurt: that is what an amount below zero says.
+        let amount = match between {
+            true if flags & BY_HAND == 0 => return true,
+            true => -amount.max(1.0),
+            false => amount,
         };
         caught(|c| {
             if c.hits.len() < MOST_CAUGHT {
@@ -8932,8 +9363,41 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Result<[usize; 2], S
                 return Err("no list of damage".into());
             }
             let (kind, may) = (harm.add(0x278).read(), harm.add(0x29C).read());
-            if kind != 1 || may & 1 == 0 {
-                return Err(format!("the game says no, {kind} {may:x}"));
+            let moves = body.add(0x156).read();
+            if kind != 1 {
+                return Err(format!("the game says no, {kind} {may:x}, moves {moves}"));
+            }
+            if may & 1 == 0 {
+                // As the game does it at `0x388B3C0`.
+                let base = BASE.load(Ordering::Acquire);
+                let most = ((base + MOST_DENTED) as *const i32).read();
+                let physics = ((base + DENTED) as *const *const u8).read();
+                if physics.is_null() {
+                    return Err("no physics".into());
+                }
+                let many = i32::from(physics.add(0x110).cast::<u16>().read());
+                if many >= most {
+                    return Err(format!("{many} cars are dented already, {most} may be"));
+                }
+                type Can = unsafe extern "system" fn(*const u8) -> u8;
+                let can = body.cast::<*const Can>().read().add(0x178 / 8).read();
+                if can(body) & 1 == 0 {
+                    return Err(format!("not one that can have dents, moves {moves}"));
+                }
+                type May = unsafe extern "system" fn(*const u8) -> *mut u8;
+                let list = game::<May>(MAY_DENT)(body);
+                if list.is_null() {
+                    return Err("no list of what may be dented".into());
+                }
+                list.write(1);
+                for part in 1..17 {
+                    *list.add(part) |= 1;
+                }
+                let id = car.add(0x9C).cast::<u32>().read();
+                crate::say(&format!(
+                    "dents: car {id:08x} here may have them now, it is one of {many} of {most}, \
+                     moves {moves}"
+                ));
             }
             let make = body.cast::<*const Make>().read().add(0x180 / 8).read();
             make(body, 1);
@@ -10497,6 +10961,27 @@ pub unsafe fn loose_things(place: [f32; 3], reach: f32) -> Vec<Loose> {
     near.collect()
 }
 
+/// Weapons that nobody has and no script uses, within `reach` of a place.
+///
+/// # Safety
+/// See `everyone`.
+pub unsafe fn loose_guns(place: [f32; 3], reach: f32) -> Vec<*const u8> {
+    const THINGS: usize = 4;
+    type Find = unsafe extern "system" fn(u32) -> *const u8;
+    let mut near = unsafe { everyone(THINGS) };
+    near.retain(|(_, at)| unsafe {
+        apart(crate::car::place_of(&matrix(*at)), place) < reach
+            && visible(*at)
+            && !has_handle(*at)
+            && {
+                let _lock = ScriptLock::take();
+                let number = at.add(0x9C).cast::<u32>().read();
+                !game::<Find>(WEAPON)(number).is_null() && game::<Find>(FASTENED)(number).is_null()
+            }
+    });
+    near.into_iter().map(|(_, at)| at).collect()
+}
+
 /// Such a thing goes where something else has it.
 ///
 /// # Safety
@@ -10558,6 +11043,19 @@ pub unsafe fn mend(car: *const u8) {
     }
 }
 
+/// `GROUP_FALLS`.
+type GroupFalls = unsafe extern "system" fn(
+    *const u8,
+    u32,
+    u64,
+    u32,
+    *const [u64; 4],
+    u32,
+    u32,
+    *const [u64; 4],
+    u32,
+) -> *const u8;
+
 /// Takes groups of parts off a car, so that they fall or are just gone. Wheels
 /// come off with the next step of the physics.
 ///
@@ -10565,17 +11063,6 @@ pub unsafe fn mend(car: *const u8) {
 /// See `parts_gone`.
 pub unsafe fn shed(car: *const u8, which: &crate::shed::Off, fall: bool) {
     type Of = unsafe extern "system" fn(u32) -> *const u8;
-    type Falls = unsafe extern "system" fn(
-        *const u8,
-        u32,
-        u64,
-        u32,
-        *const Still,
-        u32,
-        u32,
-        *const Still,
-        u32,
-    ) -> *const u8;
     /// No push and no speed; the game reads it only from such a place.
     #[repr(align(32))]
     struct Still([u64; 4]);
@@ -10619,7 +11106,9 @@ pub unsafe fn shed(car: *const u8, which: &crate::shed::Off, fall: bool) {
                 if let Some((body, _)) = is_on() {
                     let all = 0xFFFF_FFFF_0000_0000;
                     let group = (*group).into();
-                    game::<Falls>(GROUP_FALLS)(body, group, all, 0, &still, 0, 0, &still, 0);
+                    game::<GroupFalls>(GROUP_FALLS)(
+                        body, group, all, 0, &still.0, 0, 0, &still.0, 0,
+                    );
                 }
             }
             // The game's own way when there is no room for one more piece. It
@@ -10676,8 +11165,14 @@ unsafe fn body_of(thing: *const u8) -> Option<*const u8> {
     (!body.is_null()).then_some(body)
 }
 
-/// The same questions as the game's own at `0x2689EB0` and `0x7A06B0`: whether
-/// it is off its base already, and how much that takes (below zero: never).
+/// Neither pushes nor hits move it: the physics leave out what is so.
+unsafe fn fixed(body: *const u8) -> bool {
+    unsafe { body.add(0x1A).read() & 0x20 != 0 && body.add(0x1C).read() & 8 == 0 }
+}
+
+/// The game's own question at `0x4ED86D0`: whether its base still holds it, and
+/// how much that takes (below zero: never). Being off the base is not enough:
+/// one that is still fixed stays up all the same.
 unsafe fn rooted(thing: *const u8) -> bool {
     unsafe {
         if thing.add(0xB0).cast::<u32>().read() & IN_PARTS == 0 {
@@ -10686,7 +11181,7 @@ unsafe fn rooted(thing: *const u8) -> bool {
         body_of(thing).is_some_and(|body| {
             let kind = body.add(BODY_KIND).cast::<*const u8>().read();
             let holds = !kind.is_null() && kind.add(0xBC).cast::<f32>().read() > 0.0;
-            holds && body.add(0x1B8).read() & 1 == 0
+            holds && (body.add(0x1B8).read() & 1 == 0 || fixed(body))
         })
     }
 }
@@ -10732,7 +11227,13 @@ pub unsafe fn how_it_stands(thing: *const u8) -> String {
             false => kind.add(0xBC).cast::<f32>().read(),
         };
         let state = body.add(BODY_STATE).read();
-        format!("state {state}, in the physics {known}, held by {holds}")
+        let parts = thing.add(0xB0).cast::<u32>().read() & IN_PARTS != 0;
+        let off = parts && body.add(0x1B8).read() & 1 != 0;
+        format!(
+            "state {state}, in the physics {known}, in parts {parts}, held by {holds}, off its \
+             base {off}, fixed {}",
+            fixed(body)
+        )
     }
 }
 
@@ -10756,17 +11257,29 @@ pub unsafe fn knock(
         off_its_base: u8,
     }
     type Loosen = unsafe extern "system" fn(*const u8, *const How);
+    type Off = unsafe extern "system" fn(*const u8, u64);
+    /// By nobody.
+    const NONE: u64 = 0xFFFF_FFFF_0000_0000;
     unsafe {
+        // Without a number the physics do not have it yet.
+        let body = body_of(thing).filter(|b| b.add(0x10).cast::<u32>().read() != 0);
+        if let Some(body) = body {
+            if rooted(thing) {
+                let _lock = ScriptLock::take();
+                // The physics go through the parts of things on other threads.
+                let _parts = PhysicsLock::take(PARTS_LOCK);
+                game::<Off>(OFF_BASE)(body, NONE);
+            } else if fixed(body) {
+                freeze(handle(thing), false);
+            }
+        }
         {
             let _lock = ScriptLock::take();
-            // Without a number the physics do not have it yet.
-            let body = body_of(thing).filter(|b| {
-                b.add(0x10).cast::<u32>().read() != 0 && b.add(BODY_STATE).read() == COULD_MOVE
-            });
+            let body = body.filter(|b| b.add(BODY_STATE).read() == COULD_MOVE);
             if let Some(body) = body {
                 let how = How {
                     hit: 0,
-                    part: 0xFFFF_FFFF_0000_0000,
+                    part: NONE,
                     why: 0xB,
                     off_its_base: 1,
                 };
@@ -10808,11 +11321,54 @@ unsafe fn parts_off(thing: *const u8) -> Option<u64> {
     }
 }
 
+/// Breaks parts off. What the script function does is only the harm: some kinds
+/// then look damaged and stay on, so what still hangs there falls off.
+///
 /// # Safety
-/// See `set_clock`.
-pub unsafe fn break_parts([a, b]: Handle, parts: u64) {
-    for part in (0..64).filter(|i| parts >> i & 1 != 0) {
-        unsafe { call(BREAK_PART, &mut [a, b, part]) };
+/// `thing` is a living object of this frame. See `set_clock`.
+pub unsafe fn break_parts(thing: *const u8, parts: u64) {
+    /// No push and no speed; the game reads it only from such a place.
+    #[repr(align(32))]
+    struct Still([u64; 4]);
+    let still = Still([0; 4]);
+    unsafe {
+        let [a, b] = handle(thing);
+        for part in (0..64).filter(|i| parts >> i & 1 != 0) {
+            call(BREAK_PART, &mut [a, b, part]);
+        }
+        let _lock = ScriptLock::take();
+        let _parts = PhysicsLock::take(PARTS_LOCK);
+        let mut left = parts & !parts_off(thing).unwrap_or(u64::MAX);
+        while left != 0 {
+            let part = left.trailing_zeros() as usize;
+            left &= left - 1;
+            // The one before may have taken it along.
+            if parts_off(thing).is_none_or(|off| off >> part & 1 != 0) {
+                continue;
+            }
+            let Some((body, group)) = group_of(thing, part) else {
+                continue;
+            };
+            // The first one is the thing itself.
+            if group > 0 {
+                let all = 0xFFFF_FFFF_0000_0000;
+                let group = group as u32;
+                game::<GroupFalls>(GROUP_FALLS)(body, group, all, 0, &still.0, 0, 0, &still.0, 0);
+            }
+        }
+    }
+}
+
+/// The body of a thing in parts, and the group one of its parts belongs to.
+unsafe fn group_of(thing: *const u8, part: usize) -> Option<(*const u8, i16)> {
+    unsafe {
+        let body = body_of(thing)?;
+        let kind = body.add(BODY_KIND).cast::<*const u8>().read();
+        let parts = (!kind.is_null()).then(|| kind.add(0x28).cast::<*const u8>().read())?;
+        (!parts.is_null()).then(|| {
+            let group = parts.add(0x48 + part * 0x50).cast::<i16>().read();
+            (body, group)
+        })
     }
 }
 
@@ -11406,9 +11962,132 @@ pub unsafe fn radio(vehicle: *const u8) -> u32 {
     }
 }
 
+/// What a car's radio does, for the log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Tuned {
+    pub on: bool,
+    /// The station it is on, and the one it was told to go to.
+    plays: u32,
+    chosen: u32,
+    /// How much the request behind that counts: 8 is ours, 4 the player's.
+    weight: i32,
+    /// How many requests there are, and what the radio is doing: 0 and 5 are
+    /// silent.
+    asks: u32,
+    state: u32,
+}
+
+impl std::fmt::Display for Tuned {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let on = if self.on { "on" } else { "off" };
+        write!(
+            f,
+            "{on}, station {:08x}, told to play {:08x} with weight {}, {} requests, state {}",
+            self.plays, self.chosen, self.weight, self.asks, self.state
+        )
+    }
+}
+
 /// # Safety
 /// The car is alive in this frame. See `set_clock`.
-unsafe fn tune([a, b]: Handle, station: u32) {
+pub unsafe fn tuned(vehicle: *const u8) -> Option<Tuned> {
+    unsafe {
+        let radio = game::<unsafe extern "system" fn(*const u8) -> *const u8>(RADIO)(vehicle);
+        if radio.is_null() {
+            return None;
+        }
+        let name = |at: usize| {
+            let station = radio.add(at).cast::<*const u8>().read_unaligned();
+            if station.is_null() {
+                return 0;
+            }
+            let about = station.add(0x360).cast::<*const u8>().read();
+            match about.is_null() {
+                true => 0,
+                false => about.add(8).cast::<u32>().read(),
+            }
+        };
+        Some(Tuned {
+            on: radio.add(0x3D7).read() != 0,
+            plays: name(0x1C0),
+            chosen: name(0x1D0),
+            weight: radio.add(0x1E0).cast::<i32>().read(),
+            asks: radio.add(0x294).cast::<u32>().read(),
+            state: radio.add(0x38C).cast::<u32>().read(),
+        })
+    }
+}
+
+/// How a car's radio is asked for a station.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tuning {
+    /// As scripts do.
+    Ask,
+    /// The new station while the radio is off, it is switched on the next time.
+    /// With the old one still playing the game says no when it has no room for
+    /// one more (0x2433B00); without it, it doesn't look.
+    Off,
+    /// What else was asked of this radio is forgotten, as when the player turns
+    /// the dial (0x36A7920).
+    Alone,
+}
+
+/// # Safety
+/// `vehicle` is the living car of this frame that the handle stands for. See
+/// `set_clock`.
+pub unsafe fn tune(handle: Handle, vehicle: *const u8, to: u32, how: Tuning) {
+    match how {
+        Tuning::Ask => unsafe { ask_tune(handle, to, to != 0) },
+        Tuning::Off => unsafe { ask_tune(handle, to, false) },
+        Tuning::Alone => unsafe { tune_alone(vehicle, to) },
+    }
+}
+
+unsafe fn tune_alone(vehicle: *const u8, name: u32) {
+    #[repr(C, align(16))]
+    struct Request {
+        station: *const u8,
+        what: [usize; 3],
+        how: [u32; 2],
+        weight: u32,
+        owner: u32,
+        parts: [i32; 2],
+        flags: u64,
+    }
+    /// In all stations: whose requests stay when the script is over.
+    const OURS: usize = 0xF54;
+    /// Forget the others, and stay.
+    const FLAGS: u64 = 0x40 | 0x25;
+    let to = match name {
+        0 => None,
+        name => match unsafe { station(name) } {
+            Some(station) => Some(station),
+            None => return,
+        },
+    };
+    unsafe {
+        let _lock = ScriptLock::take();
+        let all = ((BASE.load(Ordering::Acquire) + STATIONS) as *const *const u8).read();
+        if all.is_null() {
+            return;
+        }
+        let request = Request {
+            station: to.unwrap_or(std::ptr::null()),
+            what: [0; 3],
+            how: [if to.is_some() { 1 } else { 2 }, 0],
+            weight: 8,
+            owner: all.add(OURS).cast::<u32>().read(),
+            parts: [-1; 2],
+            flags: FLAGS,
+        };
+        type Tune = unsafe extern "system" fn(*const u8, *const Request) -> u8;
+        game::<Tune>(TUNE_CAR)(vehicle, &request);
+    }
+}
+
+/// # Safety
+/// The car is alive in this frame. See `set_clock`.
+unsafe fn ask_tune([a, b]: Handle, station: u32, on: bool) {
     const ON: u32 = 1;
     const OFF: u32 = 2;
     #[repr(C, align(16))]
@@ -11429,7 +12108,7 @@ unsafe fn tune([a, b]: Handle, station: u32) {
         weight: 8,
         station,
         what: [0; 3],
-        how: if station == 0 { OFF } else { ON },
+        how: if on { ON } else { OFF },
         more: 0,
         parts: [-1; 2],
         flags: [1, 0, 1, 0, 0, 1, 0, 0],
@@ -11503,9 +12182,6 @@ pub unsafe fn set_lamps([a, b]: Handle, vehicle: *const u8, to: &Lamps) {
             } else {
                 game::<unsafe extern "system" fn(*const u8, u32)>(NO_HORN)(vehicle, 0);
             }
-        }
-        if now.radio != to.radio {
-            tune([a, b], to.radio);
         }
         if now.siren != to.siren {
             // It has lamps of its own, those come right the next time.

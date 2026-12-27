@@ -12,7 +12,7 @@ use crate::fight::{
     Causes, Dents, Event, Front, Glass, Hit, Hurt, KEPT, MINE, One, Shot, Song, YOURS,
 };
 use crate::garage::Someone;
-use crate::hook::{self, Handle};
+use crate::hook::{self, Handle, Tuning};
 use crate::lights::Lights;
 use crate::link::Link;
 use crate::map;
@@ -38,6 +38,10 @@ const LOOK: Duration = Duration::from_millis(250);
 const LOOKS: usize = 3;
 /// Metres to a car that we drive into, or kick.
 const RAMS: f32 = 7.0;
+/// A hit is told a little later than it was seen here.
+const BLED_LATELY: Duration = Duration::from_millis(300);
+/// So many lines a minute about hits that did not count.
+const REFUSALS: u32 = 30;
 const KICKS: f32 = 3.0;
 /// What nobody survives.
 const DEADLY: f32 = 2000.0;
@@ -141,6 +145,9 @@ pub struct Battle {
     shown: Vec<(Instant, [f32; 3])>,
     /// What was last asked of the lamps of a car, and when.
     lit_up: HashMap<u32, (Lamps, Instant)>,
+    /// Cars whose radio is asked for a station: which, how often, and when it
+    /// was asked for the first and the last time.
+    tuning: HashMap<u32, (u32, u32, [Instant; 2])>,
     marks: marks::Told,
     copies: marks::Copies,
     doors: doors::Told,
@@ -152,6 +159,8 @@ pub struct Battle {
     says: talk::Told,
     broken: Broken,
     shove: crate::shove::Shove,
+    /// How well we were before the friend's last blow, and when that was.
+    spared: Option<(u8, Instant)>,
     words: HashMap<u32, u32>,
     listened: Option<Instant>,
     sung: Option<Instant>,
@@ -162,6 +171,10 @@ pub struct Battle {
     /// How marked people look: when we looked, and what was told when.
     marked: Option<Instant>,
     told_marked: HashMap<u32, ([u8; 5], Instant)>,
+    /// What we bled in our own game just now.
+    bled_here: Vec<(u32, Instant)>,
+    /// Lines about hits that did not count, in this minute.
+    refused: Option<(Instant, u32)>,
     trains: trains::Told,
     their_trains: trains::Shown,
     /// The host's traffic lights, as told or as heard.
@@ -342,8 +355,10 @@ impl Battle {
                     scene.host,
                     place_of(&hook::matrix(me)),
                     friend,
-                    // What we drive ourselves hits things by itself.
-                    if their_car == car {
+                    // What we drive ourselves hits things by itself. Where we
+                    // only sit beside the friend it is put where it goes, and
+                    // goes through things.
+                    if their_car == car && hook::seat_of(me) == i32::from(crate::car::WHEEL) {
                         std::ptr::null()
                     } else {
                         their_car
@@ -356,10 +371,11 @@ impl Battle {
                 self.store.step(place_of(&hook::matrix(me)));
             }
             if let Some(me) = scene.me.filter(|_| !me.is_null()) {
+                self.spare(me, me.person);
                 let copies = scene.car_copies.iter().map(|c| c.2);
                 let theirs = Some(their_car).filter(|c| *c != car);
                 let cars: Vec<_> = copies.chain(theirs).collect();
-                self.shove.step(me, &cars);
+                self.shove.step(me, &cars, their_car);
             }
             crate::names::head_at((!their.is_null()).then(|| above(their, me)).flatten());
             self.copies.step();
@@ -598,8 +614,14 @@ impl Battle {
             ours.extend(scene.ours_now.iter().map(|p| (p.1, p.0)));
         }
         for (person, blood) in new {
+            if person == me as usize {
+                self.bled_here.push((blood.pack, Instant::now()));
+            }
             if let Some(who) = ours.iter().find(|p| p.1 as usize == person) {
                 link.tell(&Event::Blood(who.0, blood));
+            } else if scene.host && blood.pack != 0 && body.is_some_and(|b| b as usize == person) {
+                // Their own game knows of no hit, only of what it cost them.
+                link.tell(&Event::Blood(talk::FRIEND, blood));
             }
         }
         if !look {
@@ -701,6 +723,50 @@ impl Battle {
         }
     }
 
+    /// A blow of the friend's: our player reels from it as from any other, and
+    /// is as well as before.
+    unsafe fn feel(&mut self, us: Someone, me: *const u8, their: *const u8, hit: Hit) {
+        /// Of the health there is: nobody dies of it.
+        const MOST: f32 = 0.2;
+        const LEAST: f32 = 0.5;
+        let id = unsafe { me.add(0x9C).cast::<u32>().read() };
+        if unsafe { hook::dead(me) || !hook::vehicle_of(id).is_null() } {
+            return;
+        }
+        let (before, [has, _]) = unsafe { (hook::health(me), hook::health_of(me)) };
+        let amount = (-hit.amount).min(has * MOST);
+        if amount >= LEAST {
+            self.spared = Some((before, Instant::now()));
+            unsafe {
+                hook::hurt(me, their, &Hit { amount, ..hit });
+                self.spare(us, me);
+            }
+        }
+        crate::say(&format!(
+            "the friend hits us by hand, weapon {:x}, {:.1}: felt as {amount:.1} of {has:.0}, \
+             health {before} and now {}",
+            hit.weapon,
+            -hit.amount,
+            unsafe { hook::health(me) }
+        ));
+    }
+
+    /// Takes back the harm of a blow that is only to be felt, also when the
+    /// game does it a little later.
+    unsafe fn spare(&mut self, us: Someone, me: *const u8) {
+        const LATE: Duration = Duration::from_millis(150);
+        let Some((before, when)) = self.spared else {
+            return;
+        };
+        unsafe {
+            if hook::dead(me) || when.elapsed() > LATE {
+                self.spared = None;
+            } else if hook::health(me) < before {
+                hook::set_health(me, us.handle, before);
+            }
+        }
+    }
+
     /// Doors that a mission of the host has a say in: hands off.
     fn held(&self, host: bool) -> Vec<u64> {
         if host {
@@ -720,6 +786,16 @@ impl Battle {
     ) {
         let now = Instant::now();
         let (hits, mut shots, blasts) = hook::take_caught();
+        for hit in hook::take_refused() {
+            let (since, many) = self.refused.get_or_insert((now, 0));
+            if now - *since > Duration::from_secs(60) {
+                (*since, *many) = (now, 0);
+            }
+            *many += 1;
+            if *many <= REFUSALS {
+                crate::say(&format!("a hit does not count here: {hit}"));
+            }
+        }
         for hit in hits {
             if hit.attacker == KEPT {
                 if hit.flags & hook::BY_HAND != 0 {
@@ -730,6 +806,14 @@ impl Battle {
                 continue;
             }
             self.counts.hits[OUT] += 1;
+            if hit.amount < 0.0 {
+                crate::say(&format!(
+                    "we hit the friend by hand, weapon {:x}, {:.1}: they feel it",
+                    hit.weapon, -hit.amount
+                ));
+                link.tell(&Event::Hit(hit));
+                continue;
+            }
             if hit.flags & hook::BY_HAND != 0 {
                 self.counts.blows[OUT] += 1;
                 self.punched = Some((now, hit));
@@ -966,6 +1050,12 @@ impl Battle {
                         }
                     }
                 }
+                Event::Hit(hit) if hit.amount < 0.0 => {
+                    if let Some(us) = scene.me.filter(|_| !me.is_null() && !their.is_null()) {
+                        self.counts.hits[IN] += 1;
+                        unsafe { self.feel(us, me, their, hit) };
+                    }
+                }
                 // On the way when they went over: the guest's game does it there.
                 Event::Hit(hit)
                     if scene.host
@@ -1081,7 +1171,13 @@ impl Battle {
                     }
                 }
                 Event::Blood(who, blood) => {
-                    let body = whose(who);
+                    let us = !scene.host && who == talk::FRIEND;
+                    self.bled_here.retain(|b| b.1.elapsed() < BLED_LATELY);
+                    // What we saw ourselves is there already.
+                    if us && self.bled_here.iter().any(|b| b.0 == blood.pack) {
+                        continue;
+                    }
+                    let body = if us { me } else { whose(who) };
                     if !body.is_null() {
                         unsafe { hook::bleed(body, &blood) };
                     }
@@ -1218,15 +1314,67 @@ impl Battle {
             if asked.is_some_and(|(was, when)| was == lamps && when.elapsed() < LAMPS_AGAIN) {
                 continue;
             }
-            if let Some((_, handle, vehicle)) = car
-                && unsafe { hook::lamps(*vehicle) } != *lamps
-            {
+            let Some((_, handle, vehicle)) = car else {
+                continue;
+            };
+            let now = unsafe { hook::lamps(*vehicle) };
+            unsafe { self.tune(*id, *handle, *vehicle, [now.radio, lamps.radio]) };
+            let radio = lamps.radio;
+            if (Lamps { radio, ..now }) != *lamps {
                 unsafe { hook::set_lamps(*handle, *vehicle, lamps) };
                 self.lit_up.insert(*id, (*lamps, Instant::now()));
             }
         }
         self.lit_up
             .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
+        self.tuning
+            .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
+    }
+
+    /// The other side's station in a car. One the game doesn't take is asked for
+    /// in other ways, and the log says which one did it.
+    ///
+    /// # Safety
+    /// The car is alive in this frame. In place of the game's scripts step.
+    unsafe fn tune(&mut self, id: u32, handle: Handle, vehicle: *const u8, [now, to]: [u32; 2]) {
+        /// It takes a frame or two, so the first time is no sign of trouble.
+        const TROUBLE: u32 = 2;
+        const SLOWER: u32 = 12;
+        const SLOW: Duration = Duration::from_secs(5);
+        if now == to {
+            if let Some((_, times, [since, _])) = self.tuning.remove(&id)
+                && times > TROUBLE
+            {
+                crate::say(&format!(
+                    "radio: car {id:x} plays {to:08x} now, asked {times} times in {:.1} s",
+                    since.elapsed().as_secs_f32()
+                ));
+            }
+            return;
+        }
+        let new = (to, 0, [Instant::now(); 2]);
+        let known = self.tuning.get(&id).copied().filter(|t| t.0 == to);
+        let (_, times, [since, last]) = known.unwrap_or(new);
+        let wait = if times < SLOWER { LAMPS_AGAIN } else { SLOW };
+        if times > 0 && last.elapsed() < wait {
+            return;
+        }
+        let how = match times {
+            0 | 1 => Tuning::Ask,
+            n if n % 4 == 2 && to != 0 => Tuning::Off,
+            n if n % 4 == 0 => Tuning::Alone,
+            _ => Tuning::Ask,
+        };
+        if (TROUBLE..=SLOWER).contains(&times) {
+            let what = unsafe { hook::tuned(vehicle) };
+            let what = what.map_or("it has no radio".into(), |t| t.to_string());
+            crate::say(&format!(
+                "radio: car {id:x} should play {to:08x}, asked {times} times, but: {what}; next: {how:?}"
+            ));
+        }
+        unsafe { hook::tune(handle, vehicle, to, how) };
+        self.tuning
+            .insert(id, (to, times + 1, [since, Instant::now()]));
     }
 
     /// Something of ours may have damaged the car `id`.
