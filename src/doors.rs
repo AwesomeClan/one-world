@@ -191,6 +191,8 @@ struct Swung {
 #[derive(Default)]
 pub struct Swings {
     known: HashMap<u64, Swung>,
+    /// Unlocked for the other player: opened once more when that has happened.
+    again: Vec<(u64, f32, Instant)>,
     looked: Option<Instant>,
 }
 
@@ -249,6 +251,15 @@ impl Swings {
             return;
         }
         self.looked = Some(Instant::now());
+        self.again.retain(|(door, open, since)| {
+            if since.elapsed() < SWINGS {
+                return true;
+            }
+            if !held.contains(door) && unsafe { hook::door_there(*door) } {
+                unsafe { push(*door, *open) };
+            }
+            false
+        });
         let hands: Vec<u64> = unsafe { hook::doors_near(me, HANDS) }
             .iter()
             .map(|d| d.0)
@@ -267,16 +278,48 @@ impl Swings {
     /// # Safety
     /// See `hook::set_clock`.
     pub unsafe fn swing(&mut self, door: u64, open: i8, held: &[u64]) {
-        if held.contains(&door) || !unsafe { hook::door_there(door) } {
+        let open = f32::from(open) / 100.0;
+        let there = unsafe { hook::door_there(door) };
+        if held.contains(&door) || !there {
+            crate::say(&format!(
+                "door {door:x}: the friend has it {open:.2} open, left alone here: {}",
+                if there {
+                    "a mission has it"
+                } else {
+                    "it is not here"
+                }
+            ));
             return;
         }
-        let open = f32::from(open) / 100.0;
         self.heard(door, open);
-        let order = Order {
-            door,
-            what: OPEN,
-            with: [open.to_bits(), 1, 0, 0],
-        };
-        unsafe { hook::order_door(&order) };
+        self.again.retain(|a| a.0 != door);
+        if open.abs() > SHUT {
+            // Broken open over there, it is still locked here.
+            let order = Order {
+                door,
+                what: FLAGS,
+                with: [1, LOCKED, 0, 0],
+            };
+            unsafe { hook::order_door(&order) };
+            self.again.push((door, open, Instant::now()));
+            crate::say(&format!(
+                "door {door:x}: the friend has it {open:.2} open, unlocked and opened here"
+            ));
+        }
+        unsafe { push(door, open) };
     }
+}
+
+/// Of the flags of a door: which one keeps it shut.
+const LOCKED: u32 = 1;
+
+/// # Safety
+/// See `hook::set_clock`.
+unsafe fn push(door: u64, open: f32) {
+    let order = Order {
+        door,
+        what: OPEN,
+        with: [open.to_bits(), 1, 0, 0],
+    };
+    unsafe { hook::order_door(&order) };
 }

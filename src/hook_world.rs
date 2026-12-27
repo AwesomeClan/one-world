@@ -435,8 +435,8 @@ pub unsafe fn take_from(store: u32, safe: bool, which: u32, thing: usize) -> boo
     /// functions of both.
     type Take = unsafe extern "system" fn(*const u8, *const u8, *const u8, *const [u64; 2]);
     const TAKE: usize = 0x210;
-    /// For the log of crashes only: both have this one.
-    const WHERE: [usize; 2] = [0x2DD_F270, 0x2DF_8410];
+    /// Of a case.
+    const WHERE: usize = 0x2DD_F270;
     unsafe {
         let part = part_of(store, if safe { SAFES } else { CASES }, which);
         if part.is_null() {
@@ -447,6 +447,10 @@ pub unsafe fn take_from(store: u32, safe: bool, which: u32, thing: usize) -> boo
             return false;
         };
         let what = thing_by(number);
+        if safe {
+            mark_taken(part, thing);
+            return one(thing).is_some_and(|t| t.1);
+        }
         if what.is_null() || !is_intact(what) {
             return false;
         }
@@ -454,7 +458,7 @@ pub unsafe fn take_from(store: u32, safe: bool, which: u32, thing: usize) -> boo
         let at = part.cast::<*const u8>().read().add(TAKE);
         let at = at.cast::<usize>().read();
         // Anything else is not what was read in the game's code.
-        if at != base + WHERE[usize::from(safe)] {
+        if at != base + WHERE {
             return false;
         }
         let more = [0u64; 2];
@@ -463,6 +467,19 @@ pub unsafe fn take_from(store: u32, safe: bool, which: u32, thing: usize) -> boo
             std::mem::transmute::<usize, Take>(at)(part, std::ptr::null(), what, &more);
         });
         whole && one(thing).is_some_and(|t| t.1)
+    }
+}
+
+/// Marks a thing in a safe as taken, and nothing else: the game's own function
+/// needs somebody who takes it. With nobody it crashed, and the game stood still.
+///
+/// # Safety
+/// `part` is a safe of this frame that has more than `thing` things.
+unsafe fn mark_taken(part: *const u8, thing: usize) {
+    const SAFE_TAKEN: usize = 0x118;
+    if thing < 64 {
+        let gone = unsafe { &*part.add(SAFE_TAKEN).cast::<std::sync::atomic::AtomicU64>() };
+        gone.fetch_or(1 << thing, Ordering::Relaxed);
     }
 }
 
@@ -522,6 +539,16 @@ pub unsafe fn hands_up(person: *const u8) -> bool {
 pub unsafe fn raise_hands([a, b]: Handle) {
     let ever = u64::from(u32::MAX);
     unsafe { call(HANDS_UP, &mut [a, b, ever, 0, 0, ever, 0]) };
+}
+
+/// Scared by the gun of somebody, the way most scripts do it: the game then
+/// shows it itself. `raise_hands` was not to be seen on a clerk at work.
+///
+/// # Safety
+/// Two different living people. See `set_clock`.
+pub unsafe fn scare([a, b]: Handle, [x, y]: Handle) {
+    const HANDS: u64 = 2;
+    unsafe { call(0x44C_6CE0, &mut [a, b, x, y, HANDS, 0, 0, 0, 0, 0]) };
 }
 
 /// # Safety

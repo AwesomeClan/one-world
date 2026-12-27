@@ -5551,19 +5551,6 @@ unsafe fn set_matrix(thing: *const u8, to: &Matrix, car: bool) {
     }
 }
 
-/// Moves a person a little, as they stand.
-///
-/// # Safety
-/// `person` is a living person of this frame. See `set_clock`.
-pub unsafe fn slide(person: *const u8, to: [f32; 3]) {
-    unsafe {
-        let _lock = ScriptLock::take();
-        let mut now = matrix(person);
-        now[3][..3].copy_from_slice(&to);
-        set_matrix(person, &now, false);
-    }
-}
-
 /// Somebody falls over and lies for this long, in milliseconds. The game's own
 /// story does this with our player when a car hits them. False when the game
 /// has no use for it now.

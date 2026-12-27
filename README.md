@@ -44,7 +44,16 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
-New in 0.17.8. None of it has been tried in the game yet:
+New in 0.17.9. Both of you should update: with 0.17.8 the host's game can freeze when the guest
+empties a safe. None of it has been tried in the game yet:
+
+- The host's game no longer freezes when the guest empties a safe.
+- A locked door that one of you breaks open is open for the other one too.
+- Clerks show that they are scared when the guest aims at them.
+- The guest's own clerks no longer come back for a moment in the middle of a robbery.
+- A car of the other game that pushes you no longer throws you across the map.
+
+New in 0.17.8:
 
 - In a shop where you both are during a mission, the guest only sees the host's clerks and
   customers. Before, the guest's game had its own in the same place, and those caught the aim
@@ -99,7 +108,7 @@ If the game closes at the start with this version, put an empty file
 `one-world-no-code-log.txt` into the `mods` folder: it turns the counting of functions off. An
 empty file `one-world-placed-cars.txt` brings back the old way your friend's car is shown.
 
-It connects to 0.17.0 and later, but both of you need 0.17.8 for the new things. Not
+It connects to 0.17.0 and later, but both of you need 0.17.9 for the new things. Not
 tried in the real game yet.
 
 New in 0.17.2:
@@ -377,7 +386,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.8`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.9`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

@@ -593,6 +593,10 @@ struct Clerks {
     /// The host's: whose hands are up for the friend's gun, and when that was
     /// pointed at them last.
     held_up: HashMap<u32, (Handle, Instant)>,
+    /// When each of those was told so last, and whether the log has how it went.
+    ordered: HashMap<u32, (Instant, bool)>,
+    /// The friend's body here.
+    body: Handle,
     /// Dead over there, and so here.
     mourned: HashSet<u32>,
     /// Who of ours that are not shown was stopped, and when last.
@@ -667,6 +671,18 @@ impl Clerks {
     const BESIDE: f32 = 10.0;
     /// So long after the last time the friend aimed at one of them.
     const STAY_UP: Duration = Duration::from_secs(20);
+    /// Then it has to be seen that they are scared.
+    const SHOWS: Duration = Duration::from_millis(1500);
+
+    /// By the friend's gun, or just so when the friend has no body here.
+    unsafe fn scare(&self, handle: Handle) {
+        unsafe {
+            match self.body == Handle::default() {
+                true => world::raise_hands(handle),
+                false => world::scare(handle, self.body),
+            }
+        }
+    }
 
     /// Everybody else in the shop sees the friend's gun too: who sees the friend
     /// is scared stiff, who does not runs. Each of them once.
@@ -755,7 +771,27 @@ impl Clerks {
                     crate::say(&format!(
                         "robbery: clerk {name:08x} puts up their hands for the friend's gun"
                     ));
-                    unsafe { world::raise_hands(handle) };
+                    unsafe { self.scare(handle) };
+                    self.ordered.insert(*name, (now, false));
+                } else if let Some((since, told)) = self.ordered.get_mut(name)
+                    && now - *since >= Self::SHOWS
+                {
+                    let shows = unsafe { hook::surrendered(handle) };
+                    if !std::mem::replace(told, true) {
+                        let tasks = unsafe { hook::doing(one.person) };
+                        crate::say(&format!(
+                            "robbery: clerk {name:08x} {}, does {tasks:x?}",
+                            if shows {
+                                "is scared now"
+                            } else {
+                                "is NOT scared"
+                            }
+                        ));
+                    }
+                    if !shows && unsafe { !hook::upset(handle) } {
+                        *since = now;
+                        unsafe { self.scare(handle) };
+                    }
                 }
                 self.held_up.insert(*name, (handle, now));
             }
@@ -787,6 +823,7 @@ impl Clerks {
     ) {
         /// Closer than this we ask what they are up to.
         const CLOSE: f32 = 25.0;
+        self.body = aim.1;
         let aimed = unsafe { hook::aimed_person() };
         let mut give_up = HashSet::new();
         let mut ours = Vec::new();
@@ -949,7 +986,7 @@ impl Clerks {
                 crate::say(&format!(
                     "robbery: the friend's clerk {name:08x} gives up, ours too"
                 ));
-                unsafe { world::raise_hands(handle) };
+                unsafe { self.scare(handle) };
                 self.raised.insert(name, handle);
             }
         } else if !up && let Some(handle) = self.raised.remove(&name) {
@@ -1026,7 +1063,7 @@ unsafe fn scared(person: *const u8) -> bool {
 unsafe fn lower(handle: Handle) {
     unsafe {
         let person = hook::person(handle);
-        if !person.is_null() && !hook::dead(person) && world::hands_up(person) {
+        if !person.is_null() && !hook::dead(person) && scared(person) {
             world::lower_hands(handle);
         }
     }
@@ -1764,6 +1801,8 @@ pub struct Common {
     searched: Searched,
     robbery: Robbery,
     drops: Drops,
+    /// When a mission of the host ran last.
+    ran: Option<Instant>,
     /// When what lies here of the friend was last asked for.
     asked: Option<Instant>,
     places: Places,
@@ -1850,20 +1889,23 @@ impl Common {
         };
         let now = Instant::now();
         let due = |t: Instant| now - t >= Duration::from_secs(3);
+        // Between two parts of one there is none for some seconds. That is not
+        // the end: the guest's clerks came back in the middle of a robbery.
+        const PARTS: Duration = Duration::from_secs(10);
+        if scene.mission {
+            self.ran = Some(now);
+        }
+        let mission = self.ran.is_some_and(|t| now - t < PARTS);
         if scene.host
             && self
                 .story
-                .is_none_or(|(runs, at)| runs != scene.mission || due(at))
+                .is_none_or(|(runs, at)| runs != mission || due(at))
         {
-            self.story = Some((scene.mission, now));
-            link.tell(&Event::Common(Told::Story(scene.mission)));
+            self.story = Some((mission, now));
+            link.tell(&Event::Common(Told::Story(mission)));
         }
         self.host = scene.host;
-        let story = if scene.host {
-            scene.mission
-        } else {
-            story_there()
-        };
+        let story = if scene.host { mission } else { story_there() };
         SORTS.store(is_on(STARTS) && !story, Ordering::Relaxed);
         let me = scene
             .me

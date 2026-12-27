@@ -160,13 +160,14 @@ impl Shove {
             self.by = Some((car, now, false));
         }
         let long = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(0.001);
-        let step = (fast * 1.2 + LEAVES) * time.min(0.1);
-        let part = (step / long).min(1.0);
-        let to = std::array::from_fn(|i| from[i] + out[i] * part);
+        // By their speed, never by their place: that put our player twice as far
+        // from the middle of the map, 900 m away. No faster than out in this frame.
+        let away = (fast * 1.2 + LEAVES).min(long / time.clamp(0.01, 0.1));
+        let to = std::array::from_fn(|i| out[i] / long * away);
         // Whoever lies there is moved by the physics, and so is whoever a car with
         // weight pushes.
         if !crate::solid::is(car as *const u8) && !unsafe { hook::is_limp(me.handle) } {
-            unsafe { hook::slide(me.person, to) };
+            unsafe { hook::set_velocity(me.handle, to) };
         }
         let got_out = self.rode.is_some_and(|t| now - t < OUT);
         if let Some((_, _, thrown)) = &mut self.by
