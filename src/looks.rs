@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// What those without a name are called.
+const NAMELESS: &str = "Person ";
+
 /// Whom one can look like, as the menu shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -84,7 +87,7 @@ pub unsafe fn list_people() {
         named.len()
     ));
     let nameless = nameless.into_iter().enumerate();
-    let nameless = nameless.map(|(n, m)| (format!("Person {}", n + 1), Source::Model(m)));
+    let nameless = nameless.map(|(n, m)| (format!("{NAMELESS}{}", n + 1), Source::Model(m)));
     people(|p| {
         p.truncate(2);
         p.extend(named);
@@ -114,6 +117,8 @@ const LOST: Duration = Duration::from_secs(40);
 /// Metres below us, where nobody sees them.
 const BELOW: f32 = 40.0;
 const KEEPS: Duration = Duration::from_secs(10);
+/// After something new was put on.
+const SOON: Duration = Duration::from_secs(2);
 /// Whoever falls, flies or climbs is not at a place to come back to.
 const STEADY: f32 = 1.5;
 /// More pieces than anybody wears.
@@ -125,6 +130,14 @@ const PAYS: Duration = Duration::from_secs(3);
 const TRIES: u8 = 8;
 /// Far outside of the map.
 const WORLD: f32 = 20_000.0;
+
+/// The look for while the host is our character and the other one is not free.
+/// Not the name of anybody.
+const SOMEBODY_ELSE: u32 = u32::MAX;
+/// For so long it has to be the same who the host is.
+const SURE: Duration = Duration::from_secs(3);
+/// Some don't come or don't fit.
+const PICKS: u8 = 10;
 
 const NOBODY: usize = usize::MAX;
 static CHOSEN: AtomicUsize = AtomicUsize::new(NOBODY);
@@ -278,6 +291,8 @@ struct Fetch {
     number: u32,
     since: Instant,
     ordered: bool,
+    /// Picked by the mod, not by the player.
+    picked: bool,
     body: Option<Handle>,
     seen: Option<(Clothes, Instant)>,
 }
@@ -287,6 +302,9 @@ struct Fetch {
 pub struct Now {
     pub me: Someone,
     pub character: u32,
+    /// Whether the host is the same character and we can't be the other one,
+    /// `None` while that is not known.
+    pub doubled: Option<bool>,
     /// A mission, a scene, a trip or noclip: nothing is put on or kept.
     pub busy: bool,
 }
@@ -300,6 +318,13 @@ pub struct Me {
     back: bool,
     fetch: Option<Fetch>,
     numbers: u32,
+    /// We are somebody else because the host is our character.
+    other: bool,
+    /// Since when that is not right any more.
+    turned: Option<Instant>,
+    /// That somebody is on us.
+    settled: bool,
+    picks: u8,
     /// Before the new look is on: what to keep when it is.
     before: Option<Clothes>,
     /// Since when something is on its way onto us.
@@ -362,6 +387,7 @@ impl Me {
                 (self.back, self.putting) = (false, None);
                 (self.before, self.last, self.owed) = (None, None, None);
                 self.arms.begin(None);
+                (self.other, self.turned) = (false, None);
             }
             if self.who.is_some_and(|w| w.2.elapsed() < CALM) {
                 return;
@@ -390,11 +416,15 @@ impl Me {
             }
             self.pay(now.character);
             self.arms.step(now.me);
+            self.turn(now, wardrobe);
             let chosen = CHOSEN.swap(NOBODY, Ordering::Relaxed);
             let chosen = people(|p| p.get(chosen).cloned());
             if let Some((who, source)) = chosen.filter(|_| self.putting.is_none()) {
                 self.stop();
                 self.begin(who, source, now, wardrobe);
+            }
+            if self.other && !self.settled && self.fetch.is_none() && self.putting.is_none() {
+                self.pick();
             }
             if self.fetch.is_some() {
                 self.go_on(now, wardrobe);
@@ -405,10 +435,107 @@ impl Me {
         }
     }
 
+    /// Whose look it is that we have on.
+    fn look(&self, character: u32) -> u32 {
+        if self.other { SOMEBODY_ELSE } else { character }
+    }
+
+    /// The host became our character or is not any more: another look.
+    unsafe fn turn(&mut self, now: Now, wardrobe: &mut Wardrobe) {
+        let Some(doubled) = now.doubled.filter(|d| *d != self.other) else {
+            self.turned = None;
+            return;
+        };
+        let since = *self.turned.get_or_insert_with(Instant::now);
+        if since.elapsed() < SURE || self.putting.is_some() {
+            return;
+        }
+        let Some(worn) = (unsafe { hook::worn(now.me.handle) }) else {
+            return;
+        };
+        unsafe { self.stop() };
+        self.turned = None;
+        if doubled {
+            let mine = self.saved.who.entry(now.character).or_default();
+            if mine.own.items.is_empty() {
+                mine.wears = worn.clone();
+            } else {
+                // They chose somebody already, that stays.
+                mine.wears = std::mem::take(&mut mine.own);
+                let chosen = Kept {
+                    wears: worn.clone(),
+                    own: mine.wears.clone(),
+                    ..Kept::default()
+                };
+                self.saved.who.insert(SOMEBODY_ELSE, chosen);
+            }
+        }
+        (self.other, self.picks) = (doubled, 0);
+        let kept = self.saved.who.get(&self.look(now.character));
+        let wears = kept.map(|k| k.wears.clone()).unwrap_or_default();
+        self.settled = !wears.items.is_empty();
+        say(&format!(
+            "me: {}, look from before: {}",
+            if doubled {
+                "the host is our character, we are somebody else"
+            } else {
+                "we are our character again"
+            },
+            self.settled
+        ));
+        if self.settled && wears != worn {
+            self.putting = Some(Instant::now());
+            wardrobe.put(wears);
+        }
+        if doubled && self.settled {
+            unsafe { explain(now.character) };
+        }
+    }
+
+    /// Somebody from the street, until the player chooses.
+    unsafe fn pick(&mut self) {
+        if count() <= 2 {
+            unsafe { list_people() };
+        }
+        self.picks += 1;
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.subsec_nanos() as usize / 100);
+        let found = people(|p| {
+            let street = |p: &&(String, Source)| p.0.starts_with(NAMELESS);
+            let many = p.iter().filter(street).count();
+            p.iter().filter(street).nth(time % many.max(1)).cloned()
+        });
+        match found.filter(|_| self.picks <= PICKS) {
+            Some((who, Source::Model(model))) => self.look_for(who, model, true),
+            _ => {
+                // Not again and again: they can still choose.
+                self.settled = true;
+                tell("Nobody was found for you, choose somebody".into());
+            }
+        }
+    }
+
+    fn look_for(&mut self, who: String, model: u64, picked: bool) {
+        tell(format!("Looking for {who}"));
+        self.numbers = self.numbers.wrapping_add(1);
+        self.fetch = Some(Fetch {
+            who,
+            model,
+            number: self.numbers,
+            since: Instant::now(),
+            ordered: false,
+            picked,
+            body: None,
+            seen: None,
+        });
+    }
+
     unsafe fn begin(&mut self, who: String, source: Source, now: Now, wardrobe: &mut Wardrobe) {
         match source {
             Source::Own => {
-                let kept = self.saved.who.entry(now.character).or_default();
+                let look = self.look(now.character);
+                let kept = self.saved.who.entry(look).or_default();
                 if kept.own.items.is_empty() {
                     tell("You have your own look already".into());
                     return;
@@ -423,25 +550,14 @@ impl Me {
                 Some(worn) => unsafe { self.wear("Them", worn, now, wardrobe) },
                 None => tell("Nobody stands next to you".into()),
             },
-            Source::Model(model) => {
-                tell(format!("Looking for {who}"));
-                self.numbers = self.numbers.wrapping_add(1);
-                self.fetch = Some(Fetch {
-                    who,
-                    model,
-                    number: self.numbers,
-                    since: Instant::now(),
-                    ordered: false,
-                    body: None,
-                    seen: None,
-                });
-            }
+            Source::Model(model) => self.look_for(who, model, false),
         }
     }
 
     /// Puts on what somebody else wears.
     unsafe fn wear(&mut self, who: &str, worn: Clothes, now: Now, wardrobe: &mut Wardrobe) {
-        let kept = self.saved.who.entry(now.character).or_default();
+        let look = self.look(now.character);
+        let kept = self.saved.who.entry(look).or_default();
         // The own look is what was worn before the first of the others.
         self.before = Some(if kept.own.items.is_empty() {
             unsafe { hook::worn(now.me.handle) }.unwrap_or_default()
@@ -484,6 +600,11 @@ impl Me {
             let Some(worn) = worn else { return };
             if !unsafe { hook::is_human(body) } {
                 tell(format!("{who} is an animal, that does not fit"));
+                unsafe { self.stop() };
+                return;
+            }
+            // Bodies of the other kind may not fit what we are underneath.
+            if fetch.picked && unsafe { hook::is_male(body) != hook::is_male(now.me.handle) } {
                 unsafe { self.stop() };
                 return;
             }
@@ -545,7 +666,10 @@ impl Me {
     }
 
     /// What came of the clothes we asked for.
-    fn is_on(&mut self, worn: bool, character: u32) {
+    ///
+    /// # Safety
+    /// See `step`.
+    unsafe fn is_on(&mut self, worn: bool, character: u32) {
         self.putting = None;
         let before = self.before.take();
         if !worn {
@@ -553,11 +677,15 @@ impl Me {
             return;
         }
         if let Some(before) = before {
-            self.saved.who.entry(character).or_default().own = before;
+            let look = self.look(character);
+            self.saved.who.entry(look).or_default().own = before;
             tell("Done, your friend sees it too".into());
         }
+        if self.other && !std::mem::replace(&mut self.settled, true) {
+            unsafe { explain(character) };
+        }
         // Kept once they are really there.
-        self.looked = Some(Instant::now());
+        self.looked = Instant::now().checked_sub(KEEPS - SOON);
     }
 
     unsafe fn keep(&mut self, now: Now) {
@@ -566,10 +694,12 @@ impl Me {
                 self.last = None;
                 return;
             }
-            if let Some(worn) = hook::worn(now.me.handle)
+            if (self.settled || !self.other)
+                && let Some(worn) = hook::worn(now.me.handle)
                 && worn.items.len() + worn.marks.len() < MOST
             {
-                self.saved.who.entry(now.character).or_default().wears = worn;
+                let look = self.look(now.character);
+                self.saved.who.entry(look).or_default().wears = worn;
             }
             if self.owed.is_none()
                 && let Some(purse) = hook::money(now.character, hook::WALLET)
@@ -601,6 +731,17 @@ impl Me {
         }
         self.file = Some(text);
     }
+}
+
+/// Why they are somebody else, in the game.
+unsafe fn explain(character: u32) {
+    let locked = if character == hook::JASON {
+        "Lucia"
+    } else {
+        "Jason"
+    };
+    let words = format!("{locked} is not free yet, so you are somebody else. F4 changes who");
+    unsafe { hook::toast("One World", &words, 10.0) };
 }
 
 /// What the closest person around wears.

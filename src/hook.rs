@@ -368,6 +368,7 @@ const TAKE_UP: usize = 0x4A8_ECA0;
 const DROPS_GUNS: usize = 0x4A8_DF90;
 const ARMED: usize = 0x4A8_9230;
 const IN_SCENARIO: usize = 0x445_FC30;
+const IS_MALE: usize = 0x4BD_10A0;
 const IS_HUMAN: usize = 0x4BD_0A10;
 const IN_CONVERSATION: usize = 0x4BF_5E10;
 const LIKES_AS: usize = 0x4BC_D6A0;
@@ -769,7 +770,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 387] = [
+const EXPECTED: [(usize, &[u8]); 388] = [
     (
         OF_MISSION,
         &[
@@ -3401,6 +3402,13 @@ const EXPECTED: [(usize, &[u8]); 387] = [
             0x3d, 0x48,
         ],
     ),
+    (
+        IS_MALE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -5608,6 +5616,12 @@ pub unsafe fn people_models() -> Vec<u64> {
 /// See `effect`.
 pub unsafe fn is_human([a, b]: Handle) -> bool {
     unsafe { call(IS_HUMAN, &mut [a, b]) & 0xFF != 0 }
+}
+
+/// # Safety
+/// See `effect`.
+pub unsafe fn is_male([a, b]: Handle) -> bool {
+    unsafe { call(IS_MALE, &mut [a, b]) & 0xFF != 0 }
 }
 
 /// # Safety

@@ -1558,6 +1558,9 @@ unsafe fn next_steps() -> Vec<Step> {
         told,
     };
 
+    let doubled = friend
+        .as_ref()
+        .map(|f| f.character == facts.played && !facts.available);
     if let Some(friend) = &friend
         && !HOST.load(Ordering::Relaxed)
     {
@@ -1641,6 +1644,7 @@ unsafe fn next_steps() -> Vec<Step> {
         steps.push(Step::Me(looks::Now {
             me,
             character: facts.played,
+            doubled,
             busy: story || trip || trials::flying() || hook::films(),
         }));
     }
