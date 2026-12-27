@@ -159,6 +159,7 @@ impl Chat {
             lines: shown,
             foot,
             talk: true,
+            bars: None,
         })
     }
 }

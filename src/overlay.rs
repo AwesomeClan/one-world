@@ -12,6 +12,8 @@ pub struct View {
     pub foot: Vec<String>,
     /// The chat: at the bottom, wider and without a title.
     pub talk: bool,
+    /// How the friend is doing, and nothing else.
+    pub bars: Option<crate::bars::Bars>,
 }
 
 type Handle = *mut c_void;
@@ -85,11 +87,33 @@ unsafe extern "system" {
     fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
     fn EndPaint(window: Handle, paint: *const Paint) -> i32;
     fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn UpdateLayeredWindow(
+        window: Handle,
+        screen: Handle,
+        at: *const [i32; 2],
+        size: *const [i32; 2],
+        from: Handle,
+        corner: *const [i32; 2],
+        key: u32,
+        blend: *const [u8; 4],
+        how: u32,
+    ) -> i32;
     fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, how: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const [u32; 11],
+        how: u32,
+        bits: *mut *mut u8,
+        section: Handle,
+        at: u32,
+    ) -> Handle;
+    fn GdiFlush() -> i32;
     fn CreateSolidBrush(color: u32) -> Handle;
     fn DeleteObject(thing: Handle) -> i32;
     fn SelectObject(dc: Handle, thing: Handle) -> Handle;
@@ -120,6 +144,8 @@ const EDGE: i32 = 14;
 const TITLE: i32 = 40;
 const LINE: i32 = 28;
 const FOOT: i32 = 22;
+/// Where the friend's bars are: under the game's own.
+const BARS_AT: [i32; 2] = [32, 116];
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -127,6 +153,9 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// How big the window has to be for it.
 pub fn size(view: &View, scale: f32) -> (i32, i32) {
+    if view.bars.is_some() {
+        return crate::drawn::size(scale).into();
+    }
     let foot = view.foot.len() as i32;
     let (wide, title) = match view.talk {
         true => (TALK_WIDE, EDGE / 2),
@@ -225,8 +254,96 @@ pub unsafe fn paint(dc: Handle, view: &View, scale: f32) {
     }
 }
 
-/// The menu's, and the chat's.
-static SHOWN: [Mutex<Option<(View, f32)>>; 2] = [const { Mutex::new(None) }; 2];
+/// The friend's bars in a picture of their own, handed to `with`.
+///
+/// # Safety
+/// `with` leaves the picture as it is.
+pub unsafe fn draw_bars(
+    bars: &crate::bars::Bars,
+    scale: f32,
+    with: impl FnOnce(Handle, [i32; 2], &[u8]),
+) {
+    use crate::drawn;
+    let [across, high] = drawn::size(scale);
+    let many = (across * high) as usize * 4;
+    let info = [
+        40,
+        across as u32,
+        (-high) as u32,
+        1 | 32 << 16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let none = std::ptr::null_mut();
+    // SAFETY: plain drawing functions on things of our own.
+    unsafe {
+        let dc = CreateCompatibleDC(none);
+        let mut bits: *mut u8 = std::ptr::null_mut();
+        let picture = CreateDIBSection(dc, &info, 0, &mut bits, none, 0);
+        if picture.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return;
+        }
+        let before = SelectObject(dc, picture);
+        let [left, top, letters] = drawn::NAME.map(|v| (v * scale) as i32);
+        let face = wide("Bahnschrift SemiBold Condensed");
+        // Soft in greys, not in colours.
+        const GREYS: u32 = 4;
+        let font = CreateFontW(
+            -letters,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            GREYS,
+            0,
+            face.as_ptr(),
+        );
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, 1);
+        let mut rect = Rect {
+            left,
+            top,
+            right: across,
+            bottom: high,
+        };
+        // The name in red and the word after it in blue, to tell them apart.
+        const HOW: u32 = 0x20 | 0x800;
+        const MEASURE: u32 = 0x400;
+        SetTextColor(dc, 0x00_00FF);
+        let name = wide(&bars.name);
+        DrawTextW(dc, name.as_ptr(), -1, &mut rect, HOW);
+        let mut room = rect;
+        DrawTextW(dc, name.as_ptr(), -1, &mut room, HOW | MEASURE);
+        rect.left = room.right + letters / 2;
+        SetTextColor(dc, 0xFF_0000);
+        DrawTextW(dc, wide(bars.status).as_ptr(), -1, &mut rect, HOW);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts_mut(bits, many);
+        let [name, status] = [2, 0].map(|c| pixels.chunks(4).map(|p| p[c]).collect::<Vec<u8>>());
+        pixels.copy_from_slice(&drawn::picture(bars, scale, &name, &status));
+        with(dc, [across, high], pixels);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        SelectObject(dc, before);
+        DeleteObject(picture);
+        DeleteDC(dc);
+    }
+}
+
+/// The menu's, the chat's and the friend's bars.
+static SHOWN: [Mutex<Option<(View, f32)>>; 3] = [const { Mutex::new(None) }; 3];
 
 unsafe extern "system" fn asked<const WHICH: usize>(
     window: Handle,
@@ -266,12 +383,15 @@ unsafe extern "system" fn asked<const WHICH: usize>(
     }
 }
 
+const TALK: usize = 1;
+const THE_BARS: usize = 2;
+
 /// Belongs to the thread it was made on.
 #[derive(Default)]
 pub struct Overlay {
     window: Option<Handle>,
     failed: bool,
-    talk: bool,
+    which: usize,
     at: Rect,
     seen: bool,
 }
@@ -280,13 +400,17 @@ impl Overlay {
     /// The one the chat is in.
     pub fn for_talk() -> Overlay {
         Overlay {
-            talk: true,
+            which: TALK,
             ..Overlay::default()
         }
     }
 
-    fn which(&self) -> usize {
-        self.talk.into()
+    /// The one with the friend's bars.
+    pub fn for_bars() -> Overlay {
+        Overlay {
+            which: THE_BARS,
+            ..Overlay::default()
+        }
     }
 
     /// Shows it at the top left of the game's window, or nothing. Every few
@@ -324,18 +448,21 @@ impl Overlay {
             let (wide, high) = size(&view, scale);
             let edge = (24.0 * scale) as i32;
             // The map is at the bottom left: the chat goes above it.
-            let down = match self.talk {
-                true => (inner.bottom * 66 / 100 - high).max(edge),
-                false => edge,
+            let px = |v: i32| (v as f32 * scale) as i32;
+            let [aside, down] = match self.which {
+                TALK => [edge, (inner.bottom * 66 / 100 - high).max(edge)],
+                THE_BARS => BARS_AT.map(px),
+                _ => [edge; 2],
             };
             let at = Rect {
-                left: corner[0] + edge,
+                left: corner[0] + aside,
                 top: corner[1] + down,
                 right: wide,
                 bottom: high,
             };
+            let bars = view.bars.clone();
             let changed = {
-                let mut shown = SHOWN[self.which()]
+                let mut shown = SHOWN[self.which]
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let new = Some((view, scale));
@@ -347,7 +474,17 @@ impl Overlay {
                 SetWindowPos(window, ON_TOP, at.left, at.top, wide, high, STAY_PUT);
                 self.at = at;
             }
-            if changed || !self.seen {
+            if let Some(bars) = bars.filter(|_| changed || !self.seen) {
+                // As it is, a little see-through, with the picture's own cover.
+                const BLEND: [u8; 4] = [0, 0, 240, 1];
+                const COVER: u32 = 2;
+                let none = std::ptr::null_mut();
+                draw_bars(&bars, scale, |dc, size, _| {
+                    let place = std::ptr::null();
+                    let corner = [0; 2];
+                    UpdateLayeredWindow(window, none, place, &size, dc, &corner, 0, &BLEND, COVER);
+                });
+            } else if changed || !self.seen {
                 InvalidateRect(window, std::ptr::null(), 0);
             }
             self.seen = true;
@@ -362,10 +499,14 @@ impl Overlay {
             return None;
         }
         let none = std::ptr::null_mut();
-        let name = wide(["one-world-menu", "one-world-chat"][self.which()]);
+        let name = wide(["one-world-menu", "one-world-chat", "one-world-bars"][self.which]);
         let class = Class {
             style: 0,
-            call: if self.talk { asked::<1> } else { asked::<0> },
+            call: match self.which {
+                TALK => asked::<TALK>,
+                THE_BARS => asked::<THE_BARS>,
+                _ => asked::<0>,
+            },
             more: [0; 2],
             module,
             icon: none,
@@ -396,7 +537,10 @@ impl Overlay {
             crate::say("the menu's window could not be made");
             return None;
         }
-        unsafe { SetLayeredWindowAttributes(window, 0, 235, 2) };
+        // The bars bring their own.
+        if self.which != THE_BARS {
+            unsafe { SetLayeredWindowAttributes(window, 0, 235, 2) };
+        }
         self.window = Some(window);
         self.window
     }

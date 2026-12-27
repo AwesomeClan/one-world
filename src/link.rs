@@ -257,6 +257,9 @@ impl Link {
 
     /// Reaches the other side, or they are gone.
     pub fn tell(&self, event: &Event) {
+        if self.connected() {
+            count(event, 0);
+        }
         if self.connected() && !locked(&self.shared.outbox).add(event) {
             self.shared
                 .counts
@@ -267,7 +270,9 @@ impl Link {
 
     /// What the other side told since the last time, in order.
     pub fn events(&self) -> Vec<Event> {
-        locked(&self.shared.inbox).take()
+        let events = locked(&self.shared.inbox).take();
+        events.iter().for_each(|event| count(event, 1));
+        events
     }
 
     pub fn tell_shots(&self, shots: impl IntoIterator<Item = Shot>) {
@@ -296,6 +301,79 @@ impl Link {
         let now = self.shared.now();
         self.playback().at(now)
     }
+}
+
+type Kind = std::mem::Discriminant<Event>;
+/// For the log: every kind of event, how many went out and how many came.
+static KINDS: Mutex<Vec<(Kind, String, [u32; 2])>> = Mutex::new(Vec::new());
+
+fn count(event: &Event, way: usize) {
+    let kind = std::mem::discriminant(event);
+    let mut all = locked(&KINDS);
+    let at = all.iter().position(|k| k.0 == kind).unwrap_or_else(|| {
+        let name = format!("{event:?}");
+        let end = name.find(|c: char| !c.is_alphanumeric());
+        let name = name[..end.unwrap_or(name.len())].to_owned();
+        all.push((kind, name, [0; 2]));
+        all.len() - 1
+    });
+    all[at].2[way] += 1;
+    drop(all);
+    about_people(event, way);
+}
+
+/// What the games tell each other about people, word for word in the log, but
+/// no more than so many a second.
+fn about_people(event: &Event, way: usize) {
+    const MOST: u32 = 10;
+    const LONG: usize = 160;
+    static LATELY: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let people = matches!(
+        event,
+        Event::Contact(..)
+            | Event::Hit(_)
+            | Event::Lend(..)
+            | Event::Back(..)
+            | Event::Died(..)
+            | Event::Sit(..)
+            | Event::Arm(..)
+            | Event::Words(..)
+            | Event::Marked(..)
+            | Event::Enter(..)
+            | Event::Take(_)
+            | Event::Picked(_)
+    );
+    if !people {
+        return;
+    }
+    {
+        let mut lately = locked(&LATELY);
+        let (since, many) = lately.get_or_insert_with(|| (Instant::now(), 0));
+        if since.elapsed() >= Duration::from_secs(1) {
+            (*since, *many) = (Instant::now(), 0);
+        }
+        *many += 1;
+        if *many > MOST {
+            return;
+        }
+    }
+    let text: String = format!("{event:x?}").chars().take(LONG).collect();
+    crate::say(&format!("{}: {text}", ["told", "heard"][way]));
+}
+
+/// Since the last time, `None` when there was nothing.
+pub fn told_and_heard() -> Option<String> {
+    let mut all = locked(&KINDS);
+    let ways = [0, 1].map(|way| {
+        let some = all.iter().filter(|k| k.2[way] > 0);
+        some.map(|k| format!("{} {}", k.1, k.2[way]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    all.iter_mut().for_each(|k| k.2 = [0; 2]);
+    let [told, heard] = ways.map(|w| if w.is_empty() { "nothing".into() } else { w });
+    (told != "nothing" || heard != "nothing")
+        .then(|| format!("  events told: {told}; heard: {heard}"))
 }
 
 impl Shared {
@@ -388,6 +466,15 @@ impl Shared {
         }
         if !shots.is_empty() {
             self.say(&Packet::Shots(&pack_shots(&shots)));
+        }
+        if let Some(parts) = crate::bars::next() {
+            self.say(&Packet::Bars(parts));
+        }
+        if !self.host
+            && let Some((run, at, data)) = crate::diary::next()
+        {
+            let data = &data;
+            self.say(&Packet::Log { run, at, data });
         }
     }
 
@@ -547,6 +634,14 @@ fn receive(shared: &Shared) {
                 }
             }
             Some(Packet::Got(next)) => locked(&shared.outbox).got(next),
+            Some(Packet::Log { run, at, data }) => {
+                if shared.host {
+                    let next = crate::diary::heard(run, at, data);
+                    shared.say(&Packet::LogGot { run, next });
+                }
+            }
+            Some(Packet::LogGot { run, next }) => crate::diary::got(run, next),
+            Some(Packet::Bars(parts)) => crate::bars::heard(parts),
             Some(Packet::Shots(data)) => match read_shots(data) {
                 Some(shots) => {
                     let mut all = locked(&shared.shots_in);

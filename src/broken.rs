@@ -171,8 +171,37 @@ struct Lost {
     ours: bool,
 }
 
+/// Half the width and length of a car around its middle, and the height.
+const CAR: [f32; 3] = [1.0, 2.4, 2.0];
+/// Slower than this (m/s) nothing is run over.
+const ROLLS: f32 = 2.0;
+/// Faster than this it was put somewhere else.
+const JUMPS: f32 = 90.0;
+/// Between two lines in the log.
+const SAYS: Duration = Duration::from_secs(5);
+
+/// A thing knocked off its base is off it by then.
+const CHECKS: Duration = Duration::from_millis(500);
+
+/// For the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    told: u32,
+    heard: u32,
+    done: u32,
+    run_over: u32,
+    not_here: u32,
+    stuck: u32,
+}
+
 #[derive(Default)]
 pub struct Broken {
+    counts: Counts,
+    said: Option<(Counts, Instant)>,
+    /// Which car the friend drives here and where it was at the last look.
+    their_car: Option<(usize, [f32; 3])>,
+    /// What was knocked off its base here, to see whether it came loose.
+    check: Vec<(u32, Instant)>,
     known: HashMap<u32, Known>,
     told: Vec<(Event, Instant)>,
     looked: Option<Instant>,
@@ -190,6 +219,7 @@ pub enum Do {
 
 impl Broken {
     pub fn heard(&mut self, event: Event) {
+        self.counts.heard += 1;
         if self.told.len() < MOST {
             self.told.push((event, Instant::now()));
         }
@@ -359,6 +389,7 @@ impl Broken {
     pub fn wanted(&mut self, host: bool, model: impl Fn(u32) -> u64) -> Vec<Do> {
         let mut out = Vec::new();
         let known = &mut self.known;
+        let counts = &mut self.counts;
         self.told.retain(|(event, since)| {
             let (which, first, piece) = match event {
                 Event::Broke(broke) => (broke.model, broke.place, None),
@@ -381,7 +412,9 @@ impl Broken {
                 .min_by(|a, b| a.1.from(first).total_cmp(&b.1.from(first)));
             let Some((id, thing)) = same else {
                 let wait = if piece.is_some() { FRESH } else { WAIT };
-                return since.elapsed() < wait;
+                let waits = since.elapsed() < wait;
+                counts.not_here += u32::from(!waits);
+                return waits;
             };
             let ours = host && thing.flies == Some(Flies::Ours);
             match event {
@@ -455,7 +488,78 @@ impl Broken {
         out
     }
 
-    /// `shown`: the things that this game only shows for the other.
+    /// What the friend's car stands on or drives over here while it is still
+    /// rooted: over there it can't be standing any more.
+    pub fn run_over(&mut self, near: &[Loose], car: &Matrix, speed: [f32; 3]) -> Vec<Do> {
+        let fast = speed.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !(ROLLS..JUMPS).contains(&fast) {
+            return Vec::new();
+        }
+        // Also what lay between two looks.
+        let reach = [CAR[0], CAR[1] + fast * LOOK.as_secs_f32() / 2.0, CAR[2]];
+        let mut out = Vec::new();
+        for thing in near.iter().filter(|t| t.rooted && !t.piece) {
+            let Some(known) = self.known.get_mut(&thing.id) else {
+                continue;
+            };
+            let place = place_of(&thing.matrix);
+            let from = std::array::from_fn::<f32, 3, _>(|i| place[i] - place_of(car)[i]);
+            let under = (0..3).all(|side| {
+                let off: f32 = (0..3).map(|i| from[i] * car[side][i]).sum();
+                off.abs() < reach[side]
+            });
+            if !under || known.flies.is_some() {
+                continue;
+            }
+            // The other side tells how it really flew and where it lies.
+            known.flies = Some(Flies::Theirs);
+            known.remote_launch = Some(Instant::now());
+            known.local_fall = true;
+            known.still = 0;
+            let [x, y, _] = speed;
+            out.push(Do::Knock(
+                thing.id,
+                Knocked {
+                    model: 0,
+                    from: known.first,
+                    place,
+                    turn: turn_of(&thing.matrix),
+                    push: limited([x * 0.8, y * 0.8, 1.0], MOST_PUSH),
+                    // Its top falls the way the car goes.
+                    spin: limited([-y * 0.2, x * 0.2, 0.0], MOST_SPIN),
+                    piece: None,
+                },
+            ));
+        }
+        out
+    }
+
+    /// What came of it, now and then and only when something did.
+    fn say(&mut self) {
+        let (before, since) = self
+            .said
+            .unwrap_or_else(|| (Counts::default(), Instant::now()));
+        if self.counts == before {
+            self.said = Some((before, Instant::now()));
+        } else if since.elapsed() >= SAYS {
+            let c = self.counts;
+            crate::say(&format!(
+                "signs and the like: told {}, heard {}, done here {}, run over by the friend's \
+                 car {}, not found here {}, did not come loose {}, waiting {}",
+                c.told,
+                c.heard,
+                c.done,
+                c.run_over,
+                c.not_here,
+                c.stuck,
+                self.told.len()
+            ));
+            self.said = Some((c, Instant::now()));
+        }
+    }
+
+    /// `shown`: the things that this game only shows for the other. `car`: the
+    /// one the friend drives, null without.
     ///
     /// # Safety
     /// See `hook::set_clock`.
@@ -465,6 +569,7 @@ impl Broken {
         host: bool,
         me: [f32; 3],
         friend: [f32; 3],
+        car: *const u8,
         shown: &[*const u8],
     ) {
         if self.looked.is_some_and(|t| t.elapsed() < LOOK) {
@@ -488,12 +593,46 @@ impl Broken {
         let push = |thing: &Loose| unsafe { hook::push_of(thing.at) };
         let events = self.look(&near, seconds, model, push);
         events.iter().for_each(|event| link.tell(event));
+        self.counts.told += events.len() as u32;
         let which = |id: u32| near.iter().find(|thing| thing.id == id);
-        for act in self.wanted(host, |id| which(id).map_or(0, model)) {
+        let mut acts = self.wanted(host, |id| which(id).map_or(0, model));
+        self.counts.done += acts.len() as u32;
+        let last_car = self.their_car.take();
+        if !car.is_null() {
+            let now = unsafe { hook::matrix(car) };
+            let place = place_of(&now);
+            self.their_car = Some((car as usize, place));
+            if let Some((_, was)) = last_car.filter(|c| c.0 == car as usize) {
+                let speed = std::array::from_fn(|i| (place[i] - was[i]) / seconds.max(0.01));
+                let more = self.run_over(&near, &now, speed);
+                self.counts.run_over += more.len() as u32;
+                acts.extend(more);
+            }
+        }
+        let mut stuck = 0;
+        self.check.retain(|(id, since)| {
+            if since.elapsed() < CHECKS {
+                return true;
+            }
+            if let Some(thing) = which(*id).filter(|t| t.rooted) {
+                stuck += 1;
+                let how = unsafe { hook::how_it_stands(thing.at) };
+                crate::say(&format!(
+                    "signs and the like: {:016x} stays on its base, {how}",
+                    model(thing)
+                ));
+            }
+            false
+        });
+        self.counts.stuck += stuck;
+        for act in acts {
             let (Do::Break(id, _) | Do::Wear(id, _) | Do::Knock(id, _) | Do::Move(id, ..)) = act;
             let Some(thing) = which(id) else {
                 continue;
             };
+            if thing.rooted && matches!(act, Do::Knock(..) | Do::Move(..)) {
+                self.check.push((id, Instant::now()));
+            }
             unsafe {
                 match act {
                     Do::Break(_, parts) => hook::break_parts(hook::handle(thing.at), parts),
@@ -507,5 +646,6 @@ impl Broken {
                 }
             }
         }
+        self.say();
     }
 }

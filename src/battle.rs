@@ -326,6 +326,12 @@ impl Battle {
                     scene.host,
                     place_of(&hook::matrix(me)),
                     friend,
+                    // What we drive ourselves hits things by itself.
+                    if their_car == car {
+                        std::ptr::null()
+                    } else {
+                        their_car
+                    },
                     &scene.things,
                 );
                 let held = self.held(scene.host);

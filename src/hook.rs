@@ -125,6 +125,28 @@ const SIT: usize = 0x4BF_8EA0;
 /// Walks to a car and gets in: `(person, car, wait, seat, speed, how)`.
 const ENTER: usize = 0x4BF_A020;
 const ENTERING: usize = 0x4BF_4FC0;
+const SEAT_AHEAD: usize = 0x4BC_E880;
+const JACKING: usize = 0x4BD_0E20;
+/// `fn(who, by whom, 0)`: what somebody of the street does about a player.
+const ANSWERS_THREAT: usize = 0x4BC_B330;
+const ANSWERS_GREETING: usize = 0x4BC_B3E0;
+const INTIMIDATED: usize = 0x4BD_0D20;
+const THREATENED: usize = 0x4BD_16B0;
+const BEING_JACKED: usize = 0x4BC_FCC0;
+const BEING_ARRESTED: usize = 0x44C_0500;
+const CUFFED: usize = 0x44C_05E0;
+const STEALTH_KILLED: usize = 0x4BC_FD40;
+const STUNNED: usize = 0x4BC_FDC0;
+const CARRIES: usize = 0x4BC_FE40;
+const FALLS: usize = 0x4BD_0500;
+const RAGDOLL: usize = 0x4BD_1410;
+const SHOOTS: usize = 0x4BD_1930;
+const GRAPPLED: usize = 0x4BC_CDB0;
+const GRAPPLES: usize = 0x4BC_CF40;
+const SPEAKS: usize = 0x4BF_5580;
+/// What somebody does right now: codes of 32 bits, how many, and what says which
+/// of them count. See `0x4E92640`.
+const DOING: usize = 0x350;
 /// Orders one after the other: those for nobody go into the list until it is
 /// closed `(list)`, then somebody does them `(person, list)`.
 const CLOSE_LIST: usize = 0x44B_D930;
@@ -698,6 +720,9 @@ const CAST_ROLE: usize = 0x6C;
 const PERSONS: usize = 0xABB_6918;
 /// Starts, changes or ends the music of a mission: one number says which.
 const MUSIC: usize = 0x4BF_A2B0;
+/// `(0 Jason, 1 Lucia; the word for how they are)`: the script that keeps when
+/// they last slept and ate says it on loading and when it changes.
+const STATUS: usize = 0x446_3490;
 /// What the characters own: from the character to a number, from that to a
 /// list, and what scripts call to add to it or use something up.
 const ALL_OWNED: usize = 0xA92_2BD8;
@@ -770,7 +795,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 388] = [
+const EXPECTED: [(usize, &[u8]); 407] = [
     (
         OF_MISSION,
         &[
@@ -3409,6 +3434,139 @@ const EXPECTED: [(usize, &[u8]); 388] = [
             0x48, 0x8d,
         ],
     ),
+    (
+        SEAT_AHEAD,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3b, 0x48,
+        ],
+    ),
+    (
+        JACKING,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        ANSWERS_THREAT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x0f,
+            0x88, 0x85,
+        ],
+    ),
+    (
+        ANSWERS_GREETING,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x0f,
+            0x88, 0x85,
+        ],
+    ),
+    (
+        THREATENED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        INTIMIDATED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        BEING_JACKED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        BEING_ARRESTED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x4b,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        CUFFED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        STEALTH_KILLED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        STUNNED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5c, 0x48,
+        ],
+    ),
+    (
+        CARRIES,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x5c, 0x48,
+        ],
+    ),
+    (
+        FALLS,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        RAGDOLL,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3c, 0x48,
+        ],
+    ),
+    (
+        SHOOTS,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        GRAPPLED,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        GRAPPLES,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        SPEAKS,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        STATUS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x2a, 0x48,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4250,10 +4408,40 @@ pub unsafe fn get_in([a, b]: Handle, [c, d]: Handle, seat: i8) {
     unsafe { call(ENTER, &mut [a, b, c, d, wait, seat, run, how]) };
 }
 
+/// The seat somebody wants to get into.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn seat_ahead([a, b]: Handle) -> i32 {
+    unsafe { call(SEAT_AHEAD, &mut [a, b]) as i32 }
+}
+
+/// Whether somebody is dragging another out of a car.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn jacking([a, b]: Handle) -> bool {
+    unsafe { call(JACKING, &mut [a, b]) & 0xFF != 0 }
+}
+
 /// Whether E, or Y on a gamepad, is held.
 pub fn enter_held() -> bool {
     const E: i32 = 0x45;
     const Y: u16 = 0x8000;
+    pressed(&[E], |buttons, _| buttons & Y != 0)
+}
+
+/// Whether the player wants to walk: W, A, S, D or the left stick.
+pub fn walks_off() -> bool {
+    const KEYS: [i32; 4] = [0x57, 0x41, 0x53, 0x44];
+    const FAR: u16 = 12000;
+    pressed(&KEYS, |_, stick| {
+        stick.iter().any(|s| s.unsigned_abs() > FAR)
+    })
+}
+
+/// One of the keys, or something on a gamepad by its buttons and left stick.
+fn pressed(keys: &[i32], pad_says: impl Fn(u16, [i16; 2]) -> bool) -> bool {
     #[repr(C)]
     #[derive(Default)]
     struct Pad {
@@ -4272,10 +4460,11 @@ pub fn enter_held() -> bool {
     }
     // SAFETY: plain queries.
     unsafe {
-        GetAsyncKeyState(E) < 0
+        keys.iter().any(|k| GetAsyncKeyState(*k) < 0)
             || (0..4).any(|i| {
                 let mut pad = Pad::default();
-                XInputGetState(i, &mut pad) == 0 && pad.buttons & Y != 0
+                XInputGetState(i, &mut pad) == 0
+                    && pad_says(pad.buttons, [pad.sticks[0], pad.sticks[1]])
             })
     }
 }
@@ -4502,6 +4691,150 @@ pub(crate) unsafe fn is_after([a, b]: Handle, [x, y]: Handle) -> bool {
 pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
     unsafe { call(0x4BD0D20, &mut [a, b]) != 0 }
 }
+/// Health and the most of it, in the game's own numbers.
+///
+/// # Safety
+/// A living person of this frame, in place of the game's scripts step.
+pub(crate) unsafe fn health_of(person: *const u8) -> [f32; 2] {
+    type Get = unsafe extern "system" fn(*const u8) -> f32;
+    unsafe {
+        let _lock = ScriptLock::take();
+        [HEALTH, MOST_HEALTH].map(|at| game::<Get>(at)(person))
+    }
+}
+
+/// What somebody does about the two players, in words for the log.
+///
+/// # Safety
+/// Living people of this frame. In place of the game's scripts step.
+pub(crate) unsafe fn mood(who: Handle, me: Handle, friend: Option<Handle>) -> Vec<String> {
+    // The game asks what goes on in their head without looking if there is any.
+    if !unsafe { minded(who) } {
+        return vec!["without a mind".into()];
+    }
+    let [a, b] = who;
+    let is = |at: usize| unsafe { call(at, &mut [a, b, 0, 0]) & 0xFF != 0 };
+    let to = |at: usize, [x, y]: Handle| unsafe { call(at, &mut [a, b, x, y, 0, 0]) & 0xFF != 0 };
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |yes: bool, what: String| {
+        if yes {
+            out.push(what);
+        }
+    };
+    let players = [(Some(me), "us"), (friend, "the friend")];
+    let mut against = false;
+    for (one, name) in players {
+        let Some(one) = one else { continue };
+        let fights = unsafe { is_after(who, one) };
+        against |= fights;
+        add(fights, format!("fight {name}"));
+        add(
+            to(ANSWERS_THREAT, one),
+            format!("answer a threat of {name}"),
+        );
+        add(
+            to(ANSWERS_GREETING, one),
+            format!("answer a greeting of {name}"),
+        );
+    }
+    add(!against && is(IN_COMBAT), "fight somebody else".into());
+    add(is(IN_FIST_FIGHT), "with their fists".into());
+    add(is(FLEES), "run away".into());
+    add(is(INTIMIDATED), "scared, hands up".into());
+    add(is(THREATENED), "feel threatened".into());
+    let more = [
+        (BEING_JACKED, "dragged out of a car"),
+        (BEING_ARRESTED, "being arrested"),
+        (CUFFED, "cuffed"),
+        (STEALTH_KILLED, "killed from behind"),
+        (STUNNED, "stunned"),
+        (CARRIES, "carry something"),
+        (FALLS, "fall"),
+        (RAGDOLL, "knocked down"),
+        (SHOOTS, "shoot"),
+        (GRAPPLED, "grabbed"),
+        (GRAPPLES, "grab somebody"),
+        (SPEAKS, "speak"),
+        (JACKING, "drag somebody out of a car"),
+    ];
+    for (at, what) in more {
+        add(is(at), what.into());
+    }
+    if let Some(friend) = friend {
+        // Only when something goes on: it is asked of many.
+        let busy = !out.is_empty();
+        if busy && !unsafe { can_notice(who, friend) } {
+            out.push("do not see the friend".into());
+        }
+    }
+    out
+}
+
+/// The kinds of everything somebody does right now, in the game's own numbers:
+/// `cf` runs away, `16e` is scared, `192` feels threatened.
+///
+/// # Safety
+/// `person` is a living person of this frame.
+pub(crate) unsafe fn doing(person: *const u8) -> Vec<u16> {
+    const MANY: usize = 0x68;
+    const COUNTS: usize = 0x78;
+    const MOST: i32 = 26;
+    unsafe {
+        let number = person.add(0x9C).cast::<u32>().read();
+        let _lock = ScriptLock::take();
+        let mind = game::<unsafe extern "system" fn(u32) -> *const u8>(MIND)(number);
+        if mind.is_null() {
+            return Vec::new();
+        }
+        let list = mind.add(DOING);
+        let many = list.add(MANY).cast::<i32>().read().clamp(0, MOST);
+        (0..many as usize)
+            .map(|i| list.cast::<u32>().add(i).read())
+            .filter(|c| {
+                let now = list.add(COUNTS + (*c >> 12 & 0xF) as usize).read();
+                u32::from(now) == *c >> 8 & 0xF
+            })
+            .map(|c| (c >> 16) as u16)
+            .collect()
+    }
+}
+
+/// Which keys and buttons for dealing with people are down, for the log.
+pub(crate) unsafe fn keys() -> String {
+    const KEYS: [(i32, &str); 9] = [
+        (0x01, "left mouse"),
+        (0x02, "right mouse"),
+        (0x45, "E"),
+        (0x46, "F"),
+        (0x47, "G"),
+        (0x48, "H"),
+        (0x51, "Q"),
+        (0x52, "R"),
+        (0x58, "X"),
+    ];
+    const BUTTONS: [(u16, &str); 10] = [
+        (0x1, "up"),
+        (0x2, "down"),
+        (0x4, "left"),
+        (0x8, "right"),
+        (0x100, "LB"),
+        (0x200, "RB"),
+        (0x1000, "A"),
+        (0x2000, "B"),
+        (0x4000, "X button"),
+        (0x8000, "Y"),
+    ];
+    let keys = KEYS.iter().filter(|k| pressed(&[k.0], |_, _| false));
+    let buttons = BUTTONS
+        .iter()
+        .filter(|k| pressed(&[], |now, _| now & k.0 != 0));
+    let all: Vec<&str> = keys.map(|k| k.1).chain(buttons.map(|k| k.1)).collect();
+    match all.is_empty() {
+        true => "none".into(),
+        false => all.join("+"),
+    }
+}
+
 /// The game selects the target with its own input bindings and interaction UI.
 /// # Safety
 /// In the script step.
@@ -6504,7 +6837,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 61;
+const HOOKS: usize = 62;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -6594,6 +6927,7 @@ fn fights() -> [Fight; HOOKS] {
             &OWN_LOADS,
         ),
         (MUSIC, 6, music as *const () as usize, &OWN_MUSIC),
+        (STATUS, 6, status as *const () as usize, &OWN_STATUS),
         (HIT, HIT_BEGIN, hit as *const () as usize, &OWN_HIT),
         (SHOT, SHOT_BEGIN, shot as *const () as usize, &OWN_SHOT),
         (BLAST, BLAST_BEGIN, blast as *const () as usize, &OWN_BLAST),
@@ -9791,6 +10125,21 @@ unsafe extern "system" fn music(asked: *mut Call) {
     }
 }
 
+static OWN_STATUS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn status(asked: *mut Call) {
+    type Own = unsafe extern "system" fn(*mut Call);
+    // SAFETY: the game's scripts fill it in, as for the function itself.
+    unsafe {
+        if (*asked).kind >= 0 {
+            let [who, word] = [0, 1].map(|i| (*asked).args.add(i).read() as u32);
+            crate::bars::status_is(who, word);
+        }
+        let own = OWN_STATUS.load(Ordering::Acquire);
+        std::mem::transmute::<usize, Own>(own)(asked);
+    }
+}
+
 /// What the missions wanted of the music since the last time.
 pub fn take_music() -> Vec<u32> {
     std::mem::take(&mut *MUSICS.lock().unwrap_or_else(PoisonError::into_inner))
@@ -10127,6 +10476,26 @@ pub unsafe fn push_of(thing: *const u8) -> [f32; 3] {
     }
     let [x, y, z, _] = push.0;
     [x, y, z]
+}
+
+/// For the log: why something may not come off its base.
+///
+/// # Safety
+/// `thing` is a living object of this frame. See `set_clock`.
+pub unsafe fn how_it_stands(thing: *const u8) -> String {
+    unsafe {
+        let Some(body) = body_of(thing) else {
+            return "without a body".into();
+        };
+        let known = body.add(0x10).cast::<u32>().read() != 0;
+        let kind = body.add(BODY_KIND).cast::<*const u8>().read();
+        let holds = match kind.is_null() {
+            true => 0.0,
+            false => kind.add(0xBC).cast::<f32>().read(),
+        };
+        let state = body.add(BODY_STATE).read();
+        format!("state {state}, in the physics {known}, held by {holds}")
+    }
 }
 
 /// Something flies as it does in the other game, off its base if need be.

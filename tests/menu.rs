@@ -141,6 +141,7 @@ fn it_can_be_drawn() {
             "Friend: in the game as Lucia".into(),
         ],
         talk: false,
+        bars: None,
     };
     draw(&view, "menu");
 }

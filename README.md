@@ -44,6 +44,25 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.16.5:
+
+- Your friend's health is on your screen, under your own bars: their name, a heart and a
+  bar as long as their strength makes it. It turns red when they get hit, and stays red
+  when little is left. After the name it says if they are tired or hungry. For a name of
+  your own choice put it in `one-world-friend-name.txt` in the `mods` folder; without it
+  it says PLAYER 1 or PLAYER 2.
+- A short press at your friend's car gets you in as a passenger and no longer steals it.
+- Signs and the like fall when your friend's car runs them over on your screen.
+- **The guest's log goes to the host's PC while you play**, over the same encrypted
+  connection, so that what goes wrong can be seen in one place. It says where you are,
+  what you drive, wear and do, the people and things around you, how smoothly the game runs
+  and where it crashed. Internet addresses, names of Windows users and memory contents are
+  left out. The game tells the guest that it is on. To switch it off, put an empty file
+  `one-world-no-log.txt` in the guest's `mods` folder.
+- Much more in the log, above all about how people in the street react to each of you.
+
+Both of you should have 0.16.5. Not tried in the real game yet.
+
 New in 0.16.1:
 
 - While the story keeps the other main character to itself, the guest is a person from the
@@ -258,7 +277,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.16.1`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.16.5`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

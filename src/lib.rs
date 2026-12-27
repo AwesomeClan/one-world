@@ -6,6 +6,7 @@
 //! with F5 the host has the friend come to them.
 
 pub mod arms;
+pub mod bars;
 pub mod battle;
 pub mod broken;
 pub mod car;
@@ -14,7 +15,9 @@ pub mod chat;
 pub mod common;
 pub mod crowd;
 pub mod dented;
+pub mod diary;
 pub mod doors;
+pub mod drawn;
 pub mod effect;
 pub mod fight;
 pub mod garage;
@@ -26,6 +29,7 @@ pub mod looks;
 pub mod map;
 pub mod marks;
 pub mod menu;
+pub mod notice;
 pub mod overlay;
 pub mod playback;
 pub mod props;
@@ -55,7 +59,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use street::{Scene, Street};
@@ -90,6 +94,8 @@ static CALLED: AtomicBool = AtomicBool::new(false);
 /// This side decides who plays whom and what time it is.
 static HOST: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
+/// A cutscene runs or the screen is black.
+static FILMED: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static LINK: OnceLock<Link> = OnceLock::new();
 
@@ -196,6 +202,8 @@ struct Counts {
     passers_left_out: u32,
     other_body: u32,
     errors: u32,
+    /// The longest time from one frame to the next, in seconds.
+    longest: f32,
 }
 
 #[derive(Default)]
@@ -257,6 +265,12 @@ struct State {
     acts_posed: Option<Posed>,
     /// Why the friend is not to be seen, for the log.
     hidden: &'static str,
+    /// Where we are and what we do, for the log.
+    brief: String,
+    stepped: Option<Instant>,
+    /// When the log last said who and what is around us.
+    around: Option<Instant>,
+    notices: notice::Notices,
 }
 
 fn state() -> MutexGuard<'static, Option<State>> {
@@ -626,7 +640,24 @@ unsafe fn join() {
 }
 
 /// In place of the game's step: its scripts, then ours, so ours is the last word.
+/// When the game was last seen going on, in thousandths of a second since
+/// `GOES_SINCE`; 0 before that.
+static LAST_STEP: AtomicU64 = AtomicU64::new(0);
+static GOES_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// How long the game has not gone on.
+fn stands_still() -> Duration {
+    match (GOES_SINCE.get(), LAST_STEP.load(Ordering::Relaxed)) {
+        (Some(since), last) if last != 0 => {
+            since.elapsed().saturating_sub(Duration::from_millis(last))
+        }
+        _ => Duration::ZERO,
+    }
+}
+
 unsafe extern "system" fn after_scripts() {
+    let since = GOES_SINCE.get_or_init(Instant::now).elapsed();
+    LAST_STEP.store(since.as_millis().max(1) as u64, Ordering::Relaxed);
     hold_for_saves();
     unsafe { hook::scripts() };
     let own = || unsafe {
@@ -1473,6 +1504,8 @@ unsafe fn next_steps() -> Vec<Step> {
     let mut guard = state();
     let st = guard.get_or_insert_default();
     let dark = !host && friend.as_ref().is_some_and(|f| f.dark);
+    let film = filmed.is_some() || friend.as_ref().is_some_and(|f| f.shot.is_some());
+    FILMED.store(film || black || dark, Ordering::Relaxed);
     steps.extend(darken(&mut st.dark, dark));
     let actor = actor.filter(|_| !st.apart);
     if st.actor != actor.map(|a| a.id) {
@@ -1515,6 +1548,9 @@ unsafe fn next_steps() -> Vec<Step> {
             let lean = lean.filter(|_| st.seat.is_none());
             (lean, hook::health(m.person), hook::burning(m.handle))
         });
+        if let Some(m) = me.filter(|_| health != 0) {
+            bars::ours(unsafe { hook::health_of(m.person) }, st.played);
+        }
         link.send(Player {
             place,
             heading,
@@ -1539,6 +1575,90 @@ unsafe fn next_steps() -> Vec<Step> {
         });
     }
     st.counts.steps += 1;
+    let step = st.stepped.replace(Instant::now());
+    let took = step.map_or(0.0, |t| t.elapsed().as_secs_f32());
+    st.counts.longest = st.counts.longest.max(took);
+    // Written once for each report.
+    if st.brief.is_empty()
+        && let Some(m) = me
+    {
+        let here_now = unsafe { place_of(m.person) };
+        let us_now = unsafe { hook::health(m.person) };
+        let [x, y, z] = here_now;
+        st.brief
+            .push_str(&format!("  at {x:.0} {y:.0} {z:.0}, health {}", us_now));
+        match (st.seat, st.car) {
+            (Some((id, seat)), car) => {
+                let model = car.map_or(0, |c| c.model);
+                st.brief
+                    .push_str(&format!(", in car {id:x} seat {seat} model {model:016x}"));
+            }
+            _ => st.brief.push_str(", on foot"),
+        }
+        if let Some(f) = &friend {
+            let far = f.place.iter().zip(here_now).map(|(a, b)| (a - b).powi(2));
+            let far = far.sum::<f32>().sqrt();
+            st.brief
+                .push_str(&format!("; friend {far:.0} m away, health {}", f.health));
+            if let Some((id, seat)) = f.seat {
+                st.brief.push_str(&format!(", in car {id:x} seat {seat}"));
+            }
+        }
+        let stars = |who: Option<hook::Handle>| {
+            let record = who.and_then(|w| unsafe { hook::record(w) });
+            record.map_or(0, |r| r.stars)
+        };
+        let body = st.target.as_ref().map(|t| t.handle);
+        let (ours, theirs) = (stars(Some(m.handle)), stars(body));
+        if ours + theirs > 0 {
+            st.brief
+                .push_str(&format!("; stars: we {ours}, the friend {theirs}"));
+        }
+        for (is, what) in [
+            (story, "mission"),
+            (hook::films(), "scene"),
+            (st.apart, "friend has a body of their own"),
+            (!facts.available, "other character locked"),
+        ] {
+            if is {
+                st.brief.push_str(&format!("; {what}"));
+            }
+        }
+    }
+    if let Some(m) = me {
+        let them = friend.as_ref().map(|f| notice::Friend {
+            body: st.target.as_ref().map(|t| t.handle),
+            place: f.place,
+            aim: f.aim,
+        });
+        unsafe { st.notices.step(host, m, them) };
+    }
+    if let Some(m) = me
+        && st.around.is_none_or(|t| t.elapsed() >= AROUND)
+    {
+        st.around = Some(Instant::now());
+        let cars = [
+            (st.ours, st.car),
+            (st.theirs, friend.as_ref().and_then(|f| f.car)),
+        ];
+        let cars = cars.map(|(at, car)| (at as *const u8, car.map_or(0, |c| c.id)));
+        unsafe { say_around(host, place_of(m.person), cars) };
+        let here = st
+            .target
+            .as_ref()
+            .and_then(|t| unsafe { hook::worn(t.handle) });
+        let dress = |c: Option<&Clothes>| match c.filter(|c| !c.items.is_empty()) {
+            Some(c) => format!("{} pieces {:08x}", c.items.len(), print_of(c)),
+            None => "not known".into(),
+        };
+        say(&format!(
+            "  health in numbers: {}\n  clothes: we wear {}; the friend wears {} over there and {} here",
+            bars::told(),
+            dress(Some(&st.clothes)),
+            dress(friend.as_ref().map(|f| &f.clothes)),
+            dress(here.as_ref())
+        ));
+    }
     let up = friend.as_ref().is_some_and(|f| f.health != 0);
     let mut fight = battle::Scene {
         things: with_props(|p| unsafe { p.all() }),
@@ -1894,6 +2014,11 @@ fn beside_dll(name: &str) -> std::path::PathBuf {
 }
 
 fn say(line: &str) {
+    let mut t = [0u16; 8];
+    // SAFETY: SYSTEMTIME is eight 16-bit numbers.
+    unsafe { GetLocalTime(t.as_mut_ptr()) };
+    let line = format!("[{:02}:{:02}:{:02}.{:03}] {line}", t[4], t[5], t[6], t[7]);
+    diary::line(&line);
     static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
     let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
     if log.is_none() {
@@ -1905,15 +2030,151 @@ fn say(line: &str) {
         *log = std::fs::File::create(beside_dll("one-world.log")).ok();
     }
     if let Some(file) = log.as_mut() {
-        let mut t = [0u16; 8];
-        // SAFETY: SYSTEMTIME is eight 16-bit numbers.
-        unsafe { GetLocalTime(t.as_mut_ptr()) };
-        let _ = writeln!(
-            file,
-            "[{:02}:{:02}:{:02}.{:03}] {line}",
-            t[4], t[5], t[6], t[7]
-        );
+        let _ = writeln!(file, "{line}");
     }
+}
+
+/// The same clothes have the same number in both games.
+fn print_of(clothes: &Clothes) -> u32 {
+    let mut words: Vec<u32> = clothes.items.iter().map(|i| i[0] ^ i[1]).collect();
+    words.extend(clothes.marks.iter().map(|m| m[0] ^ m[1] ^ m[2]));
+    // Whatever order they are in.
+    words.sort_unstable();
+    words.iter().fold(0x811C_9DC5, |all, w| {
+        (all ^ w).wrapping_mul(0x0100_0193).rotate_left(5)
+    })
+}
+
+/// What is wrong with a car, `None` when nothing is.
+///
+/// # Safety
+/// `car` is a car of this frame. In place of the game's scripts step.
+unsafe fn damage(car: *const u8) -> Option<String> {
+    let dents = unsafe { hook::dents(car) }.flatten().map(|d| d.1);
+    let long = |by: &[f32; 3]| by.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let dents: Vec<f32> = dents.iter().flatten().map(long).collect();
+    let deep = dents.iter().filter(|d| **d > 0.004).count();
+    let gone = unsafe { hook::parts_gone(car) }.map_or_else(Default::default, |p| p.1);
+    let hurt = unsafe { hook::car_hurt(hook::spare_handle(car).unwrap_or_default()) };
+    let hurt = hurt.filter(|h| *h != fight::Hurt::default());
+    if deep == 0 && gone.is_empty() && hurt.is_none() {
+        return None;
+    }
+    let most = dents.iter().copied().fold(0.0, f32::max);
+    let all: f32 = dents.iter().sum();
+    Some(format!(
+        "{deep} of {} points dented, {most:.2} m at most, {all:.1} m in all; parts gone {gone:?}; {hurt:?}; {:?}",
+        dents.len(),
+        unsafe { hook::lamps(car) }
+    ))
+}
+
+/// Between two looks at who and what is around us, for the log.
+const AROUND: Duration = Duration::from_secs(10);
+
+/// The nearest people, cars and things with the numbers the host has them by,
+/// so that the logs of both games can be laid side by side. `own` is what only
+/// this game has.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn say_around(host: bool, here: [f32; 3], players: [(*const u8, u32); 2]) {
+    const CARS: usize = 2;
+    const PEOPLE: usize = 3;
+    const NEAR: f32 = 80.0;
+    const MOST: usize = 14;
+    let time = LINK.get().map_or(0, Link::time);
+    say(&format!("  around us at {time}:"));
+    let shared: HashMap<*const u8, u32> = with_street(|s| {
+        let copies = s.copies().into_iter();
+        let players = players.into_iter().filter(|p| !p.0.is_null() && p.1 != 0);
+        copies.chain(s.ours()).chain(players).collect()
+    });
+    let far = |at: *const u8| {
+        let place = unsafe { place_of(at) };
+        let off = place.iter().zip(here).map(|(a, b)| (a - b).powi(2));
+        (off.sum::<f32>().sqrt(), place)
+    };
+    let list = |mut all: Vec<(String, *const u8)>, what: &str, alive: bool| {
+        all.retain(|(_, at)| !at.is_null() && far(*at).0 < NEAR);
+        all.sort_by(|a, b| far(a.1).0.total_cmp(&far(b.1).0));
+        let some = all.iter().take(MOST).map(|(name, at)| {
+            let [x, y, z] = far(*at).1;
+            let model = unsafe { hook::entity_model(*at) } as u32;
+            let health = match alive {
+                true => format!(" health {}", unsafe { hook::health(*at) }),
+                false => String::new(),
+            };
+            format!("{name} {model:08x} at {x:.1} {y:.1} {z:.1}{health}")
+        });
+        let some: Vec<_> = some.collect();
+        say(&format!("  {} {what}: {}", all.len(), some.join("; ")));
+    };
+    for (kind, what) in [(PEOPLE, "people"), (CARS, "cars")] {
+        let all = unsafe { hook::everyone(kind) };
+        let named = all.into_iter().map(|(number, at)| {
+            let name = match (host, shared.get(&at)) {
+                (_, Some(id)) => format!("{id:x}"),
+                (true, None) => format!("{number:x}"),
+                (false, None) => format!("own {number:x}"),
+            };
+            (name, at)
+        });
+        let named: Vec<_> = named.collect();
+        if kind == CARS {
+            let near = named.iter().filter(|c| far(c.1).0 < NEAR);
+            let hurt = near.filter_map(|(name, at)| unsafe { damage(*at) }.map(|d| (name, d)));
+            for (name, damage) in hurt.take(MOST) {
+                say(&format!("  car {name}: {damage}"));
+            }
+        }
+        list(named, what, kind == PEOPLE);
+    }
+    let things = with_props(|p| unsafe { p.all() });
+    let things = things.into_iter().map(|at| ("item".to_owned(), at));
+    list(
+        things.collect(),
+        "items either of you holds or dropped",
+        false,
+    );
+}
+
+/// What this program has taken and what Windows can still give, in GB.
+fn memory() -> (f32, f32) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Whole {
+        size: u32,
+        load: u32,
+        /// Memory, free memory, promises in all and those left, and more.
+        all: [u64; 7],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Ours {
+        size: u32,
+        faults: u32,
+        /// The last one is what was promised to it.
+        all: [usize; 8],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(to: *mut Whole) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, to: *mut Ours, size: u32) -> i32;
+    }
+    let mut whole = Whole {
+        size: size_of::<Whole>() as u32,
+        ..Whole::default()
+    };
+    let mut ours = Ours::default();
+    // SAFETY: both get their own size.
+    unsafe {
+        GlobalMemoryStatusEx(&mut whole);
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut ours, size_of::<Ours>() as u32);
+    }
+    let gb = |bytes: u64| bytes as f32 / (1u64 << 30) as f32;
+    (gb(ours.all[7] as u64), gb(whole.all[3]))
 }
 
 fn report(link: &Link, since: Duration) {
@@ -1921,6 +2182,7 @@ fn report(link: &Link, since: Duration) {
     let Some(st) = guard.as_mut() else { return };
     let c = std::mem::take(&mut st.counts);
     let (hidden, played) = (st.hidden, st.played);
+    let brief = std::mem::take(&mut st.brief);
     drop(guard);
     let connected = if link.connected() {
         "connected"
@@ -1932,6 +2194,15 @@ fn report(link: &Link, since: Duration) {
         "{connected}, you play {}, the friend {}",
         name_of(played),
         friend.unwrap_or("is not in the game")
+    ));
+    if !brief.is_empty() {
+        say(&brief);
+    }
+    let (ours, left) = memory();
+    say(&format!(
+        "  {:.0} frames a second, the longest took {:.0} ms; memory: the game has {ours:.1} GB, Windows can still promise {left:.1} GB",
+        c.steps as f32 / since.as_secs_f32(),
+        c.longest * 1000.0
     ));
     if !hidden.is_empty() {
         say(&format!("  friend not shown: {hidden}"));
@@ -2059,6 +2330,9 @@ fn report(link: &Link, since: Duration) {
     let left = unsafe { hook::handles_left() };
     if left != u32::MAX {
         say(&format!("  the game has {left} handles left"));
+    }
+    if let Some(line) = link::told_and_heard() {
+        say(&line);
     }
     let lost = n.lost_events.load(Ordering::Relaxed);
     if lost > 0 {
@@ -2331,6 +2605,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             return 0;
         }
     };
+    diary::begin(HOST.load(Ordering::Relaxed));
     let mut saves = Saves::begin(link, shared);
     let role = if HOST.load(Ordering::Relaxed) {
         "host: you decide who plays whom"
@@ -2367,12 +2642,18 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     let mut the_menu = menu::Menu::default();
     let mut screen = overlay::Overlay::default();
     let mut talk_screen = overlay::Overlay::for_talk();
+    let mut bars_screen = overlay::Overlay::for_bars();
+    let mut watch = bars::Watch::default();
+    let name_file = beside_dll("one-world-friend-name.txt");
+    let friend_name = bars::name(&name_file, HOST.load(Ordering::Relaxed));
     const T: i32 = 0x54;
     let mut talk_held = false;
     let mut foot = (Instant::now(), Vec::new());
     let mut down = [false; 4];
     let mut connected = false;
     let mut waits: Option<Instant> = None;
+    const STUCK: Duration = Duration::from_secs(5);
+    let mut stuck: Option<Instant> = None;
     let mut last = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(30));
@@ -2441,6 +2722,18 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             }
             let words = with_chat(|c| c.view(Instant::now())).filter(|_| front);
             talk_screen.show(module, GetForegroundWindow(), words);
+            // Not over the test menu, a scene, a pause or while it loads.
+            let friend = link.friend().filter(|_| link.connected() && state_now.on);
+            let bars = watch.view(
+                state_now.host,
+                &friend_name,
+                friend.as_ref().map(|f| f.health),
+            );
+            let plain = front
+                && !showing
+                && !FILMED.load(Ordering::Relaxed)
+                && stands_still() < Duration::from_millis(500);
+            bars_screen.show(module, GetForegroundWindow(), bars.filter(|_| plain));
         }
         if hook::waits_for_loading() != waits.is_some() {
             match waits.take() {
@@ -2462,12 +2755,30 @@ extern "system" fn run(_: *mut c_void) -> u32 {
                 "the friend is gone"
             });
         }
+        let still = stands_still();
+        if still >= STUCK && stuck.is_none() {
+            stuck = Some(Instant::now());
+            let loads = hook::waits_for_loading();
+            say(&format!(
+                "STUCK: the game has not gone on for {} s, loading a place: {loads}",
+                STUCK.as_secs()
+            ));
+        } else if still < STUCK
+            && let Some(since) = stuck.take()
+        {
+            let long = since.elapsed() + STUCK;
+            say(&format!(
+                "the game goes on again after {:.0} s",
+                long.as_secs_f32()
+            ));
+        }
         saves.step(link);
         read_file(&mut file);
         if last.elapsed() >= Duration::from_secs(2) {
             let since = last.elapsed();
             last = Instant::now();
-            if ON.load(Ordering::Relaxed) {
+            // The game may stand still with our state in its hands.
+            if ON.load(Ordering::Relaxed) && stuck.is_none() && still < Duration::from_secs(1) {
                 report(link, since);
             }
         }

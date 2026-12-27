@@ -76,6 +76,20 @@ pub enum Packet<'a> {
     Got(u32),
     /// Shots to be seen and heard; a lost one does not matter.
     Shots(&'a [u8]),
+    /// A piece of the guest's log, see `diary`: which start of their game, and
+    /// where in it the piece begins.
+    Log {
+        run: u32,
+        at: u32,
+        data: &'a [u8],
+    },
+    /// The log of that start is here up to this place.
+    LogGot {
+        run: u32,
+        next: u32,
+    },
+    /// Health of whoever plays there, and how they are.
+    Bars(crate::bars::Told),
 }
 
 /// Says which set of saves it is, from its content.
@@ -284,6 +298,22 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             out.push(10);
             out.extend(*data);
         }
+        Packet::Log { run, at, data } => {
+            out.push(11);
+            out.extend(run.to_le_bytes());
+            out.extend(at.to_le_bytes());
+            out.extend(*data);
+        }
+        Packet::LogGot { run, next } => {
+            out.push(12);
+            out.extend(run.to_le_bytes());
+            out.extend(next.to_le_bytes());
+        }
+        Packet::Bars((amounts, status)) => {
+            out.push(13);
+            amounts.iter().for_each(|v| out.extend(v.to_le_bytes()));
+            out.push(*status);
+        }
     }
     out
 }
@@ -322,6 +352,22 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
         }),
         9 => r.take().map(|b| Packet::Got(u32::from_le_bytes(b))),
         10 => Some(Packet::Shots(r.0)),
+        11 => Some(Packet::Log {
+            run: u32::from_le_bytes(r.take()?),
+            at: u32::from_le_bytes(r.take()?),
+            data: r.0,
+        }),
+        12 => Some(Packet::LogGot {
+            run: u32::from_le_bytes(r.take()?),
+            next: u32::from_le_bytes(r.take()?),
+        }),
+        13 => {
+            let mut all = crate::bars::Amounts::default();
+            for v in &mut all {
+                *v = f32::from_le_bytes(r.take()?);
+            }
+            Some(Packet::Bars((all, r.byte()?)))
+        }
         _ => None,
     }
 }

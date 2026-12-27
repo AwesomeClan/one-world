@@ -268,6 +268,10 @@ pub unsafe fn frame(trip: bool) {
         if hook::made_test_cars() > 0 {
             say("the car is here");
         }
+        if me.is_some() && crate::diary::to_be_told() {
+            let words = "Your One World log goes to your friend while you play, to find bugs";
+            hook::toast("One World", words, 8.0);
+        }
         if me.is_some() && GAVE_UP.swap(false, Ordering::Relaxed) {
             hook::toast("One World", "Turned off after errors. F6 turns it on", 8.0);
         }
@@ -324,6 +328,7 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
                 "Shift fast, Alt slow, F4 menu".into(),
             ],
             talk: false,
+            bars: None,
         };
     }
     let people = menu.people.then(|| {
@@ -368,5 +373,6 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
         lines: people.unwrap_or_else(|| lines.collect()),
         foot: feet,
         talk: false,
+        bars: None,
     }
 }

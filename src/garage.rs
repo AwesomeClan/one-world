@@ -31,6 +31,9 @@ const WALKS: f32 = 8.0;
 const SLOW: f32 = 3.0;
 /// The game starts getting in, or it does not want to.
 const BEGINS: Duration = Duration::from_millis(1500);
+/// After this long the game goes for the seat it was asked for, not for the one
+/// the key alone means.
+const TURNS: Duration = Duration::from_millis(700);
 /// Nothing is under way for this long: it has ended.
 const STOPS: Duration = Duration::from_millis(500);
 /// Longer than this nobody needs.
@@ -797,8 +800,30 @@ impl Garage {
             return;
         }
         let entering = unsafe { hook::entering(me.handle) } == vehicle;
-        let how = going.step(entering, Instant::now());
-        if how == How::Goes {
+        let now = Instant::now();
+        let how = going.step(entering, now);
+        // Whoever only rides along never takes the car: the game may go for
+        // the driver all the same, or give up at the door.
+        let drags = going.seat != WHEEL
+            && entering
+            && unsafe {
+                hook::jacking(me.handle)
+                    || now - going.since >= TURNS && hook::seat_ahead(me.handle) == i32::from(WHEEL)
+            };
+        let gave_up = going.seat != WHEEL && how == How::Stopped && !hook::walks_off();
+        if drags || gave_up {
+            out.work.push(Work::Sit(me.handle, car, going.seat));
+            let why = if drags {
+                "it went for the driver"
+            } else {
+                "it gave up"
+            };
+            let long = (now - going.since).as_secs_f32();
+            out.news.push(format!(
+                "put on seat {}: {why} after {long:.1} s",
+                going.seat
+            ));
+        } else if how == How::Goes {
             self.getting = Some(going);
         } else if going.seat == WHEEL {
             // Without being dragged out, then: they put themselves out.
