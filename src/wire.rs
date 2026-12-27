@@ -3,7 +3,7 @@
 
 use crate::car::{self, Car, Lamps, MOST_WHEELS, Seat, Slip};
 use crate::fight::Hurt;
-use crate::skeleton::{Bone, MOST_PIECES, Piece, Source};
+use crate::skeleton::{Bone, MOST_PIECES, Piece, SIZE, Source};
 use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
 
 /// Data per packet, so that no router has to split one.
@@ -13,6 +13,8 @@ pub const DAY: u32 = 86_400;
 const MOST_PARTS: usize = 26;
 /// A body has up to 600, and what they wear can have as many again.
 const MOST_BONES: usize = 1536;
+/// Steps of a bone's size, which is 1 as it was made and 16 at most.
+const SIZES: f32 = 4096.0;
 /// The body and the parts of a car, or of two bodies in a cutscene.
 const MOST_TOGETHER: usize = 1792;
 /// More seats than any vehicle has.
@@ -513,10 +515,16 @@ fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
                 .fold(0, |m, b| m | 1 << (b - eight)),
         );
     }
-    for bone in (0..bones).filter_map(known) {
+    for (at, bone) in (0..bones).filter_map(|b| Some((b, known(b)?))) {
         out.extend(&pack_turn([bone[0], bone[1], bone[2], bone[3]]).to_le_bytes()[..6]);
         for v in &bone[4..7] {
             out.extend(((v / step).round() as i16).to_le_bytes());
+        }
+        // Cloth stretches.
+        if at >= from.base_bones {
+            for v in &bone[SIZE] {
+                out.extend(((v * SIZES).round() as u16).to_le_bytes());
+            }
         }
     }
 }
@@ -764,6 +772,11 @@ fn unpack_pose(r: &mut Reader, step: f32) -> Option<Source> {
         out[..4].copy_from_slice(&unpack_turn(u64::from_le_bytes(turn)));
         for v in &mut out[4..7] {
             *v = f32::from(i16::from_le_bytes(r.take()?)) * step;
+        }
+        if bone >= base_bones {
+            for v in &mut out[SIZE] {
+                *v = f32::from(u16::from_le_bytes(r.take()?)) / SIZES;
+            }
         }
         *slot = pose.len() as i16;
         pose.push(out);

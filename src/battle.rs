@@ -98,6 +98,7 @@ pub struct Counts {
     pub shots: [u32; 2],
     pub blasts: [u32; 2],
     pub losses: [u32; 2],
+    pub bled: [u32; 2],
 }
 
 const OUT: usize = 0;
@@ -502,10 +503,43 @@ impl Battle {
         new
     }
 
+    /// Hits of ours that bled, on anybody whom both games know.
+    unsafe fn sprays(&mut self, link: &Link, scene: &Scene, me: *const u8) {
+        let new = unsafe { hook::take_sprays() };
+        let Some(friend) = scene.friend.filter(|_| !me.is_null()) else {
+            return;
+        };
+        let body = scene.body.map(|b| unsafe { hook::person(b.0.handle) });
+        let (mine, theirs) = match scene.host {
+            true => (talk::HOST, talk::FRIEND),
+            false => (talk::FRIEND, talk::HOST),
+        };
+        for (person, told) in new {
+            if apart(place_of(&unsafe { hook::matrix(person) }), friend.0) > BLOODY {
+                continue;
+            }
+            let who = if person == me {
+                Some(mine)
+            } else if Some(person) == body {
+                Some(theirs)
+            } else if scene.host {
+                unsafe { hook::number(person) }
+            } else {
+                let mut all = scene.ours_now.iter().chain(&scene.copies);
+                all.find(|c| c.0 == person).map(|c| c.1)
+            };
+            if let Some(who) = who {
+                self.counts.bled[OUT] += 1;
+                link.tell(&Event::Bleeds(who, told));
+            }
+        }
+    }
+
     /// Blood on those this game decides about: ourselves, and in the host's
     /// game everybody else but the friend.
     unsafe fn blood(&mut self, link: &Link, scene: &Scene, me: *const u8) {
         let new = hook::take_blood();
+        unsafe { self.sprays(link, scene, me) };
         let look = self.marked.is_none_or(|t| t.elapsed() >= MARKED);
         if new.is_empty() && !look || me.is_null() {
             return;
@@ -747,8 +781,10 @@ impl Battle {
         };
         for event in link.events() {
             match event {
-                Event::Lend(id, group, health) if !scene.host => {
-                    let taken = crate::with_street(|s| unsafe { s.lent(id, group, health) });
+                Event::Lend(id, group, health, flees) if !scene.host => {
+                    let from = scene.me.filter(|_| flees && !me.is_null());
+                    let from = from.map(|m| m.handle);
+                    let taken = crate::with_street(|s| unsafe { s.lent(id, group, health, from) });
                     if taken {
                         crate::say(&format!("street: {id} is ours now"));
                     } else {
@@ -942,6 +978,14 @@ impl Battle {
                         if now.is_some_and(|now| differs(now, level)) {
                             unsafe { hook::mark(body, level) };
                         }
+                    }
+                }
+                Event::Bleeds(who, told) => {
+                    let us = if scene.host { talk::HOST } else { talk::FRIEND };
+                    let body = if who == us { me } else { whose(who) };
+                    if !body.is_null() {
+                        self.counts.bled[IN] += 1;
+                        unsafe { hook::bleed_from(body, their, &told) };
                     }
                 }
                 Event::Blood(who, blood) => {

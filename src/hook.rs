@@ -7,7 +7,7 @@ use crate::cash::{Account, Change, Stack};
 use crate::doors::{MOST as MOST_DOORS, Order};
 use crate::effect::View;
 use crate::fight::{
-    Blast, Blood, Front, Glass, Hit, Hurt, KEPT, NOBODY, Shot, Song, Track, Verdict,
+    Blast, Bleeding, Blood, Front, Glass, Hit, Hurt, KEPT, NOBODY, Shot, Song, Track, Verdict,
 };
 use crate::garage::Someone;
 use crate::lights::{Held, Light};
@@ -58,6 +58,8 @@ const UPDATE_PLAYER_TELEPORT: usize = 0x450_AC70;
 const PLACE: usize = 0x59B_F440;
 /// Without this flag `PLACE` leaves the heading alone.
 const TURN: u32 = 0x40;
+/// With this flag `PLACE` does not end what they are doing.
+const KEEP_TASKS: u32 = 0x10;
 /// Set by the game for moves of 20 metres and more.
 const FAR: u32 = 2;
 
@@ -361,6 +363,8 @@ const FISTS: u32 = 0x5595_784F;
 /// `IS_PED_IN_MELEE_COMBAT(person)`.
 const IN_COMBAT: usize = 0x3CD_46A0;
 const FLEES: usize = 0x4BD_05E0;
+/// `TASK_FLEE_PED(person, from whom, 5, 0)`: 5 is what most scripts give.
+const FLEE: usize = 0x44C_5260;
 const IN_FIST_FIGHT: usize = 0x4BD_0AF0;
 /// Body, engine and tank of a car, from 0 to 1.
 const CAR_HEALTH: [usize; 3] = [0x4A8_6150, 0x4A8_65D0, 0x4A8_7020];
@@ -546,6 +550,21 @@ const GAME_TIME: usize = 0xABB_EF40;
 /// stain on a person comes from here. And all of it off again.
 const BLEED: usize = 0x156_4C90;
 const WASH: usize = 0x5E8_F500;
+/// `fn(hit)`: the wound, the stain and the spray of blood of one hit. A bullet
+/// calls it (`0x1150770`) where it goes in and out, whatever harm it does.
+const SPRAY: usize = 0x108_AD20;
+/// `fn(out, person, name of a bone)`: what a hit on it is known by.
+const BONE_PART: usize = 0x16_A100;
+/// `fn(out matrix, person, name of a bone, 0, 0)`: where it is.
+const BONE_PLACE: usize = 0x5_7C80;
+/// `fn(job)`: moves the clothes and the hair of one person by themselves, on
+/// one of the game's own threads. What it does is in the job.
+const CLOTH: usize = 0x48B_0590;
+const CLOTH_OF: usize = 0x40;
+/// The matrix of whoever wears it, and what makes it hang as at rest again: the
+/// game does that itself when somebody is put somewhere else.
+const WORN_BY: usize = 0x60;
+const HANG_ANEW: usize = 0x205;
 /// `fn(pane, kind of hit, place, push, what for)`: every hit on glass, by
 /// bullets, cars or scripts. Panes lie in one list; a pane that can break has
 /// its shape and is not broken yet.
@@ -710,7 +729,7 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 361] = [
+const EXPECTED: [(usize, &[u8]); 366] = [
     (
         OF_MISSION,
         &[
@@ -3160,6 +3179,41 @@ const EXPECTED: [(usize, &[u8]); 361] = [
             0x89, 0xcf,
         ],
     ),
+    (
+        FLEE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x48, 0x48,
+        ],
+    ),
+    (
+        SPRAY,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x98,
+        ],
+    ),
+    (
+        BONE_PART,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x89,
+            0xd1, 0x44,
+        ],
+    ),
+    (
+        BONE_PLACE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x0f, 0xb6,
+            0x42, 0x30,
+        ],
+    ),
+    (
+        CLOTH,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0xb8, 0x38,
+            0x84, 0x00,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -3834,13 +3888,27 @@ pub unsafe fn own_life([a, b]: Handle) {
     unsafe { call(OWN_LIFE, &mut [a, b, 0, 0]) };
 }
 
-/// Puts a person on foot somewhere, the way a script does it.
+/// Puts a person on foot somewhere, the way a script does it. With `goes_on`
+/// they keep doing what they do: ending that in every frame crashed the game
+/// when it was only half begun.
 ///
 /// # Safety
 /// `person` is a living person, and this runs in place of `SCRIPTS`.
-pub unsafe fn place(person: *const u8, [x, y, z]: [f32; 3], heading: f32, far: bool) {
+pub unsafe fn place(
+    person: *const u8,
+    [x, y, z]: [f32; 3],
+    heading: f32,
+    far: bool,
+    goes_on: bool,
+) {
     type Place = unsafe extern "system" fn(*const u8, f32, f32, f32, u32, u8, u8, f32);
-    let flags = if far { TURN | FAR } else { TURN };
+    let mut flags = TURN;
+    if far {
+        flags |= FAR;
+    }
+    if goes_on {
+        flags |= KEEP_TASKS;
+    }
     unsafe {
         let _lock = ScriptLock::take();
         game::<Place>(PLACE)(person, x, y, z, flags, 0, 1, heading);
@@ -4048,6 +4116,8 @@ pub(crate) struct Manner {
     /// A gun in the hand, and any weapon at all.
     pub gun: bool,
     pub armed: bool,
+    /// They run from somebody, and fight nobody.
+    pub flees: bool,
     /// Whom they are with, for who likes whom.
     pub group: u32,
 }
@@ -4063,6 +4133,9 @@ pub(crate) unsafe fn manner([a, b]: Handle) -> Manner {
         busy: is(IN_SCENARIO, &mut [a, b, 0]) || is(IN_CONVERSATION, &mut [a, b, 0]),
         gun: is(ARMED, &mut [a, b, 4]),
         armed: best != 0 && best != FISTS,
+        flees: is(FLEES, &mut [a, b])
+            && !is(IN_COMBAT, &mut [a, b, 0, 0])
+            && !is(IN_FIST_FIGHT, &mut [a, b]),
         group: unsafe { group([a, b]) },
     }
 }
@@ -4082,6 +4155,11 @@ pub(crate) unsafe fn set_group([a, b]: Handle, to: u32) {
 /// See `manner`.
 pub(crate) unsafe fn wander([a, b]: Handle, heading: f32) {
     unsafe { call(WANDER, &mut [a, b, heading.to_bits().into(), 0]) };
+}
+/// # Safety
+/// Two different living people during the script step.
+pub(crate) unsafe fn flee([a, b]: Handle, [x, y]: Handle) {
+    unsafe { call(FLEE, &mut [a, b, x, y, 5, 0]) };
 }
 pub(crate) unsafe fn surrendered([a, b]: Handle) -> bool {
     unsafe { call(0x4BD0D20, &mut [a, b]) != 0 }
@@ -5919,7 +5997,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 58;
+const HOOKS: usize = 60;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -5994,6 +6072,8 @@ fn fights() -> [Fight; HOOKS] {
         ),
         (BLEED, 6, bled as *const () as usize, &OWN_BLEED),
         (WASH, 7, washed as *const () as usize, &OWN_WASH),
+        (SPRAY, 6, spray as *const () as usize, &OWN_SPRAY),
+        (CLOTH, 6, cloth as *const () as usize, &OWN_CLOTH),
         (
             LOADS_AROUND,
             6,
@@ -6671,7 +6751,7 @@ type Bleed = unsafe extern "system" fn(*const u8, u32, f32, f32, u8, u8, u8);
 
 /// False when the host's game decides about this one.
 fn bleeds(person: *const u8, blood: Blood) -> bool {
-    if person.is_null() || BY_MOD.get() {
+    if person.is_null() || BY_MOD.get() || SPRAYS.get() {
         return true;
     }
     let copy = |c: &mut Caught| {
@@ -6699,6 +6779,235 @@ unsafe extern "system" fn bled(person: *const u8, pack: u32, a: f32, b: f32, x: 
         let own = OWN_BLEED.load(Ordering::Acquire);
         unsafe { std::mem::transmute::<usize, Bleed>(own)(person, pack, a, b, x, y, z) }
     }
+}
+
+static OWN_CLOTH: AtomicUsize = AtomicUsize::new(0);
+/// How often the clothes of a body the mod moves were held still, for the log.
+pub static HELD_STILL: AtomicU32 = AtomicU32::new(0);
+
+/// In place of `CLOTH`. Bodies that the mod puts somewhere in every frame would
+/// have their clothes flung about: those hang still, and what moves of them
+/// comes from the other game.
+unsafe extern "system" fn cloth(job: *const u8) -> u64 {
+    type OwnCloth = unsafe extern "system" fn(*const u8) -> u64;
+    unsafe {
+        let worn = job.add(CLOTH_OF).cast::<*mut u8>().read();
+        if !worn.is_null() {
+            let by = worn.add(WORN_BY).cast::<usize>().read();
+            // The matrix is inside its entity.
+            let by = by.wrapping_sub(0x40);
+            let put = caught(|c| {
+                let front = c.front.as_ref()?;
+                let copy = front.live && front.copies.contains_key(&by);
+                Some(front.friend.0 == by || copy && !front.lent.contains_key(&by))
+            });
+            if put == Some(true) {
+                *worn.add(HANG_ANEW) |= 2;
+                HELD_STILL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        std::mem::transmute::<usize, OwnCloth>(OWN_CLOTH.load(Ordering::Acquire))(job)
+    }
+}
+
+static OWN_SPRAY: AtomicUsize = AtomicUsize::new(0);
+/// The game's own words for a hit that bled here, until the next step.
+static SPRAYED: Mutex<Vec<HitBlood>> = Mutex::new(Vec::new());
+/// Nobody made it: the game's number for no entity.
+const BY_NOBODY: u32 = 0x1_FFFF;
+
+thread_local! {
+    /// The stains that come with a hit are told with it.
+    static SPRAYS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `SPRAY` reads: places and ways as four numbers each.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct HitBlood([u32; HitBlood::WORDS]);
+
+impl HitBlood {
+    const WORDS: usize = 0xD0 / 4;
+
+    fn three(&self, at: usize) -> [f32; 3] {
+        [0, 1, 2].map(|i| f32::from_bits(self.0[at / 4 + i]))
+    }
+
+    fn set_three(&mut self, at: usize, to: [f32; 3]) {
+        (0..3).for_each(|i| self.0[at / 4 + i] = to[i].to_bits());
+    }
+
+    fn long(&self, at: usize) -> u64 {
+        u64::from(self.0[at / 4]) | u64::from(self.0[at / 4 + 1]) << 32
+    }
+
+    fn set_long(&mut self, at: usize, to: u64) {
+        self.0[at / 4] = to as u32;
+        self.0[at / 4 + 1] = (to >> 32) as u32;
+    }
+
+    fn byte(&self, at: usize) -> u8 {
+        self.0[at / 4].to_le_bytes()[at % 4]
+    }
+
+    fn set_byte(&mut self, at: usize, to: u8) {
+        self.0[at / 4] |= u32::from(to) << (at % 4 * 8);
+    }
+}
+
+/// In place of `SPRAY`. The game in which the shot was fired tells about it; a
+/// bullet that is only shown may miss here, so it does not bleed by itself.
+unsafe extern "system" fn spray(hit: *const u8) {
+    type OwnSpray = unsafe extern "system" fn(*const u8);
+    let own = || unsafe {
+        std::mem::transmute::<usize, OwnSpray>(OWN_SPRAY.load(Ordering::Acquire))(hit)
+    };
+    if hit.is_null() || BY_MOD.get() {
+        return own();
+    }
+    // SAFETY: the game reads as much of it.
+    let by = unsafe { hit.add(0x70).cast::<u32>().read() };
+    let shown = caught(|c| {
+        let front = c.front.as_ref()?;
+        let friends = [front.friend, front.friend_car];
+        let copy = front.live && front.numbers.contains_key(&by);
+        Some(
+            friends.iter().any(|f| f.0 != 0 && f.1 == by)
+                || copy && !front.lent_numbers.contains_key(&by),
+        )
+    });
+    match shown {
+        Some(true) => return,
+        Some(false) if by != BY_NOBODY => {
+            let mut all = SPRAYED.lock().unwrap_or_else(PoisonError::into_inner);
+            if all.len() < MOST_BLOOD {
+                let mut words = [0; HitBlood::WORDS];
+                // Up to 0xC4 is its own.
+                for (i, word) in words.iter_mut().enumerate().take(0xC4 / 4) {
+                    *word = unsafe { hit.cast::<u32>().add(i).read() };
+                }
+                all.push(HitBlood(words));
+            }
+        }
+        _ => {}
+    }
+    let before = SPRAYS.replace(shown.is_some() && by != BY_NOBODY);
+    own();
+    SPRAYS.set(before);
+}
+
+/// Where a bone of theirs is: its three ways, all one long, then its place.
+unsafe fn bone_place(person: *const u8, bone: u32) -> Option<[[f32; 3]; 4]> {
+    #[repr(C, align(16))]
+    struct Out([[f32; 4]; 4]);
+    type Place = unsafe extern "system" fn(*mut Out, *const u8, u32, u32, u8) -> i32;
+    let mut out = Out([[0.0; 4]; 4]);
+    unsafe { game::<Place>(BONE_PLACE)(&mut out, person, bone, 0, 0) };
+    let mut rows = out.0.map(|r| [r[0], r[1], r[2]]);
+    for row in &mut rows[..3] {
+        let long = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !(0.01..100.0).contains(&long) {
+            return None;
+        }
+        *row = row.map(|v| v / long);
+    }
+    rows[3].iter().all(|v| v.is_finite()).then_some(rows)
+}
+
+/// The hits that bled here since the last time, with who was hit.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn take_sprays() -> Vec<(*const u8, Bleeding)> {
+    let all = std::mem::take(&mut *SPRAYED.lock().unwrap_or_else(PoisonError::into_inner));
+    let one = |hit: HitBlood| {
+        type Bone = unsafe extern "system" fn(*mut u32, u64);
+        let person = unsafe { by_number(hit.0[0x74 / 4]) };
+        if person.is_null() || unsafe { person.add(0x30).read() } != 3 {
+            return None;
+        }
+        let mut bone = 0;
+        let rows = unsafe {
+            let _lock = ScriptLock::take();
+            game::<Bone>(HIT_BONE)(&mut bone, hit.long(0x80));
+            bone_place(person, bone)?
+        };
+        let way = |v: [f32; 3]| [0, 1, 2].map(|k| (0..3).map(|i| v[i] * rows[k][i]).sum::<f32>());
+        let place = |v: [f32; 3]| way([0, 1, 2].map(|i| v[i] - rows[3][i]));
+        let told = Bleeding {
+            bone,
+            ground: hit.long(0x88),
+            with: hit.0[0xB4 / 4],
+            kind: hit.0[0xA0 / 4].min(15) as u8,
+            end: hit.0[0xB8 / 4].min(11) as u8,
+            out: hit.byte(0xBF) != 0,
+            dry: hit.byte(0xC1) != 0,
+            amount: f32::from_bits(hit.0[0xA4 / 4]),
+            at: place(hit.three(0)),
+            way: way(hit.three(0x20)),
+            off: way(hit.three(0x40)),
+            from: place(hit.three(0x50)),
+            swing: way(hit.three(0x60)),
+        };
+        let all = [told.at, told.from, told.way, told.off, told.swing];
+        let fine = told.amount.is_finite() && all.iter().flatten().all(|v| v.is_finite());
+        fine.then_some((person, told))
+    };
+    all.into_iter().filter_map(one).collect()
+}
+
+/// A hit that bled in the other game, on the same bone here.
+///
+/// # Safety
+/// `person` is a living person of this frame, `by` one too or null. See
+/// `set_clock`.
+pub unsafe fn bleed_from(person: *const u8, by: *const u8, told: &Bleeding) {
+    type Part = unsafe extern "system" fn(*mut [u32; 2], *const u8, u32);
+    type Spray = unsafe extern "system" fn(*const HitBlood);
+    let by = Some(by).filter(|b| !b.is_null());
+    let by = by.and_then(|b| unsafe { number(b) }).unwrap_or(BY_NOBODY);
+    let Some(victim) = (unsafe { number(person) }) else {
+        return;
+    };
+    let _lock = unsafe { ScriptLock::take() };
+    let Some(rows) = (unsafe { bone_place(person, told.bone) }) else {
+        return;
+    };
+    let way = |v: [f32; 3]| [0, 1, 2].map(|i| (0..3).map(|k| v[k] * rows[k][i]).sum::<f32>());
+    let place = |v: [f32; 3]| {
+        let v = way(v);
+        [0, 1, 2].map(|i| v[i] + rows[3][i])
+    };
+    let mut part = [0; 2];
+    unsafe { game::<Part>(BONE_PART)(&mut part, person, told.bone) };
+    if part[0] == 0 {
+        return;
+    }
+    let mut hit = HitBlood([0; HitBlood::WORDS]);
+    hit.set_three(0, place(told.at));
+    hit.set_three(0x20, way(told.way));
+    hit.set_three(0x40, way(told.off));
+    hit.set_three(0x50, place(told.from));
+    hit.set_three(0x60, way(told.swing));
+    hit.0[0x70 / 4] = by;
+    hit.0[0x74 / 4] = victim;
+    hit.0[0x78 / 4] = BY_NOBODY;
+    hit.set_long(0x80, u64::from(part[0]) | u64::from(part[1]) << 32);
+    hit.set_long(0x88, told.ground);
+    hit.0[0x90 / 4] = (told.ground >> 16 & 0x1F) as u32;
+    hit.0[0x94 / 4] = u32::MAX;
+    hit.0[0x98 / 4] = (-1.0f32).to_bits();
+    hit.0[0x9C / 4] = 1.0f32.to_bits();
+    hit.0[0xA0 / 4] = told.kind.into();
+    hit.0[0xA4 / 4] = told.amount.to_bits();
+    hit.0[0xB4 / 4] = told.with;
+    hit.0[0xB8 / 4] = told.end.into();
+    hit.set_byte(0xBE, 1);
+    hit.set_byte(0xBF, told.out.into());
+    hit.set_byte(0xC1, told.dry.into());
+    let before = BY_MOD.replace(true);
+    unsafe { game::<Spray>(SPRAY)(&hit) };
+    BY_MOD.set(before);
 }
 
 /// In place of `WASH`.

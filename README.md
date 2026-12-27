@@ -44,6 +44,20 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.15.0:
+
+- Fixed a crash of the guest's game that came from how people were moved every frame.
+- People on the street slide less: they are updated more often.
+- The guest's shots do as much harm as the host's. Before, people took far too many.
+- People who run from the guest are run by the guest's game, so they keep running.
+- Blood: a hit bleeds in both games, on the same part of the body.
+- Clothes of people and of your friend are no longer taken from the hidden body the mod
+  moves around. Clothes of people on the guest's side hang a bit stiff.
+
+Both of you need 0.15.0, it doesn't connect to older versions. It was made after a first
+session on two PCs with 0.14.0, but none of it has been tried in the real game yet.
+Greeting and dismissing people as the guest may still not work.
+
 New in 0.14.0:
 
 - The guest can start shops, activities, arcade games, stunt jumps and hold-ups in their
@@ -57,8 +71,7 @@ New in 0.14.0:
 - Five new switches in the **F4** menu, one for each of these. If the game crashes, try
   turning off "Friend counts as a real player" first.
 
-Both of you need 0.14.0, it doesn't connect to older versions. None of it has been tried in
-the real game yet, and the second player can crash it. Copy your save files somewhere safe
+It doesn't connect to older versions, and the second player can crash the game. Copy your save files somewhere safe
 first: what a save made meanwhile looks like is not known. The same goes for an arrest of
 your friend's body.
 
@@ -196,7 +209,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.14.0`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.15.0`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

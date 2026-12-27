@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Between two messages about the street.
-const EVERY: Duration = Duration::from_millis(55);
+const EVERY: Duration = Duration::from_millis(40);
 /// Metres around either player that are told about.
 const AROUND: f32 = 120.0;
 /// Copies are made up to here and kept up to there.
@@ -299,6 +299,7 @@ unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Opt
                 held: (away <= PARTS).then(|| gun_of(person)).flatten(),
                 burning: hook::spare_handle(person).is_some_and(|h| hook::burning(h)),
                 joints: Vec::new(),
+                reach: Vec::new(),
                 away,
             },
             body: source(&skeleton),
@@ -307,16 +308,21 @@ unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Opt
     }
 }
 
+/// So far somebody may be from where they are in the other game.
+const ASIDE: f32 = 0.1;
+
 /// Puts somebody where they are in the other game, if they moved there.
 unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>) {
     let now = (to.place, to.heading, to.lean);
-    if last.replace(now) == Some(now) {
+    let from = place_of(&unsafe { hook::matrix(person) });
+    // Also back to where they were, if something here moved them.
+    let there = flat(from, to.place) < ASIDE && (from[2] - to.place[2]).abs() < 4.0 * ASIDE;
+    if last.replace(now) == Some(now) && there {
         return;
     }
-    let from = place_of(&unsafe { hook::matrix(person) });
     let far = flat(from, to.place) >= 20.0 || (from[2] - to.place[2]).abs() >= 20.0;
     unsafe {
-        hook::place(person, to.place, to.heading, far);
+        hook::place(person, to.place, to.heading, far, true);
         if let Some(lean) = to.lean {
             hook::lay(person, to.place, lean);
         }
@@ -973,12 +979,18 @@ impl Street {
         }
     }
 
-    /// The guest's side: the host gives us somebody. Back at once if they are
-    /// not to be had here.
+    /// The guest's side: the host gives us somebody, who may run `from` us.
+    /// Back at once if they are not to be had here.
     ///
     /// # Safety
     /// See `refresh`.
-    pub(crate) unsafe fn lent(&mut self, id: u32, group: u32, health: u8) -> bool {
+    pub(crate) unsafe fn lent(
+        &mut self,
+        id: u32,
+        group: u32,
+        health: u8,
+        from: Option<Handle>,
+    ) -> bool {
         let known = self.people.iter_mut().find(|p| p.id == id);
         let copy = known.filter(|p| p.ready && !p.fell && !p.dead);
         let Some(copy) = copy.filter(|p| unsafe {
@@ -1005,7 +1017,9 @@ impl Street {
             }
             copy.said = hook::last_words(copy.handle);
             // Whoever was on their way goes on.
-            if copy.rest.is_some_and(|(_, t)| t.elapsed() < RESTS)
+            if let Some(from) = from {
+                hook::flee(copy.handle, from);
+            } else if copy.rest.is_some_and(|(_, t)| t.elapsed() < RESTS)
                 && let Some((_, heading, _)) = copy.put
             {
                 hook::wander(copy.handle, heading);
@@ -1097,8 +1111,8 @@ impl Street {
                 "a gun in the hand"
             } else if POLICE.contains(&how.group) {
                 "police"
-            } else if hook::upset(handle) {
-                "fights or flees"
+            } else if hook::upset(handle) && !(asked && how.flees) {
+                if how.flees { "flees" } else { "fights" }
             } else if !asked && how.busy {
                 "busy"
             } else if !asked && how.armed {
@@ -1120,7 +1134,7 @@ impl Street {
             let health = hook::health(person);
             hook::mirror_body(handle);
             hook::stand_still(handle);
-            link.tell(&crate::fight::Event::Lend(id, how.group, health));
+            link.tell(&crate::fight::Event::Lend(id, how.group, health, how.flees));
             let by = if asked { "asked for" } else { "close" };
             let group = how.group;
             crate::say(&format!(

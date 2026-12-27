@@ -511,6 +511,7 @@ unsafe fn pose_as(
         base_bones: skel.base_bones,
         pieces: &layout.pieces,
         follows: &layout.follows,
+        rests: &layout.rests,
     };
     let Some(new) = to.and_then(|to| skeleton::render_pose(&body, to)) else {
         unsafe { skel.write(&own) };
@@ -695,7 +696,7 @@ impl Step {
                     lean,
                     far,
                 } => {
-                    hook::place(person, to, heading, far);
+                    hook::place(person, to, heading, far, true);
                     if let Some(lean) = lean {
                         hook::lay(person, to, lean);
                     }
@@ -1873,11 +1874,28 @@ fn report(link: &Link, since: Duration) {
         ));
     }
     let fights = with_battle(|b| std::mem::take(&mut b.counts));
-    let all = [fights.hits, fights.shots, fights.blasts, fights.losses];
-    if all.iter().flatten().any(|n| *n > 0) {
-        let [hits, shots, blasts, losses] = all.map(|[out, back]| format!("{out} and {back}"));
+    let [unknown, hung] = [0, 1].map(|i| skeleton::RESTS[i].swap(0, Ordering::Relaxed));
+    if unknown + hung > 0 {
         say(&format!(
-            "  told and heard: hits {hits}, shots {shots}, explosions {blasts}, damaged cars {losses}"
+            "  clothes with known rest places {hung} times, without {unknown}"
+        ));
+    }
+    let held = hook::HELD_STILL.swap(0, Ordering::Relaxed);
+    if held > 0 {
+        say(&format!("  clothes held still {held} times"));
+    }
+    let all = [
+        fights.hits,
+        fights.shots,
+        fights.blasts,
+        fights.losses,
+        fights.bled,
+    ];
+    if all.iter().flatten().any(|n| *n > 0) {
+        let [hits, shots, blasts, losses, bled] =
+            all.map(|[out, back]| format!("{out} and {back}"));
+        say(&format!(
+            "  told and heard: hits {hits}, shots {shots}, explosions {blasts}, damaged cars {losses}, bleeding hits {bled}"
         ));
     }
     let unfit = hook::unfit();

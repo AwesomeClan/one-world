@@ -6,12 +6,15 @@
 //! its own matrix. Only the body-space bones are copied for the picture.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub const BONE: usize = 48;
 const FLOATS: usize = BONE / 4;
 
 pub type Bone = [f32; FLOATS];
+/// Where a bone has its size along each of its ways.
+pub const SIZE: std::ops::Range<usize> = 8..11;
 
 /// The game has room for this many, the body among them.
 pub const MOST_PIECES: usize = 48;
@@ -33,7 +36,12 @@ pub struct Layout {
     pub pieces: Vec<Piece>,
     /// For each bone they add: the body's bone it goes with, -1 where unknown.
     pub follows: Vec<i16>,
+    /// Every bone while the body stands at rest, where known.
+    pub rests: Vec<Option<Rest>>,
 }
+
+/// How a bone is turned and where it is while the body stands at rest.
+pub type Rest = ([f32; 4], [f32; 3]);
 
 #[derive(Clone, Copy)]
 pub struct Skeleton {
@@ -208,6 +216,7 @@ impl Skeleton {
                 parents,
                 pieces: Vec::new(),
                 follows,
+                rests: Vec::new(),
             });
         };
         let mut key = Key {
@@ -236,6 +245,7 @@ impl Skeleton {
         let parents = unsafe { self.parents() };
         let mut bones = Vec::with_capacity(self.bones);
         let mut pieces = Vec::new();
+        let mut turns = Vec::with_capacity(self.bones);
         let more_rests = unsafe { self.at.add(MORE_RESTS).cast::<*const u8>().read() };
         for (i, (file, count)) in files.iter().enumerate() {
             let (own, rests) = unsafe {
@@ -251,9 +261,10 @@ impl Skeleton {
                     0 => (rests, bone),
                     _ => (more_rests, bones.len() - self.base_bones),
                 };
-                let place = plausible(all as usize, 16)
-                    .then(|| unsafe { all.add(at * REST).cast::<[[f32; 4]; 4]>().read() })
-                    .and_then(rest_place);
+                let rest = plausible(all as usize, 16)
+                    .then(|| unsafe { all.add(at * REST).cast::<[[f32; 4]; 4]>().read() });
+                let place = rest.and_then(rest_place);
+                turns.push(rest.and_then(rest_turn).zip(place));
                 let mut sewn = Sewn {
                     place,
                     ..Sewn::default()
@@ -284,6 +295,7 @@ impl Skeleton {
             parents,
             pieces,
             follows,
+            rests: turns,
         }
     }
 }
@@ -292,6 +304,39 @@ impl Skeleton {
 fn rest_place(m: [[f32; 4]; 4]) -> Option<[f32; 3]> {
     let place = [0, 1, 2].map(|i| -(0..3).map(|k| m[i][k] * m[3][k]).sum::<f32>());
     place.iter().all(|v| v.abs() < 100.0).then_some(place)
+}
+
+/// How a bone is turned at rest, from the same matrix.
+pub fn rest_turn(m: [[f32; 4]; 4]) -> Option<[f32; 4]> {
+    let mut to = [[0.0f32; 3]; 3];
+    for k in 0..3 {
+        let long = (0..3).map(|i| m[i][k] * m[i][k]).sum::<f32>().sqrt();
+        if !(0.01..100.0).contains(&long) {
+            return None;
+        }
+        (0..3).for_each(|i| to[i][k] = m[i][k] / long);
+    }
+    // The largest part first, so that nothing is divided by almost nothing.
+    let [x, y, z] = [to[0][0], to[1][1], to[2][2]];
+    let four = [
+        1.0 + x - y - z,
+        1.0 - x + y - z,
+        1.0 - x - y + z,
+        1.0 + x + y + z,
+    ];
+    let most = (0..4).max_by(|a, b| four[*a].total_cmp(&four[*b]))?;
+    let (sum, less) = (
+        |a: usize, b: usize| to[a][b] + to[b][a],
+        |a: usize, b: usize| to[a][b] - to[b][a],
+    );
+    let turn = match most {
+        0 => [four[0], sum(0, 1), sum(0, 2), less(2, 1)],
+        1 => [sum(0, 1), four[1], sum(1, 2), less(0, 2)],
+        2 => [sum(0, 2), sum(1, 2), four[2], less(1, 0)],
+        _ => [less(2, 1), less(0, 2), less(1, 0), four[3]],
+    };
+    let long = turn.iter().map(|v| v * v).sum::<f32>().sqrt();
+    (long.is_finite() && long > 0.1).then(|| turn.map(|v| v / long))
 }
 
 /// As far as this from the nearest bone, a bone of the body is not the one a
@@ -392,6 +437,8 @@ pub struct Body<'a> {
     /// See `Layout`.
     pub pieces: &'a [Piece],
     pub follows: &'a [i16],
+    /// Every bone at rest, empty where nobody asks about clothes.
+    pub rests: &'a [Option<Rest>],
 }
 
 pub struct Transferred {
@@ -477,7 +524,7 @@ pub unsafe fn as_drawn(from: &Skeleton, pose: &mut [Bone], drawn: &Skeleton) {
     }
     for (there, own) in unsafe { worn_in_both(from, drawn) } {
         let bone = unsafe { drawn.body.add(there).read() };
-        if bone[..7].iter().all(|v| v.is_finite()) {
+        if bone.iter().all(|v| v.is_finite()) {
             pose[own] = bone;
         }
     }
@@ -502,6 +549,16 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
             .and_then(|&s| usize::try_from(s).ok())
             .filter(|&s| s < len)
     };
+    let rests = rests_fit(own);
+    if own.base_bones < own.slots.len() {
+        RESTS[usize::from(rests)].fetch_add(1, Ordering::Relaxed);
+    }
+    // Where clothes would hang if they were stiff. This game's own cloth is no
+    // measure: it moves with a body that is put somewhere else in every frame.
+    let stiff = |bone: usize, up: usize, new: &Bone, size: &Bone| {
+        let rest = |b: usize| own.rests.get(b).copied().flatten().filter(|_| rests);
+        Some(hung(size, rest(bone)?, rest(up)?, new))
+    };
     // Shirts and hair move by themselves: as they do over there, piece by piece
     // where both have the same on. Others hang on the body as they do here.
     let clothes = same_clothes(own.pieces, &from.pieces);
@@ -512,6 +569,27 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
         };
         slot(&from.slots, there, from.pose.len())
     };
+    let far = |bone: usize, most: f32| {
+        let extra = bone.checked_sub(own.base_bones)?;
+        let up = usize::try_from(*own.follows.get(extra)?).ok()?;
+        let (src, new) = (source(bone)?, source(up)?);
+        let at = stiff(bone, up, &from.pose[new], &from.pose[src])?;
+        let away = (4..7).map(|i| (at[i] - from.pose[src][i]).powi(2));
+        Some(away.sum::<f32>() > most * most)
+    };
+    // A garment comes over whole or not at all: half of one is torn.
+    let mut torn = vec![false; own.slots.len()];
+    if guard_cloth && rests {
+        let mut first = own.base_bones;
+        for piece in own.pieces {
+            let bones = first..(first + usize::from(piece.bones)).min(torn.len());
+            let wrong = bones.clone().filter(|b| far(*b, LOOSE) == Some(true));
+            if wrong.count() * 4 > bones.len() {
+                torn[bones.clone()].fill(true);
+            }
+            first = bones.end.max(first);
+        }
+    }
     let mut out = Transferred {
         pose: own.pose.to_vec(),
         taken: 0,
@@ -519,7 +597,7 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
         along: 0,
         left: 0,
     };
-    for bone in 0..own.slots.len() {
+    for (bone, &torn) in torn.iter().enumerate() {
         let Some(to) = slot(own.slots, bone, own.pose.len()) else {
             continue;
         };
@@ -532,6 +610,9 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
             let Some(extra) = bone.checked_sub(own.base_bones) else {
                 return true;
             };
+            if rests {
+                return !torn;
+            }
             let Some(up) = own
                 .follows
                 .get(extra)
@@ -549,8 +630,11 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
                 <= 0.45 * 0.45
         };
         if let Some(src) = source(bone).filter(plausible) {
-            // The size of a bone stays the person's own.
+            // The size of a bone stays the person's own, but cloth stretches.
             out.pose[to][..7].copy_from_slice(&from.pose[src][..7]);
+            if bone >= own.base_bones {
+                out.pose[to][SIZE].copy_from_slice(&from.pose[src][SIZE]);
+            }
             out.taken += 1;
             out.worn += usize::from(bone >= own.base_bones);
             continue;
@@ -571,20 +655,75 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
             }
             at = up;
             if let (Some(old), Some(new)) = (slot(own.slots, up, own.pose.len()), source(up)) {
-                anchor = Some((old, new));
+                anchor = Some((old, new, up));
                 break;
             }
             next = own.parents.get(up);
         }
         match anchor {
-            Some((old, new)) => {
-                out.pose[to] = carried(&own.pose[to], &own.pose[old], &from.pose[new]);
+            Some((old, new, up)) => {
+                let new = &from.pose[new];
+                let hangs = (bone >= own.base_bones)
+                    .then(|| stiff(bone, up, new, &own.pose[to]))
+                    .flatten();
+                out.pose[to] = hangs.unwrap_or_else(|| carried(&own.pose[to], &own.pose[old], new));
                 out.along += 1;
             }
             None => out.left += 1,
         }
     }
     Some(out)
+}
+
+/// How often clothes could not and could be hung as at rest, for the log.
+pub static RESTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Cloth that moves may be this far from where it would hang stiffly, in metres.
+const LOOSE: f32 = 1.0;
+/// Two bones of a body are as far apart as at rest, but for this.
+const RIGID: f32 = 0.03;
+
+/// Whether the bones at rest are told the way the pose is: then most bones of
+/// the body are where they were at rest, seen from the one above, however the
+/// body stands.
+fn rests_fit(own: &Body) -> bool {
+    let slot = |bone: usize| {
+        let at = usize::try_from(*own.slots.get(bone)?).ok()?;
+        own.pose.get(at)
+    };
+    let (mut all, mut fit) = (0, 0);
+    for bone in 2..own.base_bones {
+        let one = || {
+            let up = usize::try_from(*own.parents.get(bone)?)
+                .ok()
+                .filter(|u| *u > 0)?;
+            let (rest, above) = ((*own.rests.get(bone)?)?, (*own.rests.get(up)?)?);
+            let now = slot(bone)?;
+            let hangs = hung(now, rest, above, slot(up)?);
+            let away = (4..7).map(|i| (hangs[i] - now[i]).powi(2));
+            let away: f32 = away.sum();
+            Some(away < RIGID * RIGID)
+        };
+        if let Some(fits) = one() {
+            all += 1;
+            fit += usize::from(fits);
+        }
+    }
+    all >= 10 && fit * 4 >= all * 3
+}
+
+/// A bone that at rest is at `rest`, hanging stiffly on one that at rest is at
+/// `above` and now at `new`. Only its size is taken from `size`.
+fn hung(size: &Bone, rest: Rest, above: Rest, new: &Bone) -> Bone {
+    let turned = |q: [f32; 4], [x, y, z]: [f32; 3]| times(times(q, [x, y, z, 0.0]), back(q));
+    let off = [0, 1, 2].map(|i| rest.1[i] - above.1[i]);
+    let [x, y, z, _] = turned(back(above.0), off);
+    let off = turned(rotation(new), [x, y, z]);
+    let mut out = *size;
+    out[..4].copy_from_slice(&times(rotation(new), times(back(above.0), rest.0)));
+    for i in 0..3 {
+        out[4 + i] = new[4 + i] + off[i];
+    }
+    out
 }
 
 /// `bone`, which hangs on `old`, after that one went to `new`.
@@ -706,6 +845,24 @@ pub fn joints(body: &Body) -> Vec<Option<Joint>> {
             })
         })
         .collect()
+}
+
+/// How far the body goes on after each bone, in m: a turn of the hip moves far
+/// more of it than one of a finger.
+pub fn reach(joints: &[Option<Joint>], parents: &[i16]) -> Vec<f32> {
+    let mut out = vec![0.0f32; joints.len()];
+    for bone in 0..joints.len() {
+        let (mut at, mut far) = (bone, 0.0f32);
+        for _ in 0..joints.len() {
+            let Some(joint) = joints[at] else { break };
+            far += joint.place.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let up = above(at, parents, |b| b < joints.len() && joints[b].is_some());
+            let Some(up) = up else { break };
+            out[up] = out[up].max(far);
+            at = up;
+        }
+    }
+    out
 }
 
 /// The reverse of `joints`.

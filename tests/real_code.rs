@@ -4572,6 +4572,7 @@ fn the_friend_goes_along() {
             held: None,
             burning: false,
             joints: Vec::new(),
+            reach: Vec::new(),
             away: 5.0,
         },
         body: pose(k),

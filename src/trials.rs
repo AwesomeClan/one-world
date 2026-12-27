@@ -221,7 +221,7 @@ pub unsafe fn frame(trip: bool) {
                             flight.told = now;
                             hold(flight.handle, true);
                         }
-                        hook::place(me.person, flight.place, flight.heading, false);
+                        hook::place(me.person, flight.place, flight.heading, false, false);
                         t.flight = Some(flight);
                     }
                     // Somebody else is played now, or they sit in a car.

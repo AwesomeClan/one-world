@@ -179,6 +179,8 @@ pub enum Event {
     Song(u32, Song),
     /// A train of the host's.
     Train(Train),
+    /// A hit that bleeds: who, and where.
+    Bleeds(u32, Bleeding),
     /// Blood on somebody.
     Blood(u32, Blood),
     /// Something hit a pane of glass.
@@ -196,8 +198,8 @@ pub enum Event {
     /// Out of this car: whoever sends it takes the wheel.
     Take(u32),
     /// The host's game: this person is run by the guest's for now. With whom
-    /// they are, and how well.
-    Lend(u32, u32, u8),
+    /// they are, how well, and whether they run away.
+    Lend(u32, u32, u8, bool),
     /// Whoever says so has them no more, or wants them back; how well.
     Back(u32, u8),
     /// Somebody the guest's game had died there: by which weapon, where it hit
@@ -331,6 +333,18 @@ impl Event {
                 floats(out, &change.place);
                 floats(out, &[change.round]);
             }
+            Event::Bleeds(who, b) => {
+                out.push(41);
+                out.extend(who.to_le_bytes());
+                out.extend(b.bone.to_le_bytes());
+                out.extend(b.ground.to_le_bytes());
+                out.extend(b.with.to_le_bytes());
+                out.extend([b.kind, b.end, u8::from(b.out) | u8::from(b.dry) << 1]);
+                floats(out, &[b.amount]);
+                [b.at, b.from, b.way, b.off, b.swing]
+                    .iter()
+                    .for_each(|v| floats(out, v));
+            }
             Event::Blood(who, blood) => {
                 out.push(21);
                 out.extend(who.to_le_bytes());
@@ -445,11 +459,12 @@ impl Event {
                 out.extend(car.to_le_bytes());
                 out.push(*seat as u8);
             }
-            Event::Lend(id, group, health) => {
+            Event::Lend(id, group, health, flees) => {
                 out.push(37);
                 out.extend(id.to_le_bytes());
                 out.extend(group.to_le_bytes());
                 out.push(*health);
+                out.push((*flees).into());
             }
             Event::Back(id, health) => {
                 out.push(38);
@@ -609,6 +624,34 @@ impl Event {
                 (id != 0 && line <= MOST_LINE).then_some(Event::Talk(Talk { id, line, cast }))
             }
             14 => Some(Event::NoTalk(number(r)?)),
+            41 => {
+                let who = number(r)?;
+                let bone = number(r)?;
+                let ground = u64::from_le_bytes(r.take()?);
+                let with = number(r)?;
+                let kind = r.byte().filter(|k| *k < 16)?;
+                let end = r.byte().filter(|e| *e < 12)?;
+                let bits = r.byte().filter(|b| *b < 4)?;
+                let amount = r.float(MOST_HARM)?;
+                let mut three = |most: f32| Some([r.float(most)?, r.float(most)?, r.float(most)?]);
+                let told = Bleeding {
+                    bone,
+                    ground,
+                    with,
+                    kind,
+                    end,
+                    out: bits & 1 != 0,
+                    dry: bits & 2 != 0,
+                    amount,
+                    // A hit is on the body, close to the bone.
+                    at: three(5.0)?,
+                    from: three(2000.0)?,
+                    way: three(100.0)?,
+                    off: three(100.0)?,
+                    swing: three(100.0)?,
+                };
+                Some(Event::Bleeds(who, told))
+            }
             21 => {
                 let who = number(r)?;
                 let pack = number(r)?;
@@ -666,7 +709,8 @@ impl Event {
             37 => {
                 let [id, group] = r.words()?;
                 let health = r.byte()?;
-                crate::crowd::is_person(id).then_some(Event::Lend(id, group, health))
+                let flees = r.byte().filter(|b| *b < 2)? != 0;
+                crate::crowd::is_person(id).then_some(Event::Lend(id, group, health, flees))
             }
             38 => {
                 let [id] = r.words()?;
@@ -1021,6 +1065,32 @@ impl Glass {
     pub fn is_same(&self, other: &Glass) -> bool {
         apart(self.pane, other.pane) < 0.1 && apart(self.at, other.at) < 0.3
     }
+}
+
+/// What the game makes the wound, the stain and the spray of one hit from. All
+/// places and ways are seen from the bone that was hit: people do not stand
+/// quite alike in both games.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bleeding {
+    /// The game's number for the bone's name.
+    pub bone: u32,
+    /// What was hit there, such as skin or cloth.
+    pub ground: u64,
+    /// The kind of bullet or blade.
+    pub with: u32,
+    pub kind: u8,
+    /// How it ended for them: hurt, dead and so on.
+    pub end: u8,
+    /// Where it came out again.
+    pub out: bool,
+    /// Without a wound.
+    pub dry: bool,
+    pub amount: f32,
+    pub at: [f32; 3],
+    pub from: [f32; 3],
+    pub way: [f32; 3],
+    pub off: [f32; 3],
+    pub swing: [f32; 3],
 }
 
 /// One of the game's ready-made sets of wounds and stains, with the numbers it

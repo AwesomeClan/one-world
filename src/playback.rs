@@ -2,7 +2,7 @@
 //! make them jerk.
 
 use crate::car;
-use crate::skeleton::Bone;
+use crate::skeleton::{Bone, SIZE};
 use crate::wire::{Film, Player};
 use std::collections::VecDeque;
 
@@ -277,7 +277,7 @@ fn bone_between(a: &Bone, b: &Bone, part: f32) -> Bone {
     for v in &mut out[..4] {
         *v /= size;
     }
-    for i in 4..7 {
+    for i in (4..7).chain(SIZE) {
         out[i] += (b[i] - a[i]) * part;
     }
     out

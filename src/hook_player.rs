@@ -29,8 +29,10 @@ pub(super) const AT_THIS_PC: usize = 0x4DA_28F0;
 /// The same for either sort. Both ask in the same way.
 pub(super) const EITHER_PLAYER: usize = 0x4E2_38F0;
 /// Where people ask for the player of this PC and either would do: whether
-/// somebody may come up to them, and whether they jump out of a car's way.
-const ASKS: [usize; 2] = [0x26E_58B2, 0x3BB_1C23];
+/// somebody may come up to them, and whether they jump out of a car's way. The
+/// last is about who hurts somebody: without it the shots of the second player
+/// go without all that makes a player's shots stronger.
+const ASKS: [usize; 3] = [0x26E_58B2, 0x3BB_1C23, 0x128_F8C2];
 
 /// `fn(from, to, keep tasks, ..) -> bool`: we become somebody else.
 pub(super) const CHANGE: usize = 0x1EB_A830;

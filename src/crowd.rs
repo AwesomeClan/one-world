@@ -4,7 +4,7 @@
 
 use crate::car::{self, Car, Lamps, Look, Seat, turn_between};
 use crate::fight::Hurt;
-use crate::skeleton::{Body, Joint, Source, joints};
+use crate::skeleton::{Body, Joint, Source, joints, reach};
 use crate::wire::{Clothes, MOST_MARKS, MOST_WORN, Reader, unpack_lean};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -341,6 +341,8 @@ pub struct Seen {
     pub held: Option<Held>,
     pub burning: bool,
     pub joints: Joints,
+    /// How far the body goes on after each bone, in m. Empty when not known.
+    pub reach: Vec<f32>,
     /// Metres from whoever looks.
     pub away: f32,
 }
@@ -360,10 +362,13 @@ impl From<Raw> for Seen {
             parents: &raw.parents,
             pieces: &[],
             follows: &[],
+            rests: &[],
             base_bones: raw.body.base_bones,
         };
+        let joints = joints(&body);
         Seen {
-            joints: joints(&body),
+            reach: reach(&joints, &raw.parents),
+            joints,
             ..raw.seen
         }
     }
@@ -404,6 +409,7 @@ impl From<RawCar> for SeenCar {
                 base_bones: body.base_bones,
                 pieces: &[],
                 follows: &[],
+                rests: &[],
             })
         });
         SeenCar {
@@ -462,7 +468,12 @@ fn degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
 }
 
 /// Somebody or something with joints: number, metres away, joints.
-type Limbs<'a> = (u32, f32, &'a Joints);
+type Limbs<'a> = (u32, f32, &'a Joints, &'a [f32]);
+
+/// A bone the body goes on after for so long, in m, has to be right. One with
+/// less behind it may be off by more degrees, up to so many times.
+const LONG: f32 = 0.45;
+const SLACK: f32 = 8.0;
 
 /// Picks what goes into message `number`: `budget` bytes for what moved, and
 /// up to `refresh` for some of the rest.
@@ -476,7 +487,7 @@ fn moves(
     told.retain(|id, _| all.iter().any(|a| a.0 == *id));
     // Those who waited longest and are nearest get their joints first.
     let mut order: Vec<usize> = (0..all.len()).collect();
-    let urgent = |(id, away, _): &Limbs| {
+    let urgent = |(id, away, ..): &Limbs| {
         let waited = told.get(id).map_or(8, |t| number.wrapping_sub(t.posed));
         waited as f32 / away.max(5.0)
     };
@@ -484,7 +495,7 @@ fn moves(
     let mut out = vec![Moves::default(); all.len()];
     let mut left = budget;
     for i in order {
-        let (id, away, joints) = all[i];
+        let (id, away, joints, reach) = all[i];
         let told = told.entry(id).or_insert_with(|| Told {
             joints: vec![None; joints.len()],
             epoch: 0,
@@ -510,7 +521,10 @@ fn moves(
             }
             let Some(now) = *now else { continue };
             let was = told.joints[bone];
-            let turned = was.is_none_or(|w| degrees(w.turn, now.turn) > most);
+            let slack = reach
+                .get(bone)
+                .map_or(1.0, |r| (LONG / r.max(0.01)).clamp(1.0, SLACK));
+            let turned = was.is_none_or(|w| degrees(w.turn, now.turn) > most * slack);
             let shifted = was
                 .is_none_or(|w| (0..3).any(|n| (w.place[n] - now.place[n]).abs() > 0.004 * most));
             if !turned && !shifted {
@@ -533,7 +547,7 @@ fn moves(
     // Then some that did not move, in turn: messages get lost.
     let mut left = left.min(refresh);
     let each = (refresh / 12 / all.len().max(1)).clamp(1, 32);
-    for ((id, _, joints), out) in all.iter().zip(&mut out) {
+    for ((id, _, joints, _), out) in all.iter().zip(&mut out) {
         let Some(told) = told.get_mut(id) else {
             continue;
         };
@@ -571,9 +585,15 @@ impl Teller {
             .retain(|id, _| cars.iter().any(|c| c.car.id == *id));
         self.looks
             .retain(|id, _| people.iter().any(|p| p.id == *id));
-        let limbs: Vec<Limbs> = cars.iter().map(|c| (c.car.id, c.away, &c.joints)).collect();
+        let limbs: Vec<Limbs> = cars
+            .iter()
+            .map(|c| (c.car.id, c.away, &c.joints, &[][..]))
+            .collect();
         let parts = moves(&mut self.parts, &limbs, number, CAR_BUDGET, CAR_REFRESH);
-        let limbs: Vec<Limbs> = people.iter().map(|p| (p.id, p.away, &p.joints)).collect();
+        let limbs: Vec<Limbs> = people
+            .iter()
+            .map(|p| (p.id, p.away, &p.joints, &p.reach[..]))
+            .collect();
         let poses = moves(&mut self.people, &limbs, number, BUDGET, REFRESH);
         let cars = cars
             .into_iter()

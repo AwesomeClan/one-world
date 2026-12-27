@@ -430,7 +430,7 @@ impl Obey {
                 if flat(crate::car::place_of(&matrix), place) > FAR {
                     crate::travel(place);
                 } else {
-                    unsafe { hook::place(me.person, place, heading, true) };
+                    unsafe { hook::place(me.person, place, heading, true, false) };
                 }
             }
         }

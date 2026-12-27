@@ -1087,6 +1087,7 @@ fn passer(id: u32, seconds: f64, away: f32) -> Raw {
             held: (id == 2).then_some(GUN),
             burning: id == 4,
             joints: Vec::new(),
+            reach: Vec::new(),
             away,
         },
         body: who.body,
