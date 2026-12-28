@@ -242,11 +242,53 @@ pub struct Scene {
     pub live: bool,
 }
 
+// Rate-limit only new background spawns. Keep existing entities, players
+// and mission updates running. An unloaded model must not block the queue.
+#[derive(Default)]
+struct BackgroundRequests {
+    asked: HashMap<u64, Instant>,
+    last: Option<Instant>,
+}
+impl BackgroundRequests {
+    fn low() -> bool {
+        crate::LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn available(&self) -> bool {
+        !Self::low()
+            || self
+                .last
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(100))
+    }
+    fn due(&self, model: u64) -> bool {
+        self.asked
+            .get(&model)
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+    }
+    fn mark(&mut self) {
+        self.last = Some(Instant::now());
+    }
+    unsafe fn request(&mut self, model: u64) {
+        if !self.available() || !self.due(model) {
+            return;
+        }
+        self.asked
+            .retain(|_, at| at.elapsed() < Duration::from_millis(500));
+        self.asked.insert(model, Instant::now());
+        self.mark();
+        unsafe {
+            hook::load_model(model);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Street {
+    requests: BackgroundRequests,
     /// Whom this game has itself.
     left_out: Vec<u32>,
     pub(crate) reserved: Option<u32>,
+    /// Once the local grab starts, traffic snapshots must not move the door.
+    pub(crate) grabbed: Option<u32>,
     pub(crate) remote_seat: Option<Seat>,
     pub(crate) towed: Option<u32>,
     told: Option<Instant>,
@@ -960,7 +1002,9 @@ impl Street {
             self.move_people(&people, scene);
             self.dress(&people);
             let parts = self.cars.iter().map(|c| {
-                let shown = all.iter().find(|s| s.car.id == c.id);
+                let shown = all
+                    .iter()
+                    .find(|s| s.car.id == c.id && self.grabbed != Some(c.id));
                 let joints = shown.and_then(|s| s.joints.clone());
                 (part_number(c.vehicle), joints)
             });
@@ -1030,7 +1074,8 @@ impl Street {
             .map(|p| unsafe { hook::vehicle_of(part_number(*p)) })
             .collect();
         self.people.retain(|p| {
-            let stays = people.iter().any(|s| s.id == p.id && s.model == p.model);
+            let stays = people.iter().any(|s| s.id == p.id && s.model == p.model)
+                || scene.live && p.pulled.is_some_and(|t| t.elapsed() < PULLED);
             if !stays {
                 crate::say(&format!(
                     "street: person {:x} of model {:x} goes away",
@@ -1043,6 +1088,7 @@ impl Street {
         self.cars.retain(|c| {
             // Not from under anyone: their turn comes when it is empty.
             let stays = self.towed == Some(c.id)
+                || scene.live && self.reserved == Some(c.id)
                 || used.contains(&c.vehicle)
                 || cars.iter().any(|s| s.id == c.id && s.model == c.model);
             if !stays {
@@ -1061,6 +1107,10 @@ impl Street {
 
     /// Has the nearest one made that is missing, of each kind.
     unsafe fn order(&mut self, cars: &[&Car], people: &[&Shown], away: &dyn Fn([f32; 3]) -> f32) {
+        let limit = if BackgroundRequests::low() { 2 } else { ORDERS };
+        if self.ordered.len() >= limit || !self.requests.available() {
+            return;
+        }
         let missing = |id: u32, model: u64, place: [f32; 3]| {
             away(place) <= MAKE
                 && self
@@ -1076,11 +1126,13 @@ impl Street {
         let person = people
             .iter()
             .filter(|p| {
-                missing(p.id, p.model, p.place) && !self.people.iter().any(|k| k.id == p.id)
+                self.requests.due(p.model)
+                    && missing(p.id, p.model, p.place)
+                    && !self.people.iter().any(|k| k.id == p.id)
             })
             .min_by(|a, b| away(a.place).total_cmp(&away(b.place)));
         let mut order = |id: u32, model: u64, car: bool, send: &dyn Fn(u32) -> bool| {
-            if self.ordered.len() >= ORDERS {
+            if self.ordered.len() >= limit {
                 return;
             }
             self.number = self.number.wrapping_add(1);
@@ -1100,19 +1152,21 @@ impl Street {
             }
         };
         if let Some(c) = car {
+            self.requests.mark();
             let [_, forward, ..] = crate::car::moved(&[[0.0; 4]; 4], c.place, c.turn);
             let heading = (-forward[0]).atan2(forward[1]);
             order(c.id, c.model, true, &|number| unsafe {
                 hook::order_street_car(number, c, heading)
             });
         }
-        if let Some(p) = person {
+        if let Some(p) = person.filter(|_| self.requests.available()) {
             if unsafe { hook::model_loaded(p.model) } {
+                self.requests.mark();
                 order(p.id, p.model, false, &|number| unsafe {
                     hook::order_street_person(number, p.model, p.place)
                 });
             } else {
-                unsafe { hook::load_model(p.model) };
+                unsafe { self.requests.request(p.model) };
             }
         }
     }
@@ -1157,7 +1211,7 @@ impl Street {
             }
         }
         for copy in &mut self.cars {
-            if self.towed == Some(copy.id) {
+            if self.towed == Some(copy.id) || self.grabbed == Some(copy.id) {
                 if std::mem::take(&mut copy.frozen) {
                     unsafe { hook::freeze(copy.handle, false) }
                 }

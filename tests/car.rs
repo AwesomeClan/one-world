@@ -1,7 +1,6 @@
 use one_world::car::{self, Matrix, carried, moved, packed, place_of, turn_of};
-use one_world::garage::{Press, Wish};
+use one_world::garage::choose_passenger;
 use one_world::skeleton::metres;
-use std::time::{Duration, Instant};
 
 const FLAT: Matrix = [
     [1.0, 0.0, 0.0, 0.0],
@@ -71,17 +70,12 @@ fn riders_keep_their_seat() {
 }
 
 #[test]
-fn a_short_press_rides_and_a_long_one_takes() {
-    let start = Instant::now();
-    // Held for so many milliseconds; the game's own way in ends halfway.
-    let press = |long: u64| {
-        let mut press = Press::default();
-        let ask = |t: u64| press.step(t < 200, t < long, start + Duration::from_millis(t));
-        let wishes: Vec<_> = (0..=long.min(600) / 20).map(|i| i * 20).map(ask).collect();
-        wishes.into_iter().flatten().next()
-    };
-    assert_eq!(press(0), Some(Wish::Ride), "let go before it was seen");
-    assert_eq!(press(300), Some(Wish::Ride));
-    assert_eq!(press(2000), Some(Wish::Take));
-    assert_eq!(Press::default().step(false, true, start), None, "no door");
+fn passenger_never_takes_the_wheel() {
+    assert_eq!(choose_passenger(3, -1, -1, |_| true), Some(0));
+    assert_eq!(choose_passenger(3, -1, 2, |_| true), Some(2));
+    assert_eq!(choose_passenger(3, 0, 0, |s| s != 1), Some(2));
+    assert_eq!(choose_passenger(1, 0, -1, |_| true), None);
+    assert_eq!(choose_passenger(1, -1, 1, |_| false), None);
+    assert_eq!(choose_passenger(0, -1, 0, |_| true), None);
+    assert_eq!(choose_passenger(-1, -1, -1, |_| true), None);
 }

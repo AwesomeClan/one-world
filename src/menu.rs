@@ -17,7 +17,7 @@ pub struct Now {
 pub const LINES: [(&str, Order); 23] = [
     ("Noclip (fly through walls)", Order::Fly),
     ("Go to friend", Order::Friend),
-    ("Get into friend's car", Order::Ride),
+    ("Ride as passenger", Order::Ride),
     ("Take friend's car", Order::Take),
     ("Bring friend here", Order::Bring),
     ("Go to my map marker", Order::Marker),

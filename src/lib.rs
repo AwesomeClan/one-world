@@ -110,6 +110,7 @@ static HOST: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 /// A cutscene runs or the screen is black.
 static FILMED: AtomicBool = AtomicBool::new(false);
+static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static LINK: OnceLock<Link> = OnceLock::new();
 
@@ -1563,6 +1564,7 @@ unsafe fn next_steps() -> Vec<Step> {
         }));
     }
     if !ON.load(Ordering::Relaxed) {
+        FILMED.store(false, Ordering::Relaxed);
         hook::hold_missions(false);
         hook::set_partner(0, 0);
         hook::forget_flags();
@@ -1809,7 +1811,7 @@ unsafe fn next_steps() -> Vec<Step> {
             steps.push(Step::Cameras);
         }
     }
-    if shot.is_some() || hook::films() {
+    if shot.is_some() || hook::films() || hook::camera_pending() {
         let seen = shot.as_ref().map(|s| (s.place, s.turn, s.wide));
         steps.push(Step::Film(seen));
     }
@@ -2143,7 +2145,7 @@ unsafe fn next_steps() -> Vec<Step> {
             let from = unsafe { place_of(person) };
             st.counts.moved += 1;
             // Their car takes them along.
-            if cars.seated {
+            if cars.seated && !cars.follow_entry {
                 st.counts.seated += 1;
             } else {
                 steps.push(Step::Move {
@@ -2171,7 +2173,10 @@ unsafe fn next_steps() -> Vec<Step> {
     let second = fight
         .body
         .map(|(body, _)| body)
-        .filter(|_| up && filmed.is_none() && !busy && !story);
+        // Remote player control can compete with a scripted vehicle entry.
+        // Step::Second runs before Work::Enter. Restore the player role via
+        // the usual stable-body delay when the native task ends.
+        .filter(|_| up && filmed.is_none() && !busy && !story && !cars.street_entry);
     // Before the body gets its own life back or is somebody else.
     steps.insert(0, Step::Second(second, host));
     steps.push(Step::Battle(fight));
@@ -2639,6 +2644,16 @@ fn report(link: &Link, since: Duration) {
     ));
     say(&TOOK.lock().unwrap_or_else(PoisonError::into_inner).told());
     let (ours, left) = memory();
+    let was_low = LOW_MEMORY.load(Ordering::Relaxed);
+    // The streaming pool can fill even if Windows still has commit left.
+    let low = left < if was_low { 3.0 } else { 2.0 }
+        || (room > 0.0 && room - taken < if was_low { 0.25 } else { 0.125 });
+    if low != was_low {
+        LOW_MEMORY.store(low, Ordering::Relaxed);
+        say(&format!(
+            "street: limiting background requests {low}, {left:.1} GiB commit available, streaming {taken:.2}/{room:.2} GiB"
+        ));
+    }
     say(&format!(
         "  {:.0} frames a second, the longest took {:.0} ms; memory: the game has {ours:.1} GB, Windows can still promise {left:.1} GB",
         c.steps as f32 / since.as_secs_f32(),

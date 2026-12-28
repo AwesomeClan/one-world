@@ -5,8 +5,14 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-/// A function that crashed so often is not asked any more.
-const MOST_EACH: u8 = 2;
+// A second item request in the same frame repeated the access violation
+// just before a watchdog hang. Quarantine these calls on the first fault.
+fn limit(at: usize) -> u8 {
+    match at {
+        CARRY_ASK | CARRY_READY | CARRIABLE | CREATE_PICKUP | PICKUP_OBJECT => 1,
+        _ => 2,
+    }
+}
 /// After so many the game is not whole any more. It may end then, instead of
 /// going on with who knows what and saving it.
 const MOST_ALL: u32 = 10;
@@ -126,13 +132,13 @@ unsafe fn held() -> u32 {
     }
 }
 
-fn given_up(at: usize) -> bool {
+pub(super) fn given_up(at: usize) -> bool {
     ANY.load(Ordering::Relaxed)
         && WHERE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|w| w.0 == at && w.1 >= MOST_EACH)
+            .any(|w| w.0 == at && w.1 >= limit(at))
 }
 
 /// Does `work`, which asks the function at `at` and nothing else: whatever it
@@ -178,7 +184,7 @@ pub(super) unsafe fn guarded(at: usize, mut work: impl FnMut()) -> bool {
         ANY.store(true, Ordering::Relaxed);
         crate::say(&format!(
             "CAUGHT a crash in {at:x}, {times} times now{}",
-            if times >= MOST_EACH {
+            if times >= limit(at) {
                 ", it is not asked any more"
             } else {
                 ""

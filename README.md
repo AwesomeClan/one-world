@@ -44,6 +44,19 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.13. Both players should update. These changes still need a two-PC play session.
+
+- The guest requests the cutscene camera while the game accepts new cameras. Item and
+  carry setup waits until the scene ends and the game can register the items.
+- A failed carry or pickup call is stopped after its first fault. Under memory pressure,
+  new background people, cars and objects may appear more slowly.
+- Tap or hold the entry button to ride with a friend. F8 still requests a passenger seat.
+  Use Take friend's car in the F4 menu for an intentional takeover.
+- When the guest takes an NPC's car, the host gives the game time to play the entry
+  animation. If the game repeatedly refuses or stalls, the host can still correct the
+  position after the guest is seated.
+- Some crashes involving the game's frame allocator remain under investigation.
+
 New in 0.17.10. None of it has been tried in the game yet:
 
 - Only a real mission of the host counts as one. Events in the street and in shops did too, which
@@ -392,7 +405,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.10`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.13`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -401,8 +414,9 @@ Give it the link to this page. For the assistant:
 
 It turns itself on when both are in the game. A guest who played before is put back where
 they were the last time.
-**F6** turns it on or off, **F7** takes you to your friend, **F8** gets you into
-their car. **F5** is for the host only and brings the friend over.
+**F6** turns it on or off, **F7** takes you to your friend, **F8** requests a passenger
+seat. A tap or hold of the normal entry button also rides along. To take the wheel
+from a friend, use **Take friend's car** in the F4 menu. **F5** is for the host only and brings the friend over.
 **F4** opens the test menu, **T** the chat. While the chat is open, and only then, the mod
 reads the keyboard with a Windows hook to keep the keys from the game.
 `one-world.log` in the `mods` folder says what is wrong if it doesn't work. After a

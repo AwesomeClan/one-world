@@ -133,6 +133,8 @@ const SIT: usize = 0x4BF_8EA0;
 /// Walks to a car and gets in: `(person, car, wait, seat, speed, how)`.
 const ENTER: usize = 0x4BF_A020;
 const ENTERING: usize = 0x4BF_4FC0;
+const MAX_PASSENGERS: usize = 0x4A8_4370;
+const FREE_SEAT: usize = 0x4A8_A720;
 const SEAT_AHEAD: usize = 0x4BC_E880;
 const JACKING: usize = 0x4BD_0E20;
 /// `fn(who, by whom, 0)`: what somebody of the street does about a player.
@@ -528,6 +530,7 @@ const SHOW_CAMERAS: usize = 0x3CD_5EE0;
 /// that has the picture.
 const CAMERA_ACTIVE: usize = 0x3CD_3AE0;
 const CAMERA_SHOWN: usize = 0x3CD_3BA0;
+const END_CAMERAS: usize = 0x8A_7790;
 const MAKE_CAMERA: usize = 0x5A7_34C0;
 const USE_CAMERA: usize = 0x5A7_3410;
 const DROP_CAMERA: usize = 0x57F_3240;
@@ -764,8 +767,8 @@ const PICKUP_PART: usize = 0xAD_FB80;
 /// game asks it for the prompt too. `how` is 1 for walking there, 7 by hand.
 const MAY_TAKE: usize = 0xD0_F490;
 const CREATE_PICKUP: usize = 0x4C1_2CA0;
-/// What a new item is put into, null while the game has none.
-const PICKUPS_READY: usize = 0xA5_4D90;
+/// Resource manager of the current script. May be absent after scripts run.
+const SCRIPT_RESOURCES: usize = 0xA5_4D90;
 const PICKUP_OBJECT: usize = 0x4C1_3B20;
 /// `BLOCK_PICKUP_FROM_PLAYER_COLLECTION`: the thing, on or off.
 const KEEP_FROM: usize = 0x4C1_7810;
@@ -889,7 +892,13 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 451] = [
+const EXPECTED: [(usize, &[u8]); 454] = [
+    (
+        END_CAMERAS,
+        &[
+            0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xcb, 0xe8, 0x54, 0, 0, 0, 0xc6, 0x05, 0xf5, 0x81,
+        ],
+    ),
     (
         OF_MISSION,
         &[
@@ -3529,6 +3538,20 @@ const EXPECTED: [(usize, &[u8]); 451] = [
         ],
     ),
     (
+        MAX_PASSENGERS,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3b, 0x48,
+        ],
+    ),
+    (
+        FREE_SEAT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3f, 0x48,
+        ],
+    ),
+    (
         SEAT_AHEAD,
         &[
             0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
@@ -3935,7 +3958,7 @@ const EXPECTED: [(usize, &[u8]); 451] = [
         ],
     ),
     (
-        PICKUPS_READY,
+        SCRIPT_RESOURCES,
         &[
             0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89, 0xf1, 0xe8,
             0xde, 0xd0,
@@ -4925,11 +4948,14 @@ pub unsafe fn jacking([a, b]: Handle) -> bool {
     unsafe { call(JACKING, &mut [a, b]) & 0xFF != 0 }
 }
 
-/// Whether E, or Y on a gamepad, is held.
-pub fn enter_held() -> bool {
-    const E: i32 = 0x45;
-    const Y: u16 = 0x8000;
-    pressed(&[E], |buttons, _| buttons & Y != 0)
+/// Seat numbers start at zero for passengers. A failed count gives no seats.
+/// # Safety
+/// See set_clock. The handle must refer to this frame's vehicle.
+pub unsafe fn passenger_seat([a, b]: Handle, reserved: i8, preferred: i8) -> Option<i8> {
+    let count = unsafe { call(MAX_PASSENGERS, &mut [a, b]) } as i32;
+    crate::garage::choose_passenger(count, reserved, preferred, |seat| unsafe {
+        call(FREE_SEAT, &mut [a, b, seat as u64, 0]) & 0xff != 0
+    })
 }
 
 /// Whether the player wants to walk: W, A, S, D or the left stick.
@@ -6130,12 +6156,29 @@ pub unsafe fn carry_way(object: *const u8) -> u32 {
     }
 }
 
-/// Gets what the game needs to carry this in that way.
+/// The caller holds ScriptLock. Check on this thread, never cache across frames.
+unsafe fn has_script_resources() -> bool {
+    unsafe { game::<unsafe extern "system" fn() -> usize>(SCRIPT_RESOURCES)() != 0 }
+}
+
+/// Request a carry configuration only when the current script can own it.
+/// 44F1DD0 unconditionally dereferences A54D90's result at 44F1E33.
+/// A missing manager means defer, without entering the native at all.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn ask_carry([a, b]: Handle, way: u32) {
-    unsafe { call(CARRY_ASK, &mut [way.into(), a, b]) };
+pub unsafe fn ask_carry([a, b]: Handle, way: u32) -> bool {
+    unsafe {
+        let _lock = ScriptLock::take();
+        if !has_script_resources() || hook_catch::given_up(CARRY_ASK) {
+            return false;
+        }
+        call(CARRY_ASK, &mut [way.into(), a, b]);
+        if hook_catch::given_up(CARRY_ASK) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Makes it fit to be picked up; `false` as long as the game is not ready.
@@ -6144,10 +6187,14 @@ pub unsafe fn ask_carry([a, b]: Handle, way: u32) {
 /// See `set_clock`.
 pub unsafe fn make_carriable([a, b]: Handle, way: u32) -> bool {
     unsafe {
-        if call(CARRY_READY, &mut [way.into(), a, b]) as u8 == 0 {
+        let _lock = ScriptLock::take();
+        if !has_script_resources() || call(CARRY_READY, &mut [way.into(), a, b]) as u8 == 0 {
             return false;
         }
         call(CARRIABLE, &mut [a, b, way.into(), 0, 0, 0, 0]);
+        if hook_catch::given_up(CARRIABLE) {
+            return false;
+        }
     }
     true
 }
@@ -7612,11 +7659,17 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 67;
+const HOOKS: usize = 68;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
     [
+        (
+            END_CAMERAS,
+            5,
+            finish_cameras as *const () as usize,
+            &OWN_END_CAMERAS,
+        ),
         (
             MAP[0],
             6,
@@ -10884,6 +10937,56 @@ pub unsafe fn in_scene([a, b]: Handle) -> bool {
     unsafe { call(IN_SCENE, &mut [a, b, ANY_PART, 0, 0]) & 0xFF != 0 }
 }
 
+// The engine accepts new cameras only during its script phase. Create
+// there and return the ID to the ordinary frame step for use or disposal.
+static OWN_END_CAMERAS: AtomicUsize = AtomicUsize::new(0);
+enum PendingCamera {
+    Ask(Instant),
+    Ready(u32),
+    Retry(Instant),
+}
+static PENDING_CAMERA: Mutex<Option<PendingCamera>> = Mutex::new(None);
+
+pub fn camera_pending() -> bool {
+    PENDING_CAMERA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
+unsafe extern "system" fn finish_cameras(mode: u32) {
+    type End = unsafe extern "system" fn(u32);
+    type Make = unsafe extern "system" fn(*mut u8, u32) -> u32;
+    // Never wait for a mod lock on an engine worker.
+    if let Ok(mut pending) = PENDING_CAMERA.try_lock()
+        && let Some(PendingCamera::Ask(since)) = *pending
+    {
+        let base = BASE.load(Ordering::Acquire);
+        unsafe {
+            let on = ((base + CAMERAS_ON) as *const u8).read() == 1;
+            let director = ((base + DIRECTOR) as *const *mut u8).read();
+            let room = ((base + CAMERA_ROOM) as *const *const u32).read();
+            let id = if on
+                && since.elapsed() < Duration::from_millis(500)
+                && !director.is_null()
+                && !room.is_null()
+                && room.add(4).read() < room.add(3).read()
+            {
+                game::<Make>(MAKE_CAMERA)(director, PLAIN_CAMERA)
+            } else {
+                0
+            };
+            *pending = Some(if id as i32 > 0 {
+                PendingCamera::Ready(id)
+            } else {
+                PendingCamera::Retry(Instant::now())
+            });
+        }
+    }
+    let original = OWN_END_CAMERAS.load(Ordering::Acquire);
+    unsafe { std::mem::transmute::<usize, End>(original)(mode) }
+}
+
 /// Our camera for the host's scenes, while there is one.
 static CAMERA: Mutex<Option<(u32, [f32; 3])>> = Mutex::new(None);
 /// Where the world was last asked for on its account.
@@ -10949,7 +11052,6 @@ pub fn films() -> bool {
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
-    type Make = unsafe extern "system" fn(*mut u8, u32) -> u32;
     type With = unsafe extern "system" fn(*mut u8, u32);
     let mut camera = CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
     let bits = |v: f32| u64::from(v.to_bits());
@@ -10958,6 +11060,17 @@ pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
     unsafe {
         let Some((place, turn, wide)) = shot else {
             crate::film_log::over();
+            let pending = PENDING_CAMERA
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(PendingCamera::Ready(id)) = pending {
+                let _lock = ScriptLock::take();
+                let director = director();
+                if !director.is_null() {
+                    game::<With>(DROP_CAMERA)(director, id);
+                }
+            }
             if let Some((id, _)) = camera.take() {
                 crate::say("film: the friend's scene is over, our own camera again");
                 call(SHOW_CAMERAS, &mut [0, 0, 0, 1, 0, 0]);
@@ -10989,15 +11102,44 @@ pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
         let id = match known {
             Some((id, _)) => id,
             None => {
+                let mut pending = PENDING_CAMERA
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let id = match *pending {
+                    Some(PendingCamera::Ready(id)) => {
+                        *pending = None;
+                        id
+                    }
+                    Some(PendingCamera::Retry(at)) if at.elapsed() < Duration::from_millis(250) => {
+                        return;
+                    }
+                    Some(PendingCamera::Ask(at)) if at.elapsed() < Duration::from_millis(500) => {
+                        return;
+                    }
+                    _ => {
+                        if waits_for_loading() {
+                            return;
+                        }
+                        let _lock = ScriptLock::take();
+                        let needs = camera_needs();
+                        let available =
+                            needs.file && needs.kind && !needs.full && !director().is_null();
+                        if !available || pending.is_some() {
+                            crate::film_log::refused(None, needs);
+                        }
+                        let now = Instant::now();
+                        *pending = Some(if available {
+                            PendingCamera::Ask(now)
+                        } else {
+                            PendingCamera::Retry(now)
+                        });
+                        return;
+                    }
+                };
+                drop(pending);
                 let _lock = ScriptLock::take();
                 let director = director();
                 if director.is_null() {
-                    crate::film_log::refused(None, camera_needs());
-                    return;
-                }
-                let id = game::<Make>(MAKE_CAMERA)(director, PLAIN_CAMERA);
-                if id as i32 <= 0 {
-                    crate::film_log::refused(Some(id), camera_needs());
                     return;
                 }
                 game::<With>(USE_CAMERA)(director, id);
@@ -11705,11 +11847,11 @@ pub unsafe fn as_item(of: Handle) -> Option<Gun> {
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn order_item(id: u32, place: [f32; 3], item: &Gun) -> bool {
+pub unsafe fn order_item(id: u32, place: [f32; 3], item: &Gun) -> Option<bool> {
     /// As the scripts have it for one that is there once and does not come back.
     const ONCE: u64 = 0x0220_0080;
     if item.parts[0] != PICKUP {
-        return unsafe { order_gun(id, place, item) };
+        return Some(unsafe { order_gun(id, place, item) });
     }
     let [x, y, z] = place.map(|v| u64::from(v.to_bits()));
     // As it was there; what has none of its own gets what its kind has.
@@ -11721,27 +11863,26 @@ pub unsafe fn order_item(id: u32, place: [f32; 3], item: &Gun) -> bool {
     args[..6].copy_from_slice(&[item.kind.into(), x | y << 32, z, ONCE, many, 1]);
     unsafe {
         // Without this the game makes half of one and then crashes.
-        let ready = {
+        let made = {
             let _lock = ScriptLock::take();
-            game::<unsafe extern "system" fn() -> usize>(PICKUPS_READY)() != 0
+            if !has_script_resources() {
+                return None;
+            }
+            call_wide(CREATE_PICKUP, &mut args)
         };
-        if !ready {
-            return false;
-        }
-        let made = call_wide(CREATE_PICKUP, &mut args);
         if made[0] == 0 {
-            return false;
+            return Some(false);
         }
         let thing = call_wide(PICKUP_OBJECT, &mut [made[0], made[1]]);
         if thing[0] == 0 {
-            return false;
+            return Some(false);
         }
         MADE_GUNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((id, [thing[0], thing[1]]));
     }
-    true
+    Some(true)
 }
 
 /// Such a thing goes where something else has it.

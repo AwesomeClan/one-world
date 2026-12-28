@@ -867,7 +867,7 @@ impl Street {
     unsafe fn make(&mut self, link: &Link) {
         /// Another car stands there.
         const TAKEN: f32 = 4.0;
-        const AT_ONCE: usize = 3;
+        let at_once = if BackgroundRequests::low() { 1 } else { 3 };
         let mut made: Vec<_> = hook::made_street_cars()
             .into_iter()
             .map(|m| (m, true))
@@ -956,7 +956,8 @@ impl Street {
             }
             // First the car, then who sits in it.
             let rides = what.seat.is_some_and(|s| waits.contains(&s.0));
-            if one.number.is_some() || on_the_way >= AT_ONCE || rides {
+            if one.number.is_some() || on_the_way >= at_once || rides || !self.requests.available()
+            {
                 return true;
             }
             let next = number.wrapping_add(1);
@@ -979,11 +980,12 @@ impl Street {
                     hook::order_street_person(next, what.model, what.place)
                 },
                 None => {
-                    unsafe { hook::load_model(what.model) };
+                    unsafe { self.requests.request(what.model) };
                     false
                 }
             };
             if sent {
+                self.requests.mark();
                 *number = next;
                 one.number = Some(next);
                 on_the_way += 1;

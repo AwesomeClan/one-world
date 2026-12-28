@@ -251,6 +251,7 @@ struct Copy {
     lying: Lying,
     /// A weapon that lies there was asked for.
     asked: bool,
+    retry_item: Option<Instant>,
     /// This is that weapon, with where the friend's lay: a thing of this game
     /// that anybody picks up the usual way.
     real: Option<[f32; 3]>,
@@ -267,6 +268,7 @@ impl Copy {
             left: None,
             lying: Lying::default(),
             asked: false,
+            retry_item: None,
             real: None,
         }
     }
@@ -277,14 +279,15 @@ impl Copy {
 #[derive(Default)]
 struct Lying {
     at: Option<([f32; 3], Instant)>,
-    asked: bool,
+    requested: Option<u32>,
+    deferred: Option<Instant>,
     free: bool,
 }
 
 impl Lying {
     /// # Safety
     /// `object` is what `handle` stands for in this frame.
-    unsafe fn follow(&mut self, handle: Handle, object: *const u8, to: &Thing) {
+    unsafe fn follow(&mut self, handle: Handle, object: *const u8, to: &Thing, interact: bool) {
         let now = Instant::now();
         let strayed =
             self.free && apart(place_of(&unsafe { hook::matrix(object) }), to.place) > STRAY;
@@ -301,14 +304,24 @@ impl Lying {
             unsafe { hook::hold_still(handle) };
         }
         unsafe { hook::move_object(object, to.place, to.turn) };
-        if !ready {
+        if !ready || !interact {
             return;
         }
         unsafe {
             if hook::carry_way(object) == 0 {
-                if !self.asked {
-                    self.asked = true;
-                    hook::ask_carry(handle, to.carry);
+                if self.requested != Some(to.carry) {
+                    if self.deferred.is_some_and(|t| now - t < STILL) {
+                        return;
+                    }
+                    if !hook::ask_carry(handle, to.carry) {
+                        if self.deferred.is_none() {
+                            crate::say("carry: no script resources, deferring request");
+                        }
+                        self.deferred = Some(now);
+                        return;
+                    }
+                    self.deferred = None;
+                    self.requested = Some(to.carry);
                 }
                 if !hook::make_carriable(handle, to.carry) {
                     return;
@@ -322,6 +335,7 @@ impl Lying {
 
 #[derive(Default)]
 pub struct Props {
+    last_scene: Option<Instant>,
     mine: Vec<Mine>,
     number: u32,
     copies: Vec<Copy>,
@@ -997,6 +1011,12 @@ impl Props {
     /// # Safety
     /// In place of the game's scripts step.
     pub unsafe fn show(&mut self, things: &[Thing]) {
+        // Scene data can arrive even when camera creation fails. Keep
+        // showing props, but wait for normal play to register interactions.
+        if crate::FILMED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.last_scene = Some(Instant::now());
+        }
+        let interact = self.last_scene.is_none_or(|at| at.elapsed() >= STILL);
         let (had, theirs): (Vec<Thing>, Vec<Thing>) = things.iter().partition(|t| t.yours);
         let theirs = &theirs[..];
         for thing in &had {
@@ -1019,7 +1039,7 @@ impl Props {
             }
             if mine.away.is_some() && mine.turns == thing.turns {
                 mine.away = Some(Instant::now());
-                unsafe { mine.lying.follow(mine.handle, object, thing) };
+                unsafe { mine.lying.follow(mine.handle, object, thing, interact) };
             }
         }
         for (id, handle) in hook::made_objects() {
@@ -1150,12 +1170,22 @@ impl Props {
                             }
                         }
                     }
-                    unsafe { copy.lying.follow(copy.handle, object, thing) };
+                    unsafe { copy.lying.follow(copy.handle, object, thing, interact) };
                     let lies = copy.lying.at.is_some_and(|at| at.1.elapsed() >= STILL);
-                    if let Some(gun) = thing.gun.filter(|_| lies && !copy.asked) {
-                        copy.asked = true;
-                        if !unsafe { hook::order_item(copy.id, thing.place, &gun) } {
-                            crate::say(&format!("things: no weapon {:x} here", gun.kind));
+                    if let Some(gun) = thing.gun.filter(|_| {
+                        interact
+                            && lies
+                            && !copy.asked
+                            && copy.retry_item.is_none_or(|at| at.elapsed() >= STILL)
+                    }) {
+                        match unsafe { hook::order_item(copy.id, thing.place, &gun) } {
+                            None => copy.retry_item = Some(Instant::now()),
+                            Some(made) => {
+                                copy.asked = true;
+                                if !made {
+                                    crate::say(&format!("things: no weapon {:x} here", gun.kind));
+                                }
+                            }
                         }
                     }
                     true
@@ -1175,6 +1205,13 @@ impl Props {
             self.heed(theirs);
             self.pass(theirs);
         }
+        // Bound bursts when a new interior or scene first appears. Pending
+        // objects remain in the snapshot for the next frame.
+        let mut budget = if crate::LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed) {
+            1
+        } else {
+            4
+        };
         for thing in theirs {
             if self.took.contains(&thing.id)
                 || self.same.iter().any(|s| s.0 == thing.id)
@@ -1191,6 +1228,10 @@ impl Props {
                 self.same.push((thing.id, here));
                 continue;
             }
+            if budget == 0 {
+                continue;
+            }
+            budget -= 1;
             // Before it is made: if the game stops there, the log tells.
             crate::say(&format!(
                 "things: the friend's {}, {:x}, is made here",
