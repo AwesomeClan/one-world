@@ -280,6 +280,12 @@ pub(super) unsafe extern "system" fn leave(person: *const u8, a: u8, b: u8, part
     unsafe { std::mem::transmute::<usize, Own>(own)(person, a, b, part) }
 }
 
+// Count attempts without writing logs or holding locks on the AI thread.
+// Counts are cumulative and describe attempts, never proof of awareness.
+static WATCH_COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+pub(crate) fn watch_counts() -> [u32; 3] {
+    std::array::from_fn(|i| WATCH_COUNTS[i].load(Ordering::Relaxed))
+}
 /// In place of `WATCH`: people watch both players. Each has room for four.
 pub(super) unsafe extern "system" fn watch(watched: *mut u8, person: *const u8) {
     type Own = unsafe extern "system" fn(*mut u8, *const u8);
@@ -292,9 +298,13 @@ pub(super) unsafe extern "system" fn watch(watched: *mut u8, person: *const u8) 
     type May = unsafe extern "system" fn(*mut u8, *const u8, *const u8) -> u8;
     unsafe {
         let id = person.add(0x9C).cast::<u32>().read();
-        if game::<unsafe extern "system" fn(u32) -> u8>(CAN_WATCH)(id) != 0
-            && game::<May>(MAY_WATCH)(watched, person, friend) != 0
-        {
+        WATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if game::<unsafe extern "system" fn(u32) -> u8>(CAN_WATCH)(id) == 0 {
+            return;
+        }
+        WATCH_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        if game::<May>(MAY_WATCH)(watched, person, friend) != 0 {
+            WATCH_COUNTS[2].fetch_add(1, Ordering::Relaxed);
             game::<unsafe extern "system" fn(*mut u8, u32, *const u8)>(DO_WATCH)(
                 watched, id, friend,
             );

@@ -66,6 +66,8 @@ struct Origin {
     since: Instant,
     /// When the host may be told again.
     again: Option<Instant>,
+    /// A script made it here since: a car that drives by, and who sits in it.
+    script: bool,
 }
 
 /// One the mod made that has to go, until it is really gone.
@@ -117,6 +119,8 @@ pub(super) struct Meet {
     wearing: Vec<Wearing>,
     checked: Option<Instant>,
     origin: HashMap<u32, Origin>,
+    /// Cars with a driver that a script made here, and since when.
+    passing: HashMap<u32, Instant>,
     going: Vec<Going>,
     /// Answers of the host for what is not waited for any more.
     late: Vec<(u32, u32)>,
@@ -355,6 +359,7 @@ impl Street {
                         model,
                         since: now,
                         again: None,
+                        script: false,
                     },
                 );
             }
@@ -386,6 +391,72 @@ impl Street {
         taken.extend(scene.cars.iter().map(|c| c.2));
         taken.insert(scene.other);
         taken
+    }
+
+    /// A car with a driver that a script of this game made drives here only: it
+    /// becomes one of this game's own, which the host is told of.
+    unsafe fn passing(
+        &mut self,
+        cars: &[(u32, *const u8)],
+        people: &[(u32, *const u8)],
+        taken: &HashSet<*const u8>,
+        here: [f32; 3],
+        now: Instant,
+    ) {
+        /// By then a copy of the host's is known as one.
+        const SURE: Duration = Duration::from_secs(2);
+        let mut seen = HashSet::new();
+        for (number, car) in cars {
+            let place = place_of(&unsafe { hook::matrix(*car) });
+            if taken.contains(car)
+                || self.meet.is_own(*number)
+                || flat(here, place) >= BRINGS
+                || unsafe { hook::by_chance(*car) || hook::carriage(*car).is_some() }
+            {
+                continue;
+            }
+            let model = unsafe { hook::entity_model(*car) };
+            let riders: Vec<_> = people
+                .iter()
+                .filter(|p| unsafe { hook::vehicle_of(p.0) } == *car)
+                .collect();
+            let street = |p: &&(u32, *const u8)| unsafe {
+                !taken.contains(&p.1)
+                    && !hook::dead(p.1)
+                    && hook::hook_world::name_of(p.1).is_none()
+                    && (1..=7).contains(&hook::made_for(p.1).0)
+            };
+            let wheel = i32::from(crate::car::WHEEL);
+            let driven = riders
+                .iter()
+                .any(|p| unsafe { hook::seat_of(p.1) } == wheel);
+            let comes = self.ordered.iter().any(|o| o.car && o.model == model);
+            if !driven || comes || !riders.iter().all(street) {
+                continue;
+            }
+            seen.insert(*number);
+            if now - *self.meet.passing.entry(*number).or_insert(now) < SURE {
+                continue;
+            }
+            for (number, entity) in riders.iter().copied().chain([&(*number, *car)]) {
+                self.meet.origin.insert(
+                    *number,
+                    Origin {
+                        model: unsafe { hook::entity_model(*entity) },
+                        since: now,
+                        again: None,
+                        script: true,
+                    },
+                );
+            }
+            crate::say(&format!(
+                "meet: car {number:x}, model {model:016x}, with {} people, made by a script here, \
+                 {:.0} m from us: the host is told of it",
+                riders.len(),
+                flat(here, place)
+            ));
+        }
+        self.meet.passing.retain(|n, _| seen.contains(n));
     }
 
     /// Our own street is told to the host, the nearest first and before them
@@ -444,12 +515,13 @@ impl Street {
                 });
             }
         }
+        unsafe { self.passing(&cars, &people, &taken, here, now) };
         let ready = |number: u32, entity: *const u8| {
             let own = self.meet.origin.get(&number);
             own.is_some_and(|o| {
                 o.again.is_none_or(|t| t <= now) && o.model == unsafe { hook::entity_model(entity) }
             }) && !taken.contains(&entity)
-                && unsafe { hook::by_chance(entity) }
+                && (own.is_some_and(|o| o.script) || unsafe { hook::by_chance(entity) })
         };
         let alone = |number: u32, person: *const u8| {
             ready(number, person)

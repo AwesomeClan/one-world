@@ -399,6 +399,10 @@ const MOST_HEALTH: usize = 0x88_B860;
 const LIFE: usize = 0x4E2_3940;
 const SET_HEALTH: usize = 0x3C1_3BE0;
 const REVIVE: usize = 0x4BD_5680;
+/// `SET_VEHICLE_DOOR_OPEN(car, door, loose, at once)` and
+/// `SET_VEHICLE_DOOR_SHUT(car, door, at once)`.
+const DOOR_SWING: usize = 0x4A9_2E20;
+const DOOR_CLOSE: usize = 0x4A9_2E90;
 const CAN_FALL: usize = 0x4BD_83B0;
 /// What scripts ask about somebody, `person` first: `IS_ENTITY_A_MISSION_ENTITY`,
 /// `GET_BEST_PED_WEAPON(.., 0, 1)`, `IS_PED_ARMED(.., 4)`, a gun in the hand,
@@ -892,7 +896,79 @@ const WHEEL_SOUNDS: usize = 0x4E_DDE0;
 /// parts, on the threads of the physics.
 const FIT_SHAPE: usize = 0x2_EB40;
 
-const EXPECTED: [(usize, &[u8]); 454] = [
+const SEE_CACHED: usize = 0x4BC73B0;
+const HEAR_TARGET: usize = 0x4BC7150;
+const SENSES_OF: usize = 0x4F20050;
+const SENSE_ENTRY: usize = 0x4FFA120;
+const CLEAR_LINE: usize = 0x3C0D2C0;
+const EVENTS_BLOCKED: usize = 0x4BCA690;
+const DUCKING_NOW: usize = 0x4BD0260;
+const RUNNING_NOW: usize = 0x44C1430;
+const SPRINTING_NOW: usize = 0x44C14B0;
+const EXPECTED: [(usize, &[u8]); 465] = [
+    (
+        SEE_CACHED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x49, 0x48,
+        ],
+    ),
+    (
+        HEAR_TARGET,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x4a, 0x48,
+        ],
+    ),
+    (
+        SENSES_OF,
+        &[
+            0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a,
+            0x81, 0xe1,
+        ],
+    ),
+    (
+        SENSE_ENTRY,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xec, 0x28,
+        ],
+    ),
+    (
+        CLEAR_LINE,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
+            0x78, 0x7a,
+        ],
+    ),
+    (
+        EVENTS_BLOCKED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3c, 0x48,
+        ],
+    ),
+    (
+        DUCKING_NOW,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        RUNNING_NOW,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
+    (
+        SPRINTING_NOW,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x56,
+            0x48, 0x8d,
+        ],
+    ),
     (
         END_CAMERAS,
         &[
@@ -3992,6 +4068,20 @@ const EXPECTED: [(usize, &[u8]); 454] = [
             0xd6, 0x41,
         ],
     ),
+    (
+        DOOR_SWING,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x45, 0x48,
+        ],
+    ),
+    (
+        DOOR_CLOSE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x3d, 0x48,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4967,6 +5057,11 @@ pub fn walks_off() -> bool {
     })
 }
 
+/// Whether the key for getting into a car is down: F, or Y on a gamepad.
+pub fn enter_key() -> bool {
+    pressed(&[0x46], |buttons, _| buttons & 0x8000 != 0)
+}
+
 /// One of the keys, or something on a gamepad by its buttons and left stick.
 fn pressed(keys: &[i32], pad_says: impl Fn(u16, [i16; 2]) -> bool) -> bool {
     #[repr(C)]
@@ -5025,7 +5120,7 @@ pub unsafe fn aimed_person() -> *const u8 {
 /// # Safety
 /// Non-mission pedestrians only. Check sight from the NPC towards the guest.
 pub(crate) unsafe fn can_notice([a, b]: Handle, [x, y]: Handle) -> bool {
-    unsafe { call(0x3C0D820, &mut [a, b]) == 0 && call(0x3C0D2C0, &mut [a, b, x, y, 17, 0]) != 0 }
+    unsafe { call(0x3C0D820, &mut [a, b]) == 0 && call(CLEAR_LINE, &mut [a, b, x, y, 17, 0]) != 0 }
 }
 pub(crate) unsafe fn face_guest([a, b]: Handle, [x, y]: Handle) {
     unsafe {
@@ -5291,7 +5386,7 @@ pub(crate) unsafe fn mood(who: Handle, me: Handle, friend: Option<Handle>) -> Ve
         // Only when something goes on: it is asked of many.
         let busy = !out.is_empty();
         if busy && !unsafe { can_notice(who, friend) } {
-            out.push("do not see the friend".into());
+            out.push("mission entity or no clear line to friend".into());
         }
     }
     out
@@ -5394,11 +5489,13 @@ pub(crate) unsafe fn available([a, b]: Handle) {
 
 /// # Safety
 /// Two different live people during the script step.
-pub unsafe fn intimidate([a, b]: Handle, [x, y]: Handle) {
+pub unsafe fn intimidate([a, b]: Handle, [x, y]: Handle) -> bool {
     unsafe {
         if can_notice([a, b], [x, y]) && !surrendered([a, b]) {
             call(0x44C6CE0, &mut [a, b, x, y, 5, 0, 0, 0, 1, 0]);
+            return true;
         }
+        false
     }
 }
 
@@ -12024,6 +12121,51 @@ pub unsafe fn shed(car: *const u8, which: &crate::shed::Off, fall: bool) {
     }
 }
 
+/// The bones of the four side doors of a car.
+///
+/// # Safety
+/// `car` is a car of this frame. See `set_clock`.
+pub unsafe fn door_bones(car: *const u8) -> Vec<usize> {
+    type Of = unsafe extern "system" fn(u32) -> *const u8;
+    unsafe {
+        let _lock = ScriptLock::take();
+        let doors = game::<Of>(CAR_DOORS)(car.add(0x9C).cast::<u32>().read());
+        if doors.is_null() {
+            return Vec::new();
+        }
+        let many = doors.add(0x24).cast::<i32>().read().clamp(0, 32) as usize;
+        let first = doors.add(0x30).cast::<*const u8>().read();
+        if first.is_null() {
+            return Vec::new();
+        }
+        (0..many)
+            .map(|i| first.add(i * 0xC0))
+            .filter(|door| door.add(0x60).cast::<u32>().read() < 4)
+            .filter_map(|door| {
+                let about = door.add(8).cast::<*const u8>().read();
+                (!about.is_null()).then(|| about.add(0x30).cast::<i32>().read())
+            })
+            .filter_map(|bone| usize::try_from(bone).ok())
+            .collect()
+    }
+}
+
+/// Swings the door of a seat open or shut, `at_once` without being seen to.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn swing_door([a, b]: Handle, seat: i8, open: bool, at_once: bool) {
+    let Ok(door) = u64::try_from(i64::from(seat) + 1) else {
+        return;
+    };
+    unsafe {
+        match open {
+            true => call(DOOR_SWING, &mut [a, b, door, 0, at_once.into()]),
+            false => call(DOOR_CLOSE, &mut [a, b, door, at_once.into()]),
+        };
+    }
+}
+
 /// The doors of a car, by the number scripts have for them, that belong to one
 /// of these groups.
 unsafe fn doors_of(car: *const u8, which: &crate::shed::Off) -> Vec<u32> {
@@ -13508,4 +13650,118 @@ unsafe fn ask_owned(number: i32, change: Change, what: u32, why: u32) -> bool {
     };
     std::hint::black_box((&kind, &request));
     sent as u32 != 0
+}
+
+// Read-only probes. Resolve both handles in this script step. Never store a
+// perception entry, entity pointer or component across frames.
+pub(crate) unsafe fn sense_observer(who: Handle) -> Option<String> {
+    let [a, b] = who;
+    unsafe {
+        let p = person(who);
+        if p.is_null() || dead(p) || !minded(who) {
+            return None;
+        }
+        Some(format!(
+            "mission={} blocked={} group={:x} armed={}",
+            call(OF_MISSION, &mut [a, b]) as u8,
+            call(EVENTS_BLOCKED, &mut [a, b]) as u8,
+            group(who),
+            call(ARMED, &mut [a, b, 4]) as u8
+        ))
+    }
+}
+
+pub(crate) unsafe fn sense_actor(who: Handle) -> String {
+    let [a, b] = who;
+    let Some(base) = (unsafe { sense_observer(who) }) else {
+        return "unavailable".into();
+    };
+    let mut flags = Vec::new();
+    for (at, label) in [
+        (RUNNING_NOW, "running"),
+        (SPRINTING_NOW, "sprinting"),
+        (DUCKING_NOW, "ducking"),
+        (SHOOTS, "shooting"),
+        (IN_FIST_FIGHT, "melee"),
+        (GRAPPLES, "grappling"),
+        (GRAPPLED, "grabbed"),
+        (CARRIES, "carrying"),
+        (JACKING, "jacking"),
+        (JACKED, "being-jacked"),
+        (SPEAKS, "speaking"),
+    ] {
+        if unsafe { call(at, &mut [a, b, 0, 0]) } as u8 != 0 {
+            flags.push(label);
+        }
+    }
+    format!("{base} actions=[{}]", flags.join(","))
+}
+
+pub(crate) unsafe fn sense_pair(who: Handle, target: Handle) -> String {
+    let [a, b] = who;
+    let [x, y] = target;
+    unsafe {
+        let observer = person(who);
+        let other = person(target);
+        if observer.is_null() || other.is_null() || observer == other || dead(other) {
+            return "unavailable".into();
+        }
+        // These are the two lookups used by both script queries. Hearing
+        // returns zero even if there is no record, so check that separately.
+        let Some(id) = number(observer) else {
+            return "observer-gone".into();
+        };
+        let mut record = "no-manager";
+        let ok = {
+            let _lock = ScriptLock::take();
+            hook_catch::guarded(SENSE_ENTRY, || {
+                let manager = game::<unsafe extern "system" fn(u32) -> usize>(SENSES_OF)(id);
+                if manager != 0 {
+                    let entry = game::<unsafe extern "system" fn(usize, *const u8) -> usize>(
+                        SENSE_ENTRY,
+                    )(manager, other);
+                    record = if entry == 0 { "absent" } else { "present" };
+                }
+            })
+        };
+        if !ok {
+            return "record=probe-failed".into();
+        }
+        let query = |at, args: &mut [u64]| {
+            let answer = call(at, args) as u8;
+            if hook_catch::given_up(at) {
+                255
+            } else {
+                answer
+            }
+        };
+        let pair = |at| query(at, &mut [a, b, x, y, 0, 0]);
+        let sight = match pair(SEE_CACHED) {
+            0 => "no",
+            1 => "yes",
+            2 => "unknown",
+            _ => "error",
+        };
+        let hear = match (record, pair(HEAR_TARGET)) {
+            (_, 1) => "yes",
+            ("present", 0) => "no",
+            (_, 0) => "unknown",
+            _ => "error",
+        };
+        let los = query(CLEAR_LINE, &mut [a, b, x, y, 17, 0]);
+        let m = matrix(observer);
+        let t = matrix(other);
+        let origin = car::place_of(&m);
+        let dest = car::place_of(&t);
+        let delta = [dest[0] - origin[0], dest[1] - origin[1]];
+        let dot = (delta[0] * m[1][0] + delta[1] * m[1][1]) / delta[0].hypot(delta[1]).max(0.01);
+        let distance = apart(origin, dest);
+        format!(
+            "record={record} see={sight} hear={hear} los={los} touch={} fight={} threat_reply={} greeting={} dist={distance:.1} facing={dot:.1}",
+            pair(TOUCH),
+            pair(IN_COMBAT),
+            pair(ANSWERS_THREAT),
+            pair(ANSWERS_GREETING)
+        )
+    }
 }

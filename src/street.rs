@@ -1354,6 +1354,16 @@ impl Street {
                 && let Some(link) = crate::LINK.get()
             {
                 copy.called = Some(Instant::now());
+                let reason = if aim == copy.person {
+                    "aim"
+                } else if foe == copy.person {
+                    "fight"
+                } else if focus == copy.person {
+                    "focus"
+                } else {
+                    "proximity-or-contact"
+                };
+                crate::notice::event(copy.id, "request", reason);
                 link.tell(&crate::fight::Event::Contact(copy.id, 0));
             }
             if copy.available && !available {
@@ -1703,30 +1713,52 @@ impl Street {
         asked: bool,
         [me, friend]: [*const u8; 2],
     ) -> bool {
+        let denied = |reason: &str| {
+            if asked {
+                crate::notice::event(id, "kept", reason);
+            }
+            false
+        };
         if self.is_lent(id) {
+            if asked {
+                crate::notice::event(id, "already-lent", "request");
+            }
             return true;
         }
         self.back.retain(|_, until| *until > Instant::now());
         self.refused_people.retain(|_, r| r.0.elapsed() < STAYS);
         let known = self.refused_people.contains_key(&id);
-        if self.lent.len() >= MOST_LENT || self.back.contains_key(&id) || known && !asked {
+        if self.lent.len() >= MOST_LENT {
+            return denied("capacity");
+        }
+        if self.back.contains_key(&id) {
+            return denied("recent-return");
+        }
+        if known && !asked {
             return false;
         }
         unsafe {
             let person = hook::by_number(id);
-            if person.is_null()
-                || [me, friend].contains(&person)
-                || hook::is_player(id)
-                || hook::dead(person)
-                || !hook::vehicle_of(part_number(person)).is_null()
-                || person == hook::focused_person()
+            if person.is_null() {
+                return denied("missing");
+            }
+            if [me, friend].contains(&person) || hook::is_player(id) {
+                return denied("player");
+            }
+            if hook::dead(person) {
+                return denied("dead");
+            }
+            if !hook::vehicle_of(part_number(person)).is_null() {
+                return denied("in-car");
+            }
+            if person == hook::focused_person()
                 || person == hook::aimed_person()
                 || !me.is_null() && person == hook::fist_target(hook::handle(me))
             {
-                return false;
+                return denied("host-target");
             }
             let Some(handle) = hook::spare_handle(person) else {
-                return false;
+                return denied("no-handle");
             };
             let how = hook::manner(handle);
             // A fight belongs into the game of the one they fight.
@@ -1762,7 +1794,7 @@ impl Street {
                 }
                 // Looked at again after a while, or when asked for.
                 self.refused_people.insert(id, (Instant::now(), why));
-                return false;
+                return denied(why);
             }
             let health = hook::health(person);
             hook::mirror_body(handle);
@@ -1777,6 +1809,7 @@ impl Street {
                 id, how.group, health, about, arms,
             ));
             let by = if asked { "asked for" } else { "close" };
+            crate::notice::event(id, "lend-sent", by);
             let with = match arms {
                 (0, _) => "no weapon".to_owned(),
                 (weapon, false) => format!("weapon {weapon:x}"),
@@ -1808,6 +1841,7 @@ impl Street {
         let Some(loan) = self.lent.remove(&id) else {
             return;
         };
+        crate::notice::event(id, "return", "host-resumes");
         let not_there = health == Some(u8::MAX) && loan.put.is_none();
         let stays = if not_there { STAYS_ON } else { STAYS };
         self.back.insert(id, Instant::now() + stays);

@@ -5,7 +5,85 @@
 use crate::garage::Someone;
 use crate::hook::{self, Handle};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+/// Existing contact and handoff decisions, on the script thread only.
+/// Keep repeated requests from flooding either player's log.
+pub(crate) fn event(id: u32, kind: &str, reason: &str) {
+    thread_local! {
+        static BUDGET:std::cell::Cell<Option<(Instant,u32,u32)>>=const {std::cell::Cell::new(None)};
+    }
+    let now = Instant::now();
+    let (mut start, mut lines, skipped) = BUDGET.get().unwrap_or((now, 0, 0));
+    if now - start >= Duration::from_secs(1) {
+        (start, lines) = (now, 0);
+    }
+    if lines >= 12 {
+        BUDGET.set(Some((start, lines, skipped.saturating_add(1))));
+        return;
+    }
+    BUDGET.set(Some((start, lines + 1, 0)));
+    let time = crate::LINK.get().map_or(0, |link| link.time());
+    let role = if crate::HOST.load(Ordering::Relaxed) {
+        "host"
+    } else {
+        "guest"
+    };
+    crate::say(&format!(
+        "sense event t={time} pc={role} npc={id:x} kind={kind} reason={reason} skipped={skipped}"
+    ));
+}
+
+// Local observed, out of range, queued, received, receive overflow,
+// replay attempted, missing body, frame cap. Only player shots.
+static SHOTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static WEAPONS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+fn count(i: usize) {
+    SHOTS[i].fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn local_shot(weapon: u32, near: bool) {
+    WEAPONS[0].store(weapon, Ordering::Relaxed);
+    count(0);
+    if !near {
+        count(1);
+    }
+}
+pub(crate) fn shot_queue(accepted: bool, outgoing: bool) {
+    if outgoing {
+        if accepted {
+            count(2);
+        }
+    } else {
+        count(if accepted { 3 } else { 4 });
+    }
+}
+pub(crate) fn incoming_shot(weapon: u32, replay: Option<bool>) {
+    WEAPONS[1].store(weapon, Ordering::Relaxed);
+    count(match replay {
+        Some(true) => 5,
+        Some(false) => 6,
+        None => 7,
+    });
+}
+
+#[derive(Default)]
+struct Sample {
+    last: Option<(String, Instant)>,
+}
+impl Sample {
+    fn changed(&mut self, value: String, now: Instant) -> bool {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(old, t)| old == &value && now - *t < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.last = Some((value, now));
+        true
+    }
+}
 
 const LOOK: Duration = Duration::from_millis(250);
 const NEAR: f32 = 20.0;
@@ -22,6 +100,7 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 struct Known {
+    senses: Sample,
     said: String,
     seen: Option<Instant>,
     /// What they did at the last look.
@@ -35,6 +114,10 @@ struct Known {
 
 #[derive(Default)]
 pub struct Notices {
+    actors: Sample,
+    last_counts: Option<([u32; 8], Instant)>,
+    cycle: usize,
+    connected: bool,
     looked: Option<Instant>,
     known: HashMap<u32, Known>,
     /// What was held down at the last look.
@@ -47,6 +130,13 @@ pub struct Friend {
     pub place: [f32; 3],
     /// Whom they aim at, by the host's number.
     pub aim: Option<u32>,
+    pub seats: [Option<crate::car::Seat>; 2],
+    pub story: bool,
+    pub film: bool,
+    pub busy: bool,
+    pub entry: bool,
+    pub own: bool,
+    pub alive: bool,
 }
 
 impl Notices {
@@ -66,6 +156,20 @@ impl Notices {
         let here = place(me.person);
         let body = friend.as_ref().and_then(|f| f.body);
         let body_at = body.map_or(std::ptr::null(), |b| unsafe { hook::person(b) });
+        let body = body.filter(|_| !body_at.is_null() && body_at != me.person);
+        let role = if host { "host" } else { "guest" };
+        let clock = crate::LINK.get().map_or(0, |link| link.time());
+        let connected = friend.is_some();
+        if self.connected != connected {
+            self.connected = connected;
+            self.actors = Sample::default();
+            self.last_counts = None;
+            self.known.clear();
+            crate::say(&format!(
+                "sense session t={clock} pc={role} connected={connected}"
+            ));
+        }
+        let sample = connected && !hook::waits_for_loading();
         let (aimed, focused) = unsafe { (hook::aimed_person(), hook::focused_person()) };
         // Whose they are and the number both games know them by.
         let mut whose: HashMap<*const u8, (u32, &str)> = HashMap::new();
@@ -94,6 +198,82 @@ impl Notices {
             .collect();
         near.sort_by(|a, b| a.2.0.min(a.2.1).total_cmp(&b.2.0.min(b.2.1)));
         let mut lines = 0;
+        let mut probes = 0;
+        let mut priority = Vec::with_capacity(4);
+        if let Some(f) = friend.as_ref().filter(|_| sample) {
+            let local_aim = near
+                .iter()
+                .find(|p| p.1 == aimed)
+                .map(|p| whose.get(&p.1).map_or(p.0, |v| v.0));
+            let focus = near
+                .iter()
+                .find(|p| p.1 == focused)
+                .map(|p| whose.get(&p.1).map_or(p.0, |v| v.0));
+            let peer = body.map_or(0, |_| unsafe { hook::number(body_at) }.unwrap_or(0));
+            let second = peer != 0 && hook::hook_player::second() == body_at as usize;
+            let state = format!(
+                "local={:x} peer={peer:x} second={second} separate={} mission={} film={} switch={} entry={} alive={} seats={:x?} aim={:x?}/{:x?} focus={focus:x?}",
+                me.id, f.own, f.story, f.film, f.busy, f.entry, f.alive, f.seats, local_aim, f.aim
+            );
+            let local = unsafe { hook::sense_actor(me.handle) };
+            let remote = body.map_or_else(|| "missing".into(), |w| unsafe { hook::sense_actor(w) });
+            if self
+                .actors
+                .changed(format!("{state} {local} {remote}"), now)
+            {
+                let offset = body.map(|_| crate::skeleton::apart(place(body_at), f.place));
+                crate::say(&format!(
+                    "sense actors t={clock} pc={role} {state} peer_error_m={offset:.1?} local({local}) peer({remote})"
+                ));
+            }
+            let shots = std::array::from_fn(|i| SHOTS[i].load(Ordering::Relaxed));
+            if self
+                .last_counts
+                .is_none_or(|(old, at)| old != shots || now - at >= Duration::from_secs(2))
+            {
+                self.last_counts = Some((shots, now));
+                let [
+                    seen,
+                    far,
+                    queued,
+                    received,
+                    overflow,
+                    replayed,
+                    missing,
+                    cap,
+                ] = shots;
+                let [tried, allowed, requested] = hook::hook_player::watch_counts();
+                let [ours, theirs]: [u32; 2] =
+                    std::array::from_fn(|i| WEAPONS[i].load(Ordering::Relaxed));
+                crate::say(&format!(
+                    "sense totals t={clock} pc={role} nearby={} watch={tried}/{allowed}/{requested} local_shots={seen} far={far} queued={queued} peer_received={received} overflow={overflow} replay_calls={replayed} missing={missing} frame_cap={cap} last_weapon={ours:x}/{theirs:x}",
+                    near.len()
+                ));
+            }
+            // Keep aimed-at witnesses in the sample even on a crowded street.
+            near.sort_by_key(|(id, p, _)| {
+                let shared = whose.get(p).map_or(*id, |v| v.0);
+                if *p == aimed || f.aim == Some(shared) {
+                    0
+                } else if *p == focused {
+                    1
+                } else {
+                    2
+                }
+            });
+            let n = near.len().min(MOST);
+            for p in near.iter().take(2) {
+                priority.push(p.0);
+            }
+            if let Some(p) = near.iter().take(n).min_by(|a, b| a.2.1.total_cmp(&b.2.1)) {
+                priority.push(p.0);
+            }
+            if n > 2 {
+                priority.push(near[2 + self.cycle % (n - 2)].0);
+            }
+            self.cycle = self.cycle.wrapping_add(1);
+        }
+        let started = Instant::now();
         for (number, at, (to_us, to_them)) in near.into_iter().take(MOST) {
             let (id, whose) = match (whose.get(&at), host) {
                 (Some((id, whose)), _) => (*id, *whose),
@@ -116,7 +296,8 @@ impl Notices {
             }
             let theirs_aim = friend.as_ref().is_some_and(|f| f.aim == Some(id));
             let watched = at == aimed || at == focused || theirs_aim;
-            let mood = match unsafe { hook::spare_handle(at) } {
+            let observer = unsafe { hook::spare_handle(at) };
+            let mood = match observer {
                 Some(who) => unsafe { hook::mood(who, me.handle, body) },
                 None => vec!["no handle".into()],
             };
@@ -178,6 +359,46 @@ impl Notices {
             } else {
                 what.join(", ")
             };
+            if priority.contains(&number)
+                && (probes == 0 || started.elapsed() < Duration::from_millis(3))
+            {
+                probes += 1;
+                let flags = format!(
+                    "npc={id:x} instance={number:x} model={model:x} owner={whose:?} ai_here={lives_here}"
+                );
+                let (base, local, remote) = match observer {
+                    Some(who) if lives_here => match unsafe { hook::sense_observer(who) } {
+                        Some(obs) => (
+                            obs,
+                            unsafe { hook::sense_pair(who, me.handle) },
+                            body.map_or_else(
+                                || "missing".into(),
+                                |b| unsafe { hook::sense_pair(who, b) },
+                            ),
+                        ),
+                        None => ("dead-or-no-mind".into(), String::new(), String::new()),
+                    },
+                    _ => (
+                        (if lives_here { "no-handle" } else { "mirrored" }).into(),
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+                // Changing distances alone must not produce four log lines a second.
+                let signal = |v: &str| v.split(" dist=").next().unwrap_or_default().to_owned();
+                if known.senses.changed(
+                    format!(
+                        "{flags} {base} {} {} {what}",
+                        signal(&local),
+                        signal(&remote)
+                    ),
+                    now,
+                ) {
+                    crate::say(&format!(
+                        "sense witness t={clock} pc={role} {flags} {base} local({local}) peer({remote}) reaction=[{what}]"
+                    ));
+                }
+            }
             let before = match known.said.as_str() {
                 "" => "calm",
                 said => said,

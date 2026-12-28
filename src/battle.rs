@@ -119,6 +119,16 @@ const REELS: Duration = Duration::from_millis(700);
 /// How long after a punch somebody who comes over still feels it.
 const PUNCH_LASTS: Duration = Duration::from_millis(1500);
 
+/// Whose side the friend's body is on in the host's game.
+struct Side {
+    id: u32,
+    handle: Handle,
+    /// What the game gave it: the player's allies.
+    own: u32,
+    ours: u32,
+    ally: bool,
+}
+
 #[derive(Default)]
 pub struct Battle {
     contact: Option<(u32, Instant)>,
@@ -129,7 +139,7 @@ pub struct Battle {
     /// Whom of those we have we punched, and when: they hit back.
     riled: HashMap<u32, Instant>,
     /// The friend's body, and whose side it was on.
-    side: Option<(u32, Handle, u32)>,
+    side: Option<Side>,
     causes: Causes,
     dents: Dents,
     dented: Dented,
@@ -137,6 +147,8 @@ pub struct Battle {
     looked: HashMap<u32, Instant>,
     /// Whose health was set, to what and when.
     health: Option<(u32, u8, Instant)>,
+    /// The guest's side: when their body was last brought back to life.
+    raised: Option<Instant>,
     /// What the host's story wants of us.
     obey: Obey,
     /// The friend's body: when it was looked at, whether it burnt then, and
@@ -311,6 +323,26 @@ impl Battle {
             {
                 self.mirror(body, their, health);
             }
+            // Their body died in the guest's game, they did not: a dead one
+            // takes no seat and hangs beside the car.
+            if let Some((body, _)) = scene.body
+                && !scene.host
+                && health != 0
+                && !their.is_null()
+                && hook::dead(their)
+                && self.raised.is_none_or(|t| now - t >= HEALTH)
+            {
+                self.raised = Some(now);
+                hook::set_health(their, body.handle, 255);
+                hook::mirror_body(body.handle);
+                if hook::vehicle_of(body.id).is_null() {
+                    hook::stand_still(body.handle);
+                }
+                crate::say(&format!(
+                    "body: the friend's was dead here, they are not ({health}): raised, dead now: {}",
+                    hook::dead(their)
+                ));
+            }
             if scene.host {
                 self.take_sides(scene.me.filter(|_| !me.is_null()), body);
             }
@@ -423,29 +455,64 @@ impl Battle {
     }
 
     /// In the host's game everybody likes or hates the friend's body as they do
-    /// our own player; it gets its own side back afterwards.
+    /// our own player; it gets its own side back afterwards. And while they
+    /// drive and we are close: that side is the one of the player's allies.
+    /// With a driver of any other side our player goes for the wheel, and gets
+    /// out again after some seconds on another seat.
     unsafe fn take_sides(&mut self, me: Option<Someone>, body: Option<Someone>) {
-        if self.side.map(|s| s.0) == body.map(|b| b.id) {
-            return;
+        const NEAR: f32 = 12.0;
+        const FAR: f32 = 16.0;
+        if self.side.as_ref().map(|s| s.id) != body.map(|b| b.id) {
+            if let Some(side) = self.side.take()
+                && !unsafe { hook::person(side.handle) }.is_null()
+            {
+                unsafe { hook::set_group(side.handle, side.own) };
+            }
+            let (Some(me), Some(body)) = (me, body) else {
+                return;
+            };
+            unsafe {
+                if hook::person(body.handle).is_null() {
+                    return;
+                }
+                let (ours, own) = (hook::group(me.handle), hook::group(body.handle));
+                if ours == 0 {
+                    return;
+                }
+                hook::set_group(body.handle, ours);
+                self.side = Some(Side {
+                    id: body.id,
+                    handle: body.handle,
+                    own,
+                    ours,
+                    ally: false,
+                });
+                crate::say(&format!(
+                    "street: the friend's body is with {ours:x}, was {own:x}"
+                ));
+            }
         }
-        if let Some((_, before, side)) = self.side.take()
-            && !unsafe { hook::person(before) }.is_null()
-        {
-            unsafe { hook::set_group(before, side) };
-        }
-        let (Some(me), Some(body)) = (me, body) else {
+        let (Some(side), Some(me), Some(body)) = (&mut self.side, me, body) else {
             return;
         };
         unsafe {
             if hook::person(body.handle).is_null() {
                 return;
             }
-            let (ours, its) = (hook::group(me.handle), hook::group(body.handle));
-            if ours != 0 {
-                hook::set_group(body.handle, ours);
-                self.side = Some((body.id, body.handle, its));
+            let car = hook::vehicle_of(body.id);
+            let drives =
+                !car.is_null() && hook::seat_of(body.person) == i32::from(crate::car::WHEEL);
+            let ally = drives && {
+                let place = |at| place_of(&hook::matrix(at));
+                let most = if side.ally { FAR } else { NEAR };
+                hook::vehicle_of(me.id) == car || apart(place(me.person), place(car)) < most
+            };
+            if ally != side.ally {
+                side.ally = ally;
+                let to = if ally { side.own } else { side.ours };
+                hook::set_group(side.handle, to);
                 crate::say(&format!(
-                    "street: the friend's body is with {ours:x}, was {its:x}"
+                    "ride: the friend's body is with {to:x} now, our ally at the wheel: {ally}"
                 ));
             }
         }
@@ -900,6 +967,9 @@ impl Battle {
             let one = scene.ours_now.iter().find(|p| p.0 as usize == who);
             one.map(|p| p.1)
         };
+        for shot in shots.iter().filter(|s| us(s.shooter)) {
+            crate::notice::local_shot(shot.weapon, apart(shot.from, friend) < SHOTS);
+        }
         shots.retain(|s| {
             // What the guest's game makes of its copies is not real.
             (scene.host || us(s.shooter) || lent(s.shooter).is_some())
@@ -1298,12 +1368,19 @@ impl Battle {
             let ours = scene.cars.iter().find(|c| Some(c.0) == scene.ours);
             unsafe { self.obey.step(me, &cars, ours.map(|c| c.1)) };
         }
-        for shot in link.shots().into_iter().take(AT_ONCE) {
+        let incoming = link.shots();
+        for shot in incoming.iter().skip(AT_ONCE).filter(|s| s.shooter == MINE) {
+            crate::notice::incoming_shot(shot.weapon, None);
+        }
+        for shot in incoming.into_iter().take(AT_ONCE) {
             let shooter = if shot.shooter == MINE {
                 body.filter(|_| !their.is_null()).map(|b| b.handle)
             } else {
                 copy(shot.shooter).map(|c| unsafe { hook::handle(c) })
             };
+            if shot.shooter == MINE {
+                crate::notice::incoming_shot(shot.weapon, Some(shooter.is_some()));
+            }
             if let Some(shooter) = shooter {
                 self.counts.shots[IN] += 1;
                 unsafe { hook::fire(shooter, &shot) };
@@ -1576,7 +1653,22 @@ impl Battle {
                 continue;
             };
             let mend = self.dents.look(id, told, now, ours);
-            if let Some(to) = mend.set {
+            if let Some(mut to) = mend.set {
+                // The game says that a car burns when only its engine or tank
+                // does. All we can light is the whole car.
+                let [_, engine, tank] = to.parts;
+                if to.burning && !now.burning && !to.wrecked {
+                    to.burning = engine != 0 && tank != 0;
+                    let how = if to.burning {
+                        "lit here"
+                    } else {
+                        "only a part of it, not lit here"
+                    };
+                    crate::say(&format!(
+                        "fire: car {id:x} burns in the friend's game, engine {engine}, \
+                         tank {tank}: {how}"
+                    ));
+                }
                 unsafe { hook::set_car_hurt(handle, &now, &to) };
             }
             if let Some(loss) = mend.tell {

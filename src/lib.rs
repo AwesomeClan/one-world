@@ -268,6 +268,10 @@ struct State {
     /// The same for the friend's.
     theirs: usize,
     their_parts: Option<Source>,
+    /// The side doors of that car, while it is slow, and which move here.
+    door_bones: Vec<usize>,
+    doors: skeleton::Doors,
+    doors_kept: usize,
     clothes: Clothes,
     target: Option<Target>,
     posed: Option<Posed>,
@@ -473,6 +477,29 @@ unsafe fn look(drawable: *const u8) {
         let parts = st.their_parts.as_ref().filter(|_| on && theirs);
         if unsafe { pose_as(&skel, at as usize, &mut st.car_posed, parts) } == Some(true) {
             st.counts.car_posed += 1;
+            // A door somebody opens here is not open in the friend's game yet.
+            if theirs
+                && !st.door_bones.is_empty()
+                && let Some(posed) = &mut st.car_posed
+            {
+                let (slots, layout) = unsafe { (skel.slots(), skel.layout()) };
+                let kept = st.doors.keep(
+                    &st.door_bones,
+                    &posed.own,
+                    &mut posed.written,
+                    &slots,
+                    &layout.parents,
+                    Instant::now(),
+                );
+                if kept > 0 {
+                    unsafe { skel.write(&posed.written) };
+                }
+                if std::mem::replace(&mut st.doors_kept, kept) != kept {
+                    say(&format!(
+                        "door: {kept} of the friend's car shown as they move here"
+                    ));
+                }
+            }
             unsafe { st.wheels.extend(wheels_of(entity, st.car_posed.as_ref())) };
         }
         return;
@@ -1871,6 +1898,11 @@ unsafe fn next_steps() -> Vec<Step> {
         st.glide.step(car.id, car.place, here, now);
     }
     st.their_parts = friend.as_ref().and_then(|f| f.parts.clone());
+    st.door_bones = match st.theirs {
+        0 => Vec::new(),
+        car if cars.slow => unsafe { hook::door_bones(car as *const u8) },
+        _ => Vec::new(),
+    };
     let slips = friend.as_ref().map(|f| f.slips.clone());
     hook::show_slips(st.theirs, slips.unwrap_or_default());
     let theirs = friend
@@ -1888,7 +1920,7 @@ unsafe fn next_steps() -> Vec<Step> {
         });
         let (lean, health, burning) = me.map_or((None, 255, false), |m| unsafe {
             let lean = car::lean_of(&hook::matrix(m.person));
-            let lean = lean.filter(|_| st.seat.is_none());
+            let lean = lean.filter(|_| st.seat.is_none() || cars.climbs);
             (lean, hook::health(m.person), hook::burning(m.handle))
         });
         if let Some(m) = me.filter(|_| health != 0) {
@@ -1906,7 +1938,7 @@ unsafe fn next_steps() -> Vec<Step> {
             car: st.car,
             trailer: cars.trailer,
             aim: cars.aim,
-            seat: st.seat,
+            seat: st.seat.filter(|_| !cars.climbs),
             character: st.played,
             clock: st.clock,
             body,
@@ -1973,9 +2005,16 @@ unsafe fn next_steps() -> Vec<Step> {
     }
     if let Some(m) = me {
         let them = friend.as_ref().map(|f| notice::Friend {
-            body: st.target.as_ref().map(|t| t.handle),
+            body: body.map(|b| b.handle),
             place: f.place,
             aim: f.aim,
+            seats: [cars.seat, f.seat],
+            story,
+            film: film || black || dark,
+            busy,
+            entry: cars.street_entry,
+            own: st.apart,
+            alive: f.health != 0,
         });
         unsafe { st.notices.step(host, m, them) };
     }

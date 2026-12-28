@@ -58,6 +58,29 @@ const RESTS: Duration = Duration::from_secs(3);
 /// How often the friend's body is asked to get in.
 const TRIES: u8 = 3;
 const DRIVES_OFF: f32 = 6.0;
+/// The key for getting in counts for the friend's car from this close.
+const REACH: f32 = 6.0;
+const LEVEL: f32 = 4.0;
+/// So long the game has to start by itself after the key.
+const OWN_WAY: Duration = Duration::from_millis(350);
+/// The key for getting out can be this old: the car has to stop first.
+const KEY_LASTS: Duration = Duration::from_secs(10);
+/// Metres off our place on the seat: climbing out from the first on, and
+/// sitting again within the second.
+const OFF_SEAT: f32 = 0.2;
+const ON_SEAT: f32 = 0.1;
+/// Our place on the seat is where we stay for so long, by so little.
+const RESTED: Duration = Duration::from_millis(300);
+const STEADY: f32 = 0.04;
+/// The friend's body goes back to its seat no sooner than this after the last
+/// time.
+const BACK: Duration = Duration::from_secs(1);
+/// The door of somebody who got out stays open so long.
+const SWINGS: Duration = Duration::from_millis(1500);
+/// So long off it is no slip.
+const SURELY: Duration = Duration::from_millis(100);
+/// Another way to sit, not the way out.
+const ANEW: Duration = Duration::from_secs(2);
 /// The game did not begin: it is asked once more.
 const ONCE_MORE: Duration = Duration::from_millis(600);
 /// In place of a seat: they do not get in after all.
@@ -342,6 +365,8 @@ pub enum Work {
     Drag(Handle, Handle, i8),
     /// Stops trying to.
     LetBe(Handle),
+    /// The door of a seat: open or shut, and whether at once.
+    Door(Handle, i8, bool, bool),
     /// As damaged as it was.
     Hurt(Handle, Hurt),
     Delete(Handle),
@@ -366,6 +391,7 @@ impl Work {
                 Work::Enter(who, car, seat) => hook::get_in(who, car, seat, seat == WHEEL),
                 Work::Drag(who, car, seat) => hook::get_in(who, car, seat, true),
                 Work::LetBe(who) => hook::let_be(who),
+                Work::Door(car, seat, open, at_once) => hook::swing_door(car, seat, open, at_once),
                 Work::Hurt(car, to) => {
                     if let Some(now) = hook::car_hurt(car) {
                         hook::set_car_hurt(car, &now, &to);
@@ -385,6 +411,71 @@ pub struct Someone {
     pub handle: Handle,
 }
 
+/// We sit in the car the friend drives.
+struct Rode {
+    id: u32,
+    seat: i8,
+    since: Instant,
+    /// When the key was pressed last while we sat.
+    key: Option<Instant>,
+    /// Where we are in the car, and since when.
+    at: Option<([f32; 3], Instant)>,
+    /// Where we sit in it.
+    rest: Option<[f32; 3]>,
+    climbs: bool,
+    /// Off that place since.
+    off: Option<Instant>,
+}
+
+/// Our place as the car sees it.
+///
+/// # Safety
+/// Both are of this frame.
+unsafe fn inside_of(car: *const u8, who: *const u8) -> [f32; 3] {
+    let (us, car) = unsafe { (hook::matrix(who), hook::matrix(car)) };
+    let (us, from) = (place_of(&us), place_of(&car));
+    [0, 1, 2].map(|i| (0..3).map(|k| (us[k] - from[k]) * car[i][k]).sum())
+}
+
+impl Rode {
+    fn new(id: u32, seat: i8, now: Instant) -> Self {
+        Self {
+            id,
+            seat,
+            since: now,
+            key: None,
+            at: None,
+            rest: None,
+            climbs: false,
+            off: None,
+        }
+    }
+
+    /// `at`: our place as the car sees it. The game leaves us on the seat until
+    /// we stand beside the car. Says how far off it we are when that changed.
+    fn moves(&mut self, at: [f32; 3], slow: bool, now: Instant) -> Option<f32> {
+        let off = |b: [f32; 3]| apart(at, b).hypot(at[2] - b[2]);
+        let known = self.at.filter(|a| off(a.0) <= STEADY);
+        let (from, since) = *self.at.insert(known.unwrap_or((at, now)));
+        let stays = if self.rest.is_some() { ANEW } else { RESTED };
+        if now - since >= stays {
+            self.rest = Some(from);
+        }
+        let far = off(self.rest?);
+        let climbs = if self.climbs {
+            self.off = None;
+            far > ON_SEAT
+        } else if slow && far > OFF_SEAT {
+            // Our place and the car's can be of different frames for one.
+            now - *self.off.get_or_insert(now) >= SURELY
+        } else {
+            self.off = None;
+            false
+        };
+        (std::mem::replace(&mut self.climbs, climbs) != climbs).then_some(far)
+    }
+}
+
 #[derive(Default)]
 pub struct Garage {
     list: Vec<Known>,
@@ -398,6 +489,12 @@ pub struct Garage {
     number: u32,
     looks: Looks,
     moved_seat: Option<Instant>,
+    /// Where the friend's body sits, and how often it left by itself.
+    keeps: Option<(Rode, u32)>,
+    /// The seat the friend had last, their car then, and a door of ours that
+    /// is to be shut.
+    had: Option<(Seat, Handle)>,
+    shuts: Option<(Handle, i8, Instant)>,
     /// Ride along with the friend, asked for by the player.
     pub ride: bool,
     threatened: Option<(u32, Instant)>,
@@ -428,6 +525,10 @@ pub struct Garage {
     pub robbed: Option<u32>,
     /// We are on the way into the friend's car.
     getting: Option<Getting>,
+    /// The key was pressed beside the car the friend drives.
+    tried: Option<(u32, Instant)>,
+    key_down: bool,
+    rode: Option<Rode>,
     /// The friend is on the way into ours, and what they said last about it.
     their_getting: Option<Getting>,
     pub heard: Option<(u32, i8)>,
@@ -443,6 +544,11 @@ pub struct Shared {
     pub trailer: Option<Car>,
     pub aim: Option<u32>,
     pub seat: Option<Seat>,
+    /// We climb out of the friend's car. With a seat their game would hold our
+    /// body on it all the way.
+    pub climbs: bool,
+    /// The friend's car hardly moves.
+    pub slow: bool,
     /// `car` in this game, and the one the friend moves; null for none.
     pub ours: usize,
     pub theirs: usize,
@@ -656,7 +762,22 @@ impl Garage {
                     && (!hook::mission_runs()
                         || hook::by_chance(target) && !hook::manner(hook::handle(target)).kept)
                 {
-                    hook::intimidate(hook::handle(target), source.handle);
+                    let sent = hook::intimidate(hook::handle(target), source.handle);
+                    crate::notice::event(
+                        id,
+                        "intimidate",
+                        if sent {
+                            "task-requested"
+                        } else {
+                            "mission-entity-los-or-surrender"
+                        },
+                    );
+                } else {
+                    crate::notice::event(
+                        id,
+                        "intimidate",
+                        "target-distance-clerk-or-script-filter",
+                    );
                 }
             }
         }
@@ -880,6 +1001,7 @@ impl Garage {
         });
         let shown = friend.is_some_and(|f| near(f.place, sight));
         let pace = theirs.map_or(0.0, |c| self.pace.step(c.id, c.place, Instant::now()));
+        out.slow = pace < SLOW;
         self.entry
             .step(their_seat, body.filter(|_| shown).map(|b| b.id), now);
         if friend.is_none() {
@@ -906,6 +1028,31 @@ impl Garage {
         if dragged {
             (out.led, out.seated) = (true, true);
         }
+        // They got out: their game tells nothing more of the car's door.
+        let had = their_seat.zip(wanted.map(|w| w.1));
+        if their_seat.is_none()
+            && let Some((seat, car)) = self.had.take()
+            && friend.is_some_and(|f| near(f.place, sight))
+            && pace < SLOW
+            && let Some(vehicle) = self.by_id(seat.0).map(|k| k.vehicle)
+            && here.is_some()
+            && !unsafe { hook::door_bones(vehicle) }.is_empty()
+        {
+            // From the wheel their game has shown it open already.
+            out.work
+                .push(Work::Door(car, seat.1, true, seat.1 == WHEEL));
+            out.news.push(format!(
+                "door: the friend got out of seat {} of {:x}, opened here",
+                seat.1, seat.0
+            ));
+            self.shuts = Some((car, seat.1, now + SWINGS));
+        }
+        if had.is_some() {
+            self.had = had;
+        }
+        if let Some((car, seat, _)) = self.shuts.take_if(|s| now >= s.2) {
+            out.work.push(Work::Door(car, seat, false, false));
+        }
         let replaying = self
             .their_getting
             .as_ref()
@@ -923,6 +1070,27 @@ impl Garage {
                     if sits == Some((vehicle, seat)) {
                         // From here on it only goes back to where it was.
                         self.entry.put = true;
+                        // The game may have it climb out: they did not.
+                        let id = their_seat.map_or(0, |s| s.0);
+                        let known = self.keeps.take();
+                        let known = known.filter(|k| (k.0.id, k.0.seat) == (id, seat));
+                        let (mut rode, mut times) =
+                            known.unwrap_or_else(|| (Rode::new(id, seat, now), 0));
+                        let at = unsafe { inside_of(vehicle, body.person) };
+                        let far = rode.moves(at, pace < SLOW, now);
+                        if rode.climbs && self.moved_seat.is_none_or(|t| now - t >= BACK) {
+                            self.moved_seat = Some(now);
+                            times += 1;
+                            out.work.push(Work::GetOut(body.person));
+                            out.work.push(Work::Sit(body.handle, car, seat));
+                            out.work.push(Work::Door(car, seat, false, true));
+                            out.news.push(format!(
+                                "body: the friend's left seat {seat} of {id:x} by itself, {:.2} m \
+                                 off, they sit: put back, time {times}",
+                                far.unwrap_or(0.0)
+                            ));
+                        }
+                        self.keeps = Some((rode, times));
                     } else if !taken && !inside && !self.entry.put && !gone {
                         // We saw them on foot: their body gets in by itself or
                         // stays beside the car. Nobody is put out for it.
@@ -986,6 +1154,9 @@ impl Garage {
             && matches!((me, wanted), (Some(m), Some((v, _, WHEEL))) if unsafe { hook::entering(m.handle) } == v);
         if automatic {
             self.ride = true;
+        }
+        unsafe {
+            self.by_key(me, mine, wanted, friend, their_seat, pace, &mut out);
         }
         if wrong_wheel && let (Some(m), Some((_, car, _)), Some((id, _))) = (me, wanted, their_seat)
         {
@@ -1409,6 +1580,119 @@ impl Garage {
             Some(k) => Some((k.vehicle, k.handle)),
             None => unsafe { street.find(host, id) }.map(|(h, v)| (v, h)),
         }
+    }
+
+    /// The game does not always go for a car the friend's body drives, and then
+    /// nothing at all happened. So the key itself counts, and what became of it
+    /// is in the log. Whoever is out of the seat stays out: put back while the
+    /// game still walks them out, the game crashed.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn by_key(
+        &mut self,
+        me: Option<Someone>,
+        mine: Option<(*const u8, i8)>,
+        wanted: Option<(*const u8, Handle, i8)>,
+        friend: Option<&Player>,
+        their_seat: Option<Seat>,
+        pace: f32,
+        out: &mut Shared,
+    ) {
+        let now = Instant::now();
+        let drives = their_seat.filter(|s| s.1 == WHEEL).map(|s| s.0);
+        let (Some(me), Some(friend), Some(id)) = (me, friend, drives) else {
+            (self.tried, self.rode, self.key_down) = (None, None, false);
+            return;
+        };
+        let place = |at| place_of(&unsafe { hook::matrix(at) });
+        let here = place(me.person);
+        let there = wanted.map_or(friend.place, |w| place(w.0));
+        let away = apart(here, there);
+        let close = mine.is_none() && away <= REACH && (here[2] - there[2]).abs() <= LEVEL;
+        let looks = close || self.rode.is_some() || self.tried.is_some();
+        let down = looks && hook::enter_key() && crate::game_in_front() && !crate::talk_open();
+        // Also when it is up: else only the first press ever counts.
+        let press = !std::mem::replace(&mut self.key_down, down) && down;
+
+        let rides = out.seat.filter(|s| s.1 > WHEEL && s.0 == id);
+        if let Some((id, seat)) = rides {
+            self.tried = None;
+            let rode = self.rode.take().filter(|r| r.id == id);
+            let mut rode = rode.unwrap_or_else(|| {
+                out.news
+                    .push(format!("ride: we sit on seat {seat} of {id:x}"));
+                Rode::new(id, seat, now)
+            });
+            rode.seat = seat;
+            if let Some((car, _)) = mine {
+                let at = unsafe { inside_of(car, me.person) };
+                if let Some(far) = rode.moves(at, pace < SLOW, now) {
+                    out.news.push(format!(
+                        "ride: {far:.2} m off seat {seat} of {id:x}, the friend is told we climb \
+                         out: {}",
+                        rode.climbs
+                    ));
+                }
+                out.climbs = rode.climbs;
+            }
+            if press {
+                rode.key = Some(now);
+            }
+            self.rode = Some(rode);
+            return;
+        }
+        if let Some(rode) = self.rode.take()
+            && mine.is_none()
+            && rode.id == id
+        {
+            let wish = rode.key.is_some_and(|t| now - t < KEY_LASTS);
+            let dead = unsafe { hook::dead(me.person) };
+            out.news.push(format!(
+                "ride: out of seat {} of {id:x} after {:.1} s, key {wish}, dead {dead}, \
+                 {away:.1} m from it, {pace:.1} m/s",
+                rode.seat,
+                (now - rode.since).as_secs_f32()
+            ));
+        }
+
+        let busy = self.getting.is_some() || self.taking.is_some() || self.take || self.ride;
+        if busy || mine.is_some() {
+            if self.tried.take().is_some() {
+                out.news.push("ride: the game went for it itself".into());
+            }
+            return;
+        }
+        if press && close {
+            self.tried = Some((id, now));
+            out.news.push(format!(
+                "ride: key beside {id:x}, {away:.1} m, {pace:.1} m/s, the car is here: {}",
+                wanted.is_some()
+            ));
+        }
+        // Another car they mean, or one that is not here or goes, stays alone.
+        let Some((asked, since)) = self.tried else {
+            return;
+        };
+        if now - since < OWN_WAY {
+            return;
+        }
+        self.tried = None;
+        let target = unsafe { hook::entering(me.handle) };
+        let why = match wanted {
+            _ if asked != id => "the friend is in another car",
+            None => "the friend's car is not here",
+            Some((vehicle, ..)) if !target.is_null() && target != vehicle => {
+                "we go for another car"
+            }
+            Some(_) if pace >= SLOW => "it drives",
+            Some(_) if away > WALKS => "we are too far off",
+            Some(_) => {
+                self.ride = true;
+                out.news
+                    .push("ride: the game did not start, we ask for a seat".into());
+                return;
+            }
+        };
+        out.news.push(format!("ride: NOT DONE: {why}"));
     }
 
     /// We get into the friend's car.

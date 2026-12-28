@@ -44,6 +44,16 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.18. Both players should update. This diagnostic build still needs a two-PC play session.
+
+- Search both logs for `sense ` to compare what the same pedestrian sees and hears
+  from each player. Check `ai_here=true` on the PC controlling that pedestrian.
+  The logs also track ownership changes, player actions and shot delivery.
+  This helps investigate missed reactions. It does not fix NPC perception.
+- Since 0.17.13, passenger entry and exit, vehicle doors and fires, and the way
+  scripted characters appear on the guest's PC have also changed.
+- [Two-player test guide](download/Perception-guide.txt)
+
 New in 0.17.13. Both players should update. These changes still need a two-PC play session.
 
 - The guest requests the cutscene camera while the game accepts new cameras. Item and
@@ -405,7 +415,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.13`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.18`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

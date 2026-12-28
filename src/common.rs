@@ -618,6 +618,8 @@ struct Clerks {
     /// Whose copy of the friend's is not to be seen, since when, and whether the
     /// log has it.
     unseen: HashMap<u32, (Instant, bool)>,
+    /// Whose copy is not here at all, and since when.
+    missing: HashMap<u32, Instant>,
     /// The host's: who in a shop was scared by the friend's gun, and when.
     panicked: HashMap<u32, Instant>,
     left_out: Vec<u32>,
@@ -923,8 +925,18 @@ impl Clerks {
                 unsafe { self.follow(*name, one, handle, up) };
             }
             unsafe {
-                if theirs && !one.dead {
-                    self.look(*name, all.iter().find(|o| !o.ours && o.id == their.id), now);
+                let copy = all.iter().find(|o| !o.ours && o.id == their.id);
+                if theirs && !one.dead && self.empty(*name, copy.is_some(), now) {
+                    // Nobody would stand there. The copy may still come.
+                    if self.hidden.contains_key(name) {
+                        crate::say(&format!(
+                            "world: the friend's {name:08x} does not come here, ours is shown \
+                             until it does"
+                        ));
+                        self.back(*name);
+                    }
+                } else if theirs && !one.dead {
+                    self.look(*name, copy, now);
                     if self.hidden.get(name) != Some(&handle) {
                         crate::say(&format!(
                             "world: {name:08x} is the friend's now, ours is not shown"
@@ -974,6 +986,8 @@ impl Clerks {
         let alone = self.raised.extract_if(|name, _| !known(name));
         alone.for_each(|(_, handle)| unsafe { lower(handle) });
         self.unseen.retain(|name, _| self.hidden.contains_key(name));
+        self.missing
+            .retain(|name, _| theirs.iter().any(|t| t.name == *name));
         let gone: Vec<u32> = self.hidden.keys().copied().collect();
         for name in gone.iter().filter(|n| theirs.iter().all(|t| t.name != **n)) {
             unsafe { self.back(*name) };
@@ -1018,6 +1032,17 @@ impl Clerks {
             ));
             unsafe { lower(handle) };
         }
+    }
+
+    /// Whether the friend's is not here, for so long that ours is shown.
+    fn empty(&mut self, name: u32, there: bool, now: Instant) -> bool {
+        const LONG: Duration = Duration::from_secs(3);
+        if there {
+            self.missing.remove(&name);
+            return false;
+        }
+        let since = *self.missing.entry(name).or_insert(now);
+        !self.hidden.contains_key(&name) || now - since >= LONG
     }
 
     /// Ours is not shown, so the friend's has to be.

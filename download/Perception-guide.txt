@@ -1,0 +1,40 @@
+One World 0.17.18  /  NPC perception diagnostics
+This build adds logging. It does not change how NPCs are intended to react.
+Use the same build on both PCs. With the game closed, back up the installed
+one-world.dll outside mods, then replace that DLL. Keep your settings.
+
+A short comparison
+1. Connect outdoors. Find a calm pedestrian about five metres away. Keep
+   both players close together in front of them for five seconds.
+2. Take turns walking across their view, stepping behind a solid wall,
+   running past and speaking in game. Pause five seconds between actions.
+3. On fresh witnesses, try aiming without firing, then a single shot away
+   from the witness. Repeat with roles reversed. Aiming can change who
+   controls the NPC. Check nearby bystanders separately.
+4. Repeat in a busy interior if stable. Note any stalls and the action time.
+5. Before restarting, save mods/one-world.log from both PCs separately.
+   mods/one-world-friend.log is a second source when log sharing is active.
+   Search for "sense ". Keep unrelated information and connection details private.
+
+Reading the evidence
+t is host time in milliseconds when available. Zero means unsynchronised.
+On the host, local is the host and peer is the guest. On the guest these swap.
+actors shows character IDs, game states, actions and peer position error.
+witness compares both players for one NPC. Follow npc and owner over time.
+Use ai_here=true for perception. A mirrored copy cannot tell you what its AI saw.
+dist is metres. facing near 1 means in front, near -1 means behind.
+los=1 means a clear line. see=yes is cached sight. hear=yes is a positive
+hearing check. Neither alone proves the NPC recognized a specific action.
+unknown is inconclusive. A missing record can be transient. Error, 255 or
+probe-failed means the reading is unusable. Compare several samples.
+If sight works for local and the peer repeatedly has no record under the
+same conditions, save those lines with actors and event lines. If both
+register but reactions differ, check ownership, restrictions and reaction.
+event tracks requests and ownership decisions. skipped counts suppressed lines.
+totals are cumulative. Compare changes before and after one action.
+watch counts checks, eligible observers and requests. A request is not detection.
+Compare local_shots and queued on the sender with peer_received and replay_calls
+on the other PC. Check far, overflow, missing and frame_cap for dropped work.
+A replay call alone does not prove an NPC heard anything.
+Sampling rotates through up to four nearby witnesses per scan within 20 m.
+Unchanged readings repeat periodically. Brief actions may fall between samples.

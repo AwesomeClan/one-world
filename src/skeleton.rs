@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub const BONE: usize = 48;
 const FLOATS: usize = BONE / 4;
@@ -881,6 +882,75 @@ fn hung(size: &Bone, rest: Rest, above: Rest, new: &Bone) -> Bone {
         out[4 + i] = new[4 + i] + off[i];
     }
     out
+}
+
+/// How far a bone is turned against the one above it.
+fn turned(pose: &[Bone], slots: &[i16], parents: &[i16], bone: usize) -> Option<[f32; 4]> {
+    let at = |b: usize| pose.get(usize::try_from(*slots.get(b)?).ok()?);
+    let up = usize::try_from(*parents.get(bone)?).ok()?;
+    Some(times(back(rotation(at(up)?)), rotation(at(bone)?)))
+}
+
+/// Doors of a car that this game moves by itself right now.
+#[derive(Default)]
+pub struct Doors(Vec<(usize, [f32; 4], Option<Instant>)>);
+
+impl Doors {
+    /// A door that stood still so long is as the friend has it again.
+    const STAYS: Duration = Duration::from_millis(2500);
+
+    /// Puts the doors `bones`, and all that hangs on them, as `own` has them
+    /// into `shown` for as long as they move here. Says how many.
+    pub fn keep(
+        &mut self,
+        bones: &[usize],
+        own: &[Bone],
+        shown: &mut [Bone],
+        slots: &[i16],
+        parents: &[i16],
+        now: Instant,
+    ) -> usize {
+        self.0.retain(|d| bones.contains(&d.0));
+        let mut kept = vec![false; slots.len()];
+        let mut many = 0;
+        for &bone in bones {
+            let Some(turn) = turned(own, slots, parents, bone) else {
+                continue;
+            };
+            let Some(known) = self.0.iter_mut().find(|d| d.0 == bone) else {
+                self.0.push((bone, turn, None));
+                continue;
+            };
+            let alike: f32 = (0..4).map(|i| turn[i] * known.1[i]).sum();
+            // About one degree.
+            if alike.abs() < 0.99996 {
+                (known.1, known.2) = (turn, Some(now));
+            }
+            if known.2.is_some_and(|t| now - t < Self::STAYS) && bone < kept.len() {
+                kept[bone] = true;
+                many += 1;
+            }
+        }
+        if many == 0 {
+            return 0;
+        }
+        for bone in 1..slots.len() {
+            let Some(up) = parents.get(bone).and_then(|p| usize::try_from(*p).ok()) else {
+                continue;
+            };
+            if up >= bone || !(kept[bone] || kept[up]) {
+                continue;
+            }
+            kept[bone] = true;
+            let slot = |b: usize| usize::try_from(slots[b]).ok().filter(|s| *s < own.len());
+            if let (Some(at), Some(above)) = (slot(bone), slot(up))
+                && at.max(above) < shown.len()
+            {
+                shown[at] = carried(&own[at], &own[above], &shown[above]);
+            }
+        }
+        many
+    }
 }
 
 /// `bone`, which hangs on `old`, after that one went to `new`.

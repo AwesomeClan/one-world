@@ -320,7 +320,12 @@ impl Link {
     pub fn tell_shots(&self, shots: impl IntoIterator<Item = Shot>) {
         let mut out = locked(&self.shared.shots_out);
         let room = MOST_SHOTS.saturating_sub(out.len());
-        out.extend(shots.into_iter().take(room));
+        for shot in shots.into_iter().take(room) {
+            if shot.shooter == crate::fight::MINE {
+                crate::notice::shot_queue(true, true);
+            }
+            out.push(shot);
+        }
     }
 
     pub fn shots(&self) -> Vec<Shot> {
@@ -752,7 +757,11 @@ fn receive(shared: &Shared) {
                 Some(shots) => {
                     let mut all = locked(&shared.shots_in);
                     // The game may be loading and take none for a while.
-                    if all.len() < 4 * MOST_SHOTS {
+                    let room = all.len() < 4 * MOST_SHOTS;
+                    for _ in shots.iter().filter(|s| s.shooter == crate::fight::MINE) {
+                        crate::notice::shot_queue(room, false);
+                    }
+                    if room {
                         all.extend(shots);
                     }
                 }

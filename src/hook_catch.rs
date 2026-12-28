@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicBool;
 fn limit(at: usize) -> u8 {
     match at {
         CARRY_ASK | CARRY_READY | CARRIABLE | CREATE_PICKUP | PICKUP_OBJECT => 1,
+        SENSE_ENTRY | SEE_CACHED | HEAR_TARGET | EVENTS_BLOCKED | DUCKING_NOW | RUNNING_NOW
+        | SPRINTING_NOW => 1,
         _ => 2,
     }
 }
