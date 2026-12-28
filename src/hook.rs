@@ -905,7 +905,7 @@ const EVENTS_BLOCKED: usize = 0x4BCA690;
 const DUCKING_NOW: usize = 0x4BD0260;
 const RUNNING_NOW: usize = 0x44C1430;
 const SPRINTING_NOW: usize = 0x44C14B0;
-const EXPECTED: [(usize, &[u8]); 465] = [
+const EXPECTED: [(usize, &[u8]); 466] = [
     (
         SEE_CACHED,
         &[
@@ -4082,6 +4082,13 @@ const EXPECTED: [(usize, &[u8]); 465] = [
             0x3d, 0x48,
         ],
     ),
+    (
+        hook_world::STORE_ROB,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x2b, 0x48,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -5126,6 +5133,10 @@ pub(crate) unsafe fn face_guest([a, b]: Handle, [x, y]: Handle) {
     unsafe {
         call(0x44C87F0, &mut [a, b, x, y, 1600, 0, 0]);
     }
+}
+/// They fight or run away by this game's own will. Anybody may be asked for.
+pub(crate) unsafe fn acts(who: Handle) -> bool {
+    unsafe { minded(who) && upset(who) }
 }
 /// They fight or run away, and nobody is to talk them out of it.
 pub(crate) unsafe fn upset([a, b]: Handle) -> bool {
@@ -9497,13 +9508,36 @@ unsafe fn counts_for_nothing(sum: *mut u8, result: *mut u8) {
     }
 }
 
+/// Points of shots and explosions with something left over in the last lane,
+/// and those of them that `metres` would have put somewhere impossible.
+static LEFT_OVER: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub fn left_over() -> [u32; 2] {
+    [0, 1].map(|i| LEFT_OVER[i].load(Ordering::Relaxed))
+}
+
+/// Where a shot or an explosion is. Unlike where people and cars are, this is
+/// in metres already: the game counts with it as it is, and what stands in the
+/// last lane means nothing. Taken for squares of the map, as `metres` does, it
+/// put the ends of shots kilometres away, and the other PC threw them out.
+fn plain(v: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, rest] = v;
+    if rest.to_bits() != 0 {
+        LEFT_OVER[0].fetch_add(1, Ordering::Relaxed);
+        if metres(v).iter().any(|v| v.abs() > 30_000.0) {
+            LEFT_OVER[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    [x, y, z]
+}
+
 /// In place of `SHOT`.
 unsafe extern "system" fn shot(part: *const u8, shot: *const u8) {
     if !part.is_null() && !shot.is_null() {
         unsafe {
             let shooter = shot.add(8).cast::<usize>().read();
             let weapon = part.add(0x28).cast::<*const u8>().read();
-            let place = |at: usize| metres(shot.add(at).cast::<[f32; 4]>().read_unaligned());
+            let place = |at: usize| plain(shot.add(at).cast::<[f32; 4]>().read_unaligned());
             if shooter != 0 && !weapon.is_null() {
                 let now = CaughtShot {
                     shooter,
@@ -9537,7 +9571,7 @@ unsafe extern "system" fn blast(what: *const u8, how: u8, kind: u32) -> u64 {
                 owner: what.add(0x28).cast::<usize>().read(),
                 blast: Blast {
                     kind: what.cast::<i32>().read(),
-                    place: metres(what.add(0x10).cast::<[f32; 4]>().read_unaligned()),
+                    place: plain(what.add(0x10).cast::<[f32; 4]>().read_unaligned()),
                     scale: float(0x3C),
                     shake: float(0x48),
                     heard: what.add(0x54).read() != 0,
@@ -10025,9 +10059,30 @@ static STORY: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 /// The friend's body and the car they drive, while the story is listened to.
 static PARTNER: AtomicUsize = AtomicUsize::new(0);
 static PARTNER_CAR: AtomicUsize = AtomicUsize::new(0);
-/// The scripts that said they are a mission or an event, the newest last, and
-/// whether they have parts, as nearly all missions do and events do not.
-static MISSIONS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+/// A script that said it is a mission or an event.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Teller {
+    thread: u32,
+    /// Nearly all missions have parts, and so do some events and shops.
+    parts: bool,
+    /// The part it began last.
+    part: u32,
+    /// Its own name, and the sort and name of what the game started it for.
+    script: u32,
+    kind: Option<u32>,
+    what: u32,
+    /// Said in the log already.
+    said: bool,
+}
+
+impl Teller {
+    fn is_mission(&self) -> bool {
+        self.parts && self.kind.is_some_and(crate::common::is_mission)
+    }
+}
+
+/// The newest last.
+static MISSIONS: Mutex<Vec<Teller>> = Mutex::new(Vec::new());
 const MOST_MISSIONS: usize = 16;
 /// Told in one frame; a script that says more than this repeats itself.
 const MOST_TOLD: usize = 512;
@@ -10052,11 +10107,40 @@ pub unsafe fn mission_runs() -> bool {
     let known = missions().clone();
     let gone: Vec<u32> = known
         .iter()
-        .map(|k| k.0)
+        .map(|k| k.thread)
         .filter(|t| unsafe { call(THREAD_LIVES, &mut [(*t).into(), 0]) } & 0xFF == 0)
         .collect();
+    // What a script is for never changes once it is noted, but it may be noted
+    // only after the script began.
+    let news: Vec<_> = known
+        .iter()
+        .filter(|k| k.parts && k.kind.is_none() && !gone.contains(&k.thread))
+        .filter_map(|k| Some((k.thread, unsafe { hook_world::script_of(k.thread) }?)))
+        .collect();
     let mut all = missions();
-    all.retain(|k| !gone.contains(&k.0));
+    all.retain(|k| !gone.contains(&k.thread));
+    for (thread, script) in news {
+        let Some(one) = all.iter_mut().find(|k| k.thread == thread) else {
+            continue;
+        };
+        one.script = script.name;
+        if let Some(start) = script.start {
+            (one.kind, one.what, one.said) = (Some(start.kind), start.name, false);
+        }
+        if !std::mem::replace(&mut one.said, true) {
+            crate::say(&format!(
+                "mission: script {thread} ({:x}) has parts, now {:x}; {}",
+                one.script,
+                one.part,
+                match (one.kind, one.is_mission()) {
+                    (Some(kind), true) => format!("a REAL mission, {kind:x} {:x}", one.what),
+                    (Some(kind), _) => format!("no mission, {kind:x} {:x}", one.what),
+                    (None, _) if script.noted => "started for something unknown".into(),
+                    (None, _) => "started for nothing of the list, so no mission".into(),
+                }
+            ));
+        }
+    }
     shared_flags().retain_mut(|f| {
         if gone.contains(&f.thread) {
             if f.told.is_some() {
@@ -10067,50 +10151,32 @@ pub unsafe fn mission_runs() -> bool {
         f.share();
         true
     });
-    let parts = all.iter().any(|k| k.1);
+    let now: Vec<_> = all
+        .iter()
+        .filter(|k| k.is_mission())
+        .map(|k| (k.thread, k.what))
+        .collect();
     drop(all);
-    parts && unsafe { real_mission() }
+    say_mission(&now);
+    !now.is_empty()
 }
 
-/// Whether the game's own list of what runs has a mission in it. Events in the
-/// street and shops have parts as well. The list alone is not enough either: a
-/// mission that is only offered is in it too.
-///
-/// # Safety
-/// See `set_clock`.
-unsafe fn real_mission() -> bool {
-    /// Asked for several times a frame.
-    const LOOK: Duration = Duration::from_millis(200);
-    const MOST_NAMED: usize = 8;
-    type Looked = Option<(Instant, bool, Vec<(u32, u32)>)>;
-    static LAST: Mutex<Looked> = Mutex::new(None);
-    let last = || LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((at, real, _)) = &*last()
-        && at.elapsed() < LOOK
-    {
-        return *real;
+/// Says once when the first mission begins and when the last one is over. The
+/// game's list of what runs is no help: a mission that is only offered on the
+/// map stands in it all the time, and the flag never went out.
+fn say_mission(now: &[(u32, u32)]) {
+    static LAST: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last != now {
+        crate::say(&match now {
+            [] => "mission: over, NONE runs now".to_owned(),
+            _ => format!("mission: RUNS, script and name: {now:x?}"),
+        });
+        *last = now.to_vec();
     }
-    let runs = unsafe { hook_world::running(|s| !crate::common::is_own(s.kind)) };
-    let real = runs.iter().any(|s| crate::common::is_mission(s.kind));
-    let mut names: Vec<_> = runs.iter().map(|s| (s.kind, s.name)).collect();
-    names.sort_unstable();
-    let old = last().replace((Instant::now(), real, names.clone()));
-    if old.is_none_or(|o| (o.1, &o.2) != (real, &names)) {
-        let many = names.len();
-        names.sort_by_key(|n| !crate::common::is_mission(n.0));
-        names.truncate(MOST_NAMED);
-        crate::say(&format!(
-            "mission: a script has parts, {}; {many} run, sort and name: {names:x?}",
-            match real {
-                true => "a real mission",
-                false => "but NO real mission runs",
-            }
-        ));
-    }
-    real
 }
 
-fn missions() -> MutexGuard<'static, Vec<(u32, bool)>> {
+fn missions() -> MutexGuard<'static, Vec<Teller>> {
     MISSIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -10156,7 +10222,10 @@ unsafe fn by_mission(asked: *mut Call) -> Option<u32> {
         return None;
     }
     let thread = unsafe { this_thread() };
-    missions().iter().any(|k| k.0 == thread).then_some(thread)
+    missions()
+        .iter()
+        .any(|k| k.thread == thread)
+        .then_some(thread)
 }
 
 /// In place of `ENTER`. The friend walks themselves.
@@ -10375,7 +10444,7 @@ unsafe extern "system" fn story<const WHICH: usize>(asked: *mut Call) {
         return own();
     }
     let thread = unsafe { this_thread() };
-    if !missions().iter().any(|k| k.0 == thread) {
+    if !missions().iter().any(|k| k.thread == thread) {
         return own();
     }
     let who = [arg(0), arg(1)];
@@ -10429,15 +10498,23 @@ unsafe extern "system" fn section<const WHICH: usize>(asked: *mut Call) {
         let part = unsafe { (*asked).args.read() } as u32;
         let has_parts = WHICH == 8 && part != crate::common::CASHIER;
         let mut all = missions();
-        let was = all.contains(&(thread, true));
-        if has_parts && !was {
-            crate::say(&format!("mission: script {thread} has parts, now {part:x}"));
+        let was = all.iter().position(|k| k.thread == thread);
+        let mut one = was.map(|at| all.remove(at)).unwrap_or(Teller {
+            thread,
+            ..Teller::default()
+        });
+        if has_parts {
+            one.parts = true;
+            if std::mem::replace(&mut one.part, part) != part && one.is_mission() {
+                crate::say(&format!("mission: {:x} begins part {part:x}", one.what));
+            }
         }
-        all.retain(|k| k.0 != thread);
         if all.len() >= MOST_MISSIONS {
-            all.remove(0);
+            // A mission may be quiet for long; shops are not.
+            let at = all.iter().position(|k| !k.is_mission()).unwrap_or(0);
+            all.remove(at);
         }
-        all.push((thread, was || has_parts));
+        all.push(one);
     }
     type OwnSection = unsafe extern "system" fn(*mut Call);
     let own = OWN_STORY[WHICH].load(Ordering::Acquire);
@@ -10738,7 +10815,7 @@ pub unsafe fn mark_exists(id: u32) -> bool {
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn marks(ours: [f32; 3]) -> Vec<(u32, Mark)> {
-    let runs: Vec<u32> = missions().iter().map(|m| m.0).collect();
+    let runs: Vec<u32> = missions().iter().map(|m| m.thread).collect();
     let partner = PARTNER.load(Ordering::Relaxed);
     let mut all = script_marks();
     all.retain(|m| unsafe { mark_exists(m.id) });
@@ -11615,7 +11692,7 @@ unsafe extern "system" fn music(asked: *mut Call) {
             let which = (*asked).args.read() as u32;
             let thread = this_thread();
             // Not the music of shops and the like: each game has its own.
-            if missions().iter().any(|m| m.0 == thread) {
+            if missions().iter().any(|m| m.thread == thread) {
                 *LAST_MUSIC.lock().unwrap_or_else(PoisonError::into_inner) = Some((thread, which));
                 let mut all = MUSICS.lock().unwrap_or_else(PoisonError::into_inner);
                 if all.len() < MOST_MUSICS && all.last() != Some(&which) {
@@ -11656,7 +11733,10 @@ pub unsafe fn music_now() -> Option<u32> {
     let last = *LAST_MUSIC.lock().unwrap_or_else(PoisonError::into_inner);
     let (thread, which) = last?;
     unsafe { mission_runs() };
-    missions().iter().any(|m| m.0 == thread).then_some(which)
+    missions()
+        .iter()
+        .any(|m| m.thread == thread)
+        .then_some(which)
 }
 
 /// # Safety
@@ -11667,7 +11747,7 @@ pub unsafe fn play_music(which: u32) {
 
 /// What the missions and events that run want of doors.
 pub fn door_orders() -> Vec<(u32, Order)> {
-    let runs: Vec<u32> = missions().iter().map(|m| m.0).collect();
+    let runs: Vec<u32> = missions().iter().map(|m| m.thread).collect();
     let all = DOOR_ORDERS.lock().unwrap_or_else(PoisonError::into_inner);
     let ours = all.iter().filter(|o| runs.contains(&o.0));
     let mut ours: Vec<_> = ours.map(|o| (o.1, o.2)).collect();
@@ -11687,11 +11767,30 @@ pub unsafe fn door_there(door: u64) -> bool {
     }
 }
 
-/// The doors that are near and how far each is open, -1 to 1.
+/// How far each of these doors is open, -1 to 1. Nothing for one that the game
+/// does not have now.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn doors_near(place: [f32; 3], reach: f32) -> Vec<(u64, f32)> {
+pub unsafe fn doors_open(doors: &[u64]) -> Vec<Option<f32>> {
+    if doors.is_empty() {
+        return Vec::new();
+    }
+    let _lock = unsafe { ScriptLock::take() };
+    let open = |door: &u64| unsafe {
+        let known = game::<unsafe extern "system" fn(u64) -> *const u8>(DOOR_BY)(*door);
+        (!known.is_null())
+            .then(|| half_float(known.add(0xE4).cast::<u16>().read()))
+            .filter(|open| open.abs() <= 1.0)
+    };
+    doors.iter().map(open).collect()
+}
+
+/// The doors that are near, and where each hangs.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn doors_near(place: [f32; 3], reach: f32) -> Vec<(u64, [f32; 3])> {
     const THINGS: usize = 4;
     let things = unsafe { everyone(THINGS) };
     let _lock = unsafe { ScriptLock::take() };
@@ -11715,7 +11814,7 @@ pub unsafe fn doors_near(place: [f32; 3], reach: f32) -> Vec<(u64, f32)> {
         // Only one that both games can find by its key.
         let found = game::<unsafe extern "system" fn(u64) -> *const u8>(DOOR_BY)(key);
         let open = half_float(known.add(0xE4).cast::<u16>().read());
-        (key != 0 && found == known && open.abs() <= 1.0).then_some((key, open))
+        (key != 0 && found == known && open.abs() <= 1.0).then_some((key, there))
     };
     things.into_iter().filter_map(|t| door(t.1)).collect()
 }

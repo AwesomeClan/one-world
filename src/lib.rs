@@ -34,6 +34,7 @@ pub mod looks;
 pub mod map;
 pub mod marks;
 pub mod menu;
+pub mod meter;
 pub mod names;
 pub mod notice;
 pub mod overlay;
@@ -46,6 +47,7 @@ pub mod second;
 pub mod seen;
 pub mod setup;
 pub mod shed;
+pub mod shots;
 pub mod shove;
 pub mod skeleton;
 pub mod solid;
@@ -1799,8 +1801,8 @@ unsafe fn next_steps() -> Vec<Step> {
             steps.push(Step::Hands(false, me.map(|m| m.handle)));
             steps.push(Step::Street(shown_cars, people, scene));
         }
-        if let (Some(here), Some(link)) = (here, LINK.get())
-            && let Some(ours) = with_street(|s| unsafe { s.tell_ours(here) })
+        if let (Some(here), Some(me), Some(link)) = (here, me, LINK.get())
+            && let Some(ours) = with_street(|s| unsafe { s.tell_ours(here, me.handle) })
         {
             link.send_street(Vec::new(), ours);
         }
@@ -2836,6 +2838,12 @@ fn report(link: &Link, since: Duration) {
         "  there and back {} ms, shown {delay:.0} ms after arrival, guessed {guessed} frames",
         n.round_trip.load(Ordering::Relaxed) / 1000,
     ));
+    for line in say_connection(link) {
+        say(&line);
+    }
+    if let Some(line) = street::strays() {
+        say(&line);
+    }
     // SAFETY: only turned on once the game runs.
     let left = unsafe { hook::handles_left() };
     if left != u32::MAX {
@@ -2871,6 +2879,90 @@ fn report(link: &Link, since: Duration) {
     if game != 0 && same {
         say("  you both have the same role: one needs host, the other guest");
     }
+}
+
+/// What the connection did since the last time. Times are the mean and the
+/// longest in milliseconds, and count from the moment in the game of whoever
+/// sent it.
+fn say_connection(link: &link::Link) -> Vec<String> {
+    /// Packets of the friend at the last look, and those that came.
+    static PACKETS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let mut out = Vec::new();
+    let now = link.packets();
+    let was = {
+        let mut last = PACKETS.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *last, now)
+    };
+    // Fewer than before: the friend started again.
+    let was = if now.0 < was.0 || now.1 < was.1 {
+        (0, 0)
+    } else {
+        was
+    };
+    let (sent, came) = (now.0 - was.0, now.1 - was.1);
+    let (m, refused) = {
+        let mut m = meter::meters();
+        let refused = m.refusals();
+        (std::mem::take(&mut *m), refused)
+    };
+    if sent > 0 {
+        let gone = sent.saturating_sub(came);
+        out.push(format!(
+            "  packets of the friend: {sent}, never came {gone} ({:.1} %)",
+            gone as f32 * 100.0 / sent as f32
+        ));
+    }
+    let [player, street] = [meter::PLAYER, meter::STREET];
+    out.push(format!(
+        "  times ms mean/most: wait here player {} street {}, on the way player {} street {}, \
+         between two player {} street {}; no room {} and {}",
+        m.queue[player],
+        m.queue[street],
+        m.way[player],
+        m.way[street],
+        m.gap[player],
+        m.gap[street],
+        m.skipped[player],
+        m.skipped[street],
+    ));
+    if let Some(refused) = refused {
+        out.push(format!("  refused by reason: {refused}"));
+    }
+    let (told, waits) = link.shots_sent();
+    if told != shots::Sent::default() || m.no_room + m.unfit > 0 || waits.is_some() {
+        let waits = waits.map_or_else(
+            || "none wait".to_owned(),
+            |(many, since)| format!("{many} wait, the oldest {} ms", since.as_millis()),
+        );
+        out.push(format!(
+            "  shots told: {} new, {} again, answered after {}, given up {}, no room {}, \
+             impossible {}, {waits}",
+            told.first, told.again, m.answered, told.given_up, m.no_room, m.unfit
+        ));
+    }
+    if m.new + m.double + m.bad + m.late + m.full > 0 {
+        out.push(format!(
+            "  shots heard: {} new, {} double, {} bad, {} too late, {} no room; came after {}, \
+             shown after {}",
+            m.new, m.double, m.bad, m.late, m.full, m.came, m.shown
+        ));
+    }
+    let [some, far] = hook::left_over();
+    if some > 0 {
+        out.push(format!(
+            "  ends of shots and explosions with something left over: {some} since the start, \
+             {far} of them would have been refused before"
+        ));
+    }
+    let s = link.street_sums();
+    if s.frames > 0 {
+        out.push(format!(
+            "  the friend's street: {} frames, {} past the newest news, put right {} times, at \
+             most {:.2} m, jumped {} times",
+            s.frames, s.guessed, s.eased, s.most, s.jumps
+        ));
+    }
+    out
 }
 
 /// Where larp keeps this game's saves.

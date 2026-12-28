@@ -4,6 +4,7 @@
 use crate::fight::Event;
 use crate::hook;
 use crate::link::Link;
+use crate::skeleton::apart;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -173,54 +174,185 @@ pub fn changes(told: &mut Told) -> Vec<Event> {
 const HANDS: f32 = 3.0;
 /// And one they left open is watched for this long a way.
 const WATCHED: f32 = 15.0;
-const SWINGS: Duration = Duration::from_millis(200);
-/// Less than this is not worth a word.
-const MOVED: f32 = 0.1;
+/// How often the doors around us are searched, and how often it is looked how
+/// far they are open.
+const SEARCH: Duration = Duration::from_millis(200);
+const SWINGS: Duration = Duration::from_millis(50);
+/// It moves when it is so much further, and we have it when it is this much.
+const MOVED: f32 = 0.005;
+const STARTS: f32 = 0.03;
+/// Less than this is not worth a word while it moves.
+const STEP: f32 = 0.02;
 const SHUT: f32 = 0.02;
-/// A door that was told moves by itself for a while.
-const SETTLES: Duration = Duration::from_secs(2);
+/// One that has not moved for so long stands still, and is nobody's again.
+const STILL: Duration = Duration::from_millis(300);
+/// Without a word for so long the other side's stands still.
+const QUIET: Duration = Duration::from_millis(500);
+/// After that it may move here by itself for a while.
+const SETTLES: Duration = Duration::from_millis(200);
+/// How far a door here is behind what was told, in seconds: the words come in
+/// steps, the door must not.
+const SMOOTH: f32 = 0.1;
+/// As good as there, and as good as still, in doors a second.
+const THERE: f32 = 0.004;
+const SLOW: f32 = 0.05;
+/// How often it is said that a door is left alone.
+const SAID: Duration = Duration::from_secs(5);
+
+/// A door near us: how far it is open and whether it is ours to tell of.
+pub type Near = (u64, f32, bool);
 
 struct Swung {
     open: f32,
-    /// When the other side last told about it.
-    heard: Option<Instant>,
+    /// What the other side knows.
+    told: f32,
+    /// When it moved last.
+    moved: Instant,
     ours: bool,
 }
 
-/// Doors that the players push: whose player moved one tells the other game.
+/// A door here that follows the other player's.
+struct Follows {
+    to: f32,
+    open: f32,
+    /// How fast it goes, so that it neither starts nor stops with a jerk.
+    speed: f32,
+    began: Instant,
+    heard: Instant,
+    stepped: Instant,
+    words: u32,
+    /// The longest time without a word while it moved.
+    gap: Duration,
+    opened: bool,
+    /// It is where it has to be: nothing holds it against whoever comes next.
+    rests: bool,
+}
+
+impl Follows {
+    fn new(open: f32, now: Instant) -> Self {
+        Self {
+            to: open,
+            open,
+            speed: 0.0,
+            began: now,
+            heard: now,
+            stepped: now,
+            words: 0,
+            gap: Duration::ZERO,
+            opened: false,
+            rests: false,
+        }
+    }
+
+    /// The other side has it `to`, here it `is`.
+    fn hear(&mut self, to: f32, is: f32, now: Instant) {
+        if self.words > 0 {
+            self.gap = self.gap.max(now.saturating_duration_since(self.heard));
+        }
+        if self.rests {
+            self.open = is;
+            self.speed = 0.0;
+            self.stepped = now;
+            self.rests = false;
+        }
+        self.to = to;
+        self.heard = now;
+        self.words += 1;
+    }
+
+    /// How far it is to be open now, if it is not there yet.
+    fn step(&mut self, now: Instant) -> Option<f32> {
+        if self.rests {
+            return None;
+        }
+        let passed = now.saturating_duration_since(self.stepped).as_secs_f32();
+        self.stepped = now;
+        let pull = 2.0 / SMOOTH;
+        let left = (-pull * passed).exp();
+        let off = self.open - self.to;
+        let change = (self.speed + pull * off) * passed;
+        self.speed = (self.speed - pull * change) * left;
+        self.open = (self.to + (off + change) * left).clamp(-1.0, 1.0);
+        if (self.open - self.to).abs() < THERE && self.speed.abs() < SLOW {
+            self.open = self.to;
+            self.rests = true;
+        }
+        Some(self.open)
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        self.rests && now.saturating_duration_since(self.heard) >= QUIET
+    }
+}
+
+/// Doors that the players push: whose player moved one tells the other game,
+/// and there it follows without a jump. A door is one player's at a time.
 #[derive(Default)]
 pub struct Swings {
     known: HashMap<u64, Swung>,
-    /// Unlocked for the other player: opened once more when that has happened.
-    again: Vec<(u64, f32, Instant)>,
+    follows: HashMap<u64, Follows>,
+    /// Those that followed until just now.
+    settles: Vec<(u64, Instant)>,
+    /// The doors around us, and which of them are in our hands.
+    near: Vec<(u64, bool)>,
+    searched: Option<Instant>,
     looked: Option<Instant>,
+    said: HashMap<u64, Instant>,
 }
 
 impl Swings {
-    /// The doors within `WATCHED`, each with whether it is in reach of hands;
-    /// back comes what the other side has to hear.
-    pub fn look(&mut self, near: &[(u64, f32, bool)], held: &[u64]) -> Vec<Event> {
+    /// The doors within `WATCHED`; back comes what the other side has to hear.
+    pub fn look(&mut self, near: &[Near], held: &[u64], now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         let mut tell = |door: u64, open: f32| {
             events.push(Event::Swing(door, (open * 100.0).round() as i8));
         };
+        self.settles
+            .retain(|s| now.saturating_duration_since(s.1) < SETTLES);
         for &(door, open, hands) in near {
             let known = self.known.entry(door).or_insert(Swung {
                 open,
-                heard: None,
+                told: open,
+                moved: now,
                 ours: false,
             });
-            let told = known.heard.is_some_and(|t| t.elapsed() < SETTLES);
-            if told || held.contains(&door) {
-                known.open = open;
-                known.ours = false;
+            let theirs =
+                self.follows.contains_key(&door) || self.settles.iter().any(|s| s.0 == door);
+            if theirs || held.contains(&door) {
+                *known = Swung {
+                    open,
+                    told: open,
+                    moved: now,
+                    ours: false,
+                };
                 continue;
             }
-            let shut = open.abs() < SHUT && known.open.abs() >= SHUT;
-            if (hands || known.ours) && ((open - known.open).abs() > MOVED || shut) {
+            if (open - known.open).abs() > MOVED {
                 known.open = open;
-                known.ours = !shut;
+                known.moved = now;
+            }
+            if !known.ours {
+                if !hands {
+                    known.told = open;
+                    continue;
+                }
+                if (open - known.told).abs() < STARTS {
+                    continue;
+                }
+                known.ours = true;
+                known.moved = now;
+            }
+            let still = now.saturating_duration_since(known.moved) >= STILL;
+            let open = if open.abs() < SHUT { 0.0 } else { open };
+            let off = (open - known.told).abs();
+            // The last bit counts as well, or theirs would stay ajar.
+            if off >= STEP || (still && off >= 0.01) {
+                known.told = open;
                 tell(door, open);
+            }
+            if still {
+                known.ours = false;
+                known.told = known.open;
             }
         }
         self.known.retain(|door, known| {
@@ -228,72 +360,117 @@ impl Swings {
             if !stays && known.ours {
                 tell(*door, 0.0);
             }
-            stays || known.heard.is_some_and(|t| t.elapsed() < SETTLES)
+            stays
         });
         events
     }
 
-    pub fn heard(&mut self, door: u64, open: f32) {
-        let known = Swung {
-            open,
-            heard: Some(Instant::now()),
-            ours: false,
-        };
-        if self.known.len() < MOST {
-            self.known.insert(door, known);
+    /// The other side tells of a door that is `is` open here. False when we
+    /// have it in our own hands: of the two the host keeps it.
+    pub fn heard(&mut self, door: u64, to: f32, is: f32, host: bool, now: Instant) -> bool {
+        if let Some(known) = self.known.get_mut(&door).filter(|k| k.ours) {
+            if host {
+                return false;
+            }
+            known.ours = false;
         }
+        if self.follows.len() >= MOST && !self.follows.contains_key(&door) {
+            return false;
+        }
+        let follows = self.follows.entry(door);
+        follows
+            .or_insert_with(|| Follows::new(is, now))
+            .hear(to, is, now);
+        true
     }
 
+    /// Where the doors that follow have to be now.
+    pub fn follow(&mut self, now: Instant) -> Vec<(u64, f32)> {
+        let done = self.follows.extract_if(|_, f| f.done(now));
+        for (door, was) in done {
+            self.settles.push((door, now));
+            crate::say(&format!(
+                "door {door:x}: followed the friend's to {:.2}: {} words in {} ms, longest gap {} ms",
+                was.to,
+                was.words,
+                was.heard.saturating_duration_since(was.began).as_millis(),
+                was.gap.as_millis()
+            ));
+        }
+        let all = self.follows.iter_mut();
+        all.filter_map(|(door, f)| Some((*door, f.step(now)?)))
+            .collect()
+    }
+
+    /// Tells of the doors we push and moves those that they push, in every
+    /// frame.
+    ///
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn tell(&mut self, link: &Link, me: [f32; 3], held: &[u64]) {
-        if self.looked.is_some_and(|t| t.elapsed() < SWINGS) {
+    pub unsafe fn step(&mut self, link: &Link, me: [f32; 3], friend: [f32; 3], held: &[u64]) {
+        let now = Instant::now();
+        self.follows
+            .retain(|door, _| !held.contains(door) && unsafe { hook::door_there(*door) });
+        for (door, open) in self.follow(now) {
+            unsafe { push(door, open) };
+        }
+        if self.looked.is_some_and(|t| now - t < SWINGS) {
             return;
         }
-        self.looked = Some(Instant::now());
-        self.again.retain(|(door, open, since)| {
-            if since.elapsed() < SWINGS {
-                return true;
-            }
-            if !held.contains(door) && unsafe { hook::door_there(*door) } {
-                unsafe { push(*door, *open) };
-            }
-            false
-        });
-        let hands: Vec<u64> = unsafe { hook::doors_near(me, HANDS) }
+        self.looked = Some(now);
+        if self.searched.is_none_or(|t| now - t >= SEARCH) {
+            self.searched = Some(now);
+            let near = unsafe { hook::doors_near(me, WATCHED) };
+            // One that both stand at is whose player is nearer: theirs moves
+            // here too, by their body.
+            let hands = |place| {
+                let far = apart(place, me);
+                far < HANDS && far <= apart(place, friend)
+            };
+            self.near = near.into_iter().map(|(d, at)| (d, hands(at))).collect();
+        }
+        let doors: Vec<u64> = self.near.iter().map(|n| n.0).collect();
+        let open = unsafe { hook::doors_open(&doors) };
+        let near: Vec<Near> = self
+            .near
             .iter()
-            .map(|d| d.0)
+            .zip(open)
+            .filter_map(|(&(door, hands), open)| Some((door, open?, hands)))
             .collect();
-        let near: Vec<_> = unsafe { hook::doors_near(me, WATCHED) }
-            .into_iter()
-            .map(|(door, open)| (door, open, hands.contains(&door)))
-            .collect();
-        self.look(&near, held)
+        self.look(&near, held, now)
             .iter()
             .for_each(|event| link.tell(event));
     }
 
-    /// Moves a door here as the other player moved theirs.
+    /// The other player moved a door.
     ///
     /// # Safety
     /// See `hook::set_clock`.
-    pub unsafe fn swing(&mut self, door: u64, open: i8, held: &[u64]) {
-        let open = f32::from(open) / 100.0;
-        let there = unsafe { hook::door_there(door) };
-        if held.contains(&door) || !there {
-            crate::say(&format!(
-                "door {door:x}: the friend has it {open:.2} open, left alone here: {}",
-                if there {
-                    "a mission has it"
-                } else {
-                    "it is not here"
-                }
-            ));
+    pub unsafe fn swing(&mut self, door: u64, to: i8, host: bool, held: &[u64]) {
+        let (to, now) = (f32::from(to) / 100.0, Instant::now());
+        let mut is = None;
+        let why = if held.contains(&door) {
+            Some("a mission has it")
+        } else {
+            is = unsafe { hook::doors_open(&[door]) }.pop().flatten();
+            match is {
+                None => Some("it is not here"),
+                Some(is) if self.heard(door, to, is, host, now) => None,
+                Some(_) => Some("our own player pushes it"),
+            }
+        };
+        self.said.retain(|_, t| now - *t < SAID);
+        if let Some(why) = why {
+            if self.said.insert(door, now).is_none() {
+                crate::say(&format!(
+                    "door {door:x}: the friend has it {to:.2} open, left alone here: {why}"
+                ));
+            }
             return;
         }
-        self.heard(door, open);
-        self.again.retain(|a| a.0 != door);
-        if open.abs() > SHUT {
+        let follows = self.follows.get_mut(&door);
+        if let Some(follows) = follows.filter(|f| !f.opened && to.abs() > SHUT) {
+            follows.opened = true;
             // Broken open over there, it is still locked here.
             let order = Order {
                 door,
@@ -301,12 +478,11 @@ impl Swings {
                 with: [1, LOCKED, 0, 0],
             };
             unsafe { hook::order_door(&order) };
-            self.again.push((door, open, Instant::now()));
             crate::say(&format!(
-                "door {door:x}: the friend has it {open:.2} open, unlocked and opened here"
+                "door {door:x}: the friend pushes it, it is unlocked and follows from {:.2}",
+                is.unwrap_or(0.0)
             ));
         }
-        unsafe { push(door, open) };
     }
 }
 

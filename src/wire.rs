@@ -75,8 +75,17 @@ pub enum Packet<'a> {
     },
     /// All events before this one are here.
     Got(u32),
-    /// Shots to be seen and heard; a lost one does not matter.
-    Shots(&'a [u8]),
+    /// Shots to be seen and heard, see `shots`: nothing before `oldest` comes
+    /// any more.
+    Shots {
+        oldest: u32,
+        data: &'a [u8],
+    },
+    /// All shots before `next` are here, and those after it whose bit is set.
+    GotShots {
+        next: u32,
+        more: u64,
+    },
     /// A piece of the guest's log, see `diary`: which start of their game, and
     /// where in it the piece begins.
     Log {
@@ -298,9 +307,15 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             out.push(9);
             out.extend(next.to_le_bytes());
         }
-        Packet::Shots(data) => {
+        Packet::Shots { oldest, data } => {
             out.push(10);
+            out.extend(oldest.to_le_bytes());
             out.extend(*data);
+        }
+        Packet::GotShots { next, more } => {
+            out.push(15);
+            out.extend(next.to_le_bytes());
+            out.extend(more.to_le_bytes());
         }
         Packet::Log { run, at, data } => {
             out.push(11);
@@ -360,7 +375,14 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
             data: r.0,
         }),
         9 => r.take().map(|b| Packet::Got(u32::from_le_bytes(b))),
-        10 => Some(Packet::Shots(r.0)),
+        10 => Some(Packet::Shots {
+            oldest: u32::from_le_bytes(r.take()?),
+            data: r.0,
+        }),
+        15 => Some(Packet::GotShots {
+            next: u32::from_le_bytes(r.take()?),
+            more: u64::from_le_bytes(r.take()?),
+        }),
         11 => Some(Packet::Log {
             run: u32::from_le_bytes(r.take()?),
             at: u32::from_le_bytes(r.take()?),

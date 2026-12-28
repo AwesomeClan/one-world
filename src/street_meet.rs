@@ -122,6 +122,10 @@ pub(super) struct Meet {
     /// Cars with a driver that a script made here, and since when.
     passing: HashMap<u32, Instant>,
     going: Vec<Going>,
+    /// Those of this game with a name, by the game's number, who are the body of
+    /// the host's of that name. A script here has to do with them: they are only
+    /// ever given back to it.
+    stand: HashSet<u32>,
     /// Answers of the host for what is not waited for any more.
     late: Vec<(u32, u32)>,
     looked: Option<Instant>,
@@ -158,6 +162,19 @@ unsafe fn release(handle: Handle, entity: *const u8, car: bool) {
     }
 }
 
+/// One with a name goes on as this game wants it.
+unsafe fn give_back(handle: Handle, entity: *const u8) {
+    unsafe {
+        if hook::dead(entity) {
+            hook::lie_free(handle);
+        } else {
+            hook::release_copy(handle);
+            hook::bump(handle, true);
+            hook::available(handle);
+        }
+    }
+}
+
 impl Meet {
     /// Those of the guest's that the sweep has to leave alone.
     pub(super) fn spared(&self) -> Vec<*const u8> {
@@ -189,6 +206,10 @@ impl Meet {
             return;
         }
         let number = unsafe { hook::number(entity) };
+        if number.is_some_and(|n| self.stand.remove(&n)) {
+            unsafe { give_back(handle, entity) };
+            return;
+        }
         if let Some(own) = number.and_then(|n| self.origin.get_mut(&n)) {
             own.again = Some(Instant::now() + ANEW);
             unsafe { release(handle, entity, car) };
@@ -231,6 +252,73 @@ impl Meet {
 }
 
 impl Street {
+    /// The guest's side: whoever has the same name in both games is one body
+    /// here, this game's own. It does what the host's does, and what a script of
+    /// this game has them for, like selling things, still works.
+    ///
+    /// # Safety
+    /// See `refresh`.
+    pub(super) unsafe fn stands(&mut self, people: &[&Shown], scene: &Scene) {
+        self.models.clear();
+        self.models.extend(people.iter().map(|p| (p.id, p.model)));
+        if self.stands.is_empty() && self.meet.stand.is_empty() {
+            return;
+        }
+        let stands = match scene.live {
+            true => std::mem::take(&mut self.stands),
+            false => Vec::new(),
+        };
+        // Whose body went away with this game's own doing.
+        let there: HashSet<u32> = self
+            .people
+            .iter()
+            .filter_map(|p| unsafe { hook::number(p.person) })
+            .collect();
+        self.meet.stand.retain(|n| there.contains(n));
+        let meet = &mut self.meet;
+        self.people.retain(|p| {
+            let ours = unsafe { hook::number(p.person) }.is_some_and(|n| meet.stand.contains(&n));
+            let stays = stands.iter().any(|s| (s.id, s.handle) == (p.id, p.handle));
+            if ours && !stays {
+                unsafe { meet.retire(p.handle, false) };
+            }
+            !ours || stays
+        });
+        for stand in &stands {
+            let told = |p: &&Shown| p.id == stand.id && p.model == stand.model;
+            let person = unsafe { hook::person(stand.handle) };
+            if !people.iter().any(told)
+                || person.is_null()
+                || self.people.iter().any(|p| p.person == person)
+                || unsafe { hook::dead(person) }
+            {
+                continue;
+            }
+            let Some(number) = (unsafe { hook::number(person) }) else {
+                continue;
+            };
+            let copy = self.people.iter().position(|p| p.id == stand.id);
+            if let Some(at) = copy {
+                let p = &self.people[at];
+                if p.ours.is_some() || p.borne || p.fell || p.dead || p.pulled.is_some() {
+                    continue;
+                }
+                let copy = self.people.remove(at);
+                unsafe { self.meet.retire(copy.handle, false) };
+            }
+            self.ordered.retain(|o| o.car || o.id != stand.id);
+            self.meet.stand.insert(number);
+            self.people
+                .push(PersonCopy::new(stand.id, stand.handle, person, stand.model));
+            crate::say(&format!(
+                "world: {:x} of the friend's is our own {number:x} here, in place of a copy: {}",
+                stand.id,
+                copy.is_some()
+            ));
+        }
+        self.stands = stands;
+    }
+
     /// The guest's side, before the copies are looked through.
     ///
     /// # Safety
@@ -312,7 +400,7 @@ impl Street {
                             drive += 1;
                         }
                     } else {
-                        let heading = one.put.as_ref().map_or(0.0, |p| p.1);
+                        let heading = one.put.as_ref().map_or(0.0, |p| p.at.1);
                         hook::wander(one.handle, heading);
                         walk += 1;
                     }

@@ -3950,10 +3950,11 @@ fn the_friend_goes_along() {
         asks(Event::Swing(0xE1, 75));
         asks(Event::Swing(0xD1, 75));
         wait();
-        let three = 0.75f32.to_bits().into();
-        assert_eq!(orders(), [(0, 0xE1, [three, 1, 0, 0])]);
+        // Unlocked, and then a little further in every frame.
+        let all = orders();
+        assert_eq!(all[0], (1, 0xE1, [1, 1, 0, 0]));
+        assert!(all.len() >= 2 && all[1..].iter().all(|o| (o.0, o.1) == (0, 0xE1)));
         open(0, 0x3A00);
-        wait();
         assert_eq!(friend.events(), [], "that is theirs");
         unsafe { put(game as *mut u8, 0xABB_E7E0, 0usize) };
         asks(Event::Music(0x4086_2D5C));
@@ -4570,6 +4571,7 @@ fn the_friend_goes_along() {
             held: None,
             burning: false,
             carried: false,
+            with: Default::default(),
             joints: Vec::new(),
             reach: Vec::new(),
             away: 5.0,
@@ -4771,7 +4773,7 @@ fn the_friend_goes_along() {
             .contains(&(walker.entity as u64, 0))
     );
     street_events();
-    friend.shots();
+    friend.shots(usize::MAX);
     let still = |frames: usize| (0..frames).for_each(|_| street(112.0, 0.4, None));
     let hits = |victim: *mut u8, attacker: u32| {
         let (sum, result) = (zeroed(0x100), zeroed(0x80));
@@ -4869,7 +4871,8 @@ fn the_friend_goes_along() {
         to: [130.0, 20.0, 8.0],
         weapon: 0xABC,
     };
-    assert_eq!(friend.shots(), [shot]);
+    let heard: Vec<_> = friend.shots(usize::MAX).iter().map(|n| n.shot).collect();
+    assert_eq!(heard, [shot]);
     let by_them = Shot {
         shooter: theirs_id,
         ..shot
@@ -5341,7 +5344,8 @@ fn the_friend_goes_along() {
         assert_eq!(take_story(), [told_go(false, Some(0.5))]);
         ask(0x446_5BB0, &mut [1, 0]);
         ask(0x446_8310, &mut [1, 2, 0]);
-        assert!(unsafe { hook::mission_runs() });
+        // Parts alone make no mission: nothing here says what it was started for.
+        assert!(!unsafe { hook::mission_runs() });
         go(0x3C1_35B0, who);
         go(0x3C1_3760, who);
         go(0x3C1_36D0, van_handle);
@@ -5770,9 +5774,9 @@ fn the_friend_goes_along() {
         assert_eq!(flags(who, 5000, 1), []);
         // The friend comes back in the middle of it.
         hook::forget_flags();
-        assert!(unsafe { hook::mission_runs() });
+        assert!(!unsafe { hook::mission_runs() });
         assert_eq!(take_story(), [Told::Flag(51, Some(false))]);
-        assert!(unsafe { hook::mission_runs() });
+        assert!(!unsafe { hook::mission_runs() });
         assert_eq!(take_story(), []);
         flags(us, 528, 0);
         LIVE_THREADS.lock().unwrap().clear();

@@ -24,7 +24,7 @@ pub const YOURS: u32 = 2;
 /// The attacker of a hit that is only written down here.
 pub const KEPT: u32 = 3;
 
-const MOST_PLACE: f32 = 30_000.0;
+pub(crate) const MOST_PLACE: f32 = 30_000.0;
 /// More than any weapon does at once.
 const MOST_HARM: f32 = 100_000.0;
 /// Kinds of explosions; the game has far fewer.
@@ -1068,38 +1068,6 @@ impl Event {
 }
 
 const MOST_MONEY: i64 = crate::cash::MOST;
-const SHOT_BYTES: usize = 32;
-/// Shots in one message.
-pub const MOST_SHOTS: usize = crate::wire::PART / SHOT_BYTES;
-
-pub fn pack_shots(shots: &[Shot]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for s in &shots[..shots.len().min(MOST_SHOTS)] {
-        out.extend(s.shooter.to_le_bytes());
-        out.extend(s.weapon.to_le_bytes());
-        floats(&mut out, &s.from);
-        floats(&mut out, &s.to);
-    }
-    out
-}
-
-pub fn read_shots(bytes: &[u8]) -> Option<Vec<Shot>> {
-    let mut r = Reader(bytes);
-    let mut shots = Vec::new();
-    while !r.0.is_empty() {
-        let [shooter, weapon] = r.words()?;
-        shots.push(Shot {
-            shooter,
-            weapon,
-            from: spot(&mut r)?,
-            to: spot(&mut r)?,
-        });
-        if shots.len() > MOST_SHOTS {
-            return None;
-        }
-    }
-    Some(shots)
-}
 
 /// Events wait here until the other side has them.
 #[derive(Default)]

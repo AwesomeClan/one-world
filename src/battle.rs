@@ -267,7 +267,7 @@ impl Battle {
         hook::free_map();
         if let Some(link) = link {
             link.events();
-            link.shots();
+            link.shots(usize::MAX);
         }
         unsafe {
             self.common.stop();
@@ -413,7 +413,8 @@ impl Battle {
                     )
                 });
                 let held = self.held(scene.host);
-                self.swings.tell(link, place_of(&hook::matrix(me)), &held);
+                self.swings
+                    .step(link, place_of(&hook::matrix(me)), friend, &held);
                 self.cash.step(link, scene.host, false);
                 self.store.step(place_of(&hook::matrix(me)));
             }
@@ -994,6 +995,14 @@ impl Battle {
                     Some(id) => id,
                     None => known?.0,
                 };
+                // The guest's game has them now: what they fire here is only
+                // what it told us, and would go back to it as a new shot.
+                if scene.host
+                    && shooter != MINE
+                    && crate::with_street(|street| street.is_lent(shooter))
+                {
+                    return None;
+                }
                 Some(Shot {
                     shooter,
                     from: s.from,
@@ -1075,14 +1084,15 @@ impl Battle {
                 Event::Back(id, health) => {
                     crate::with_street(|s| {
                         if scene.host {
-                            unsafe { s.end_loan(id, Some(health)) };
+                            let friend = body.filter(|_| !their.is_null()).map(|b| b.handle);
+                            unsafe { s.end_loan(id, Some(health), friend) };
                         } else {
                             s.returned(id);
                         }
                     });
                 }
                 Event::Died(id, weapon, bone, flags) if scene.host => unsafe {
-                    crate::with_street(|s| s.end_loan(id, None));
+                    crate::with_street(|s| s.end_loan(id, None, None));
                     let victim = hook::by_number(id);
                     if victim.is_null()
                         || victim == me
@@ -1183,6 +1193,15 @@ impl Battle {
                 {
                     self.counts.blows[IN] += 1;
                 }
+                // The same for a shot, but over there it was not counted.
+                Event::Hit(hit)
+                    if scene.host
+                        && hit.attacker != YOURS
+                        && crate::with_street(|s| s.is_lent(hit.victim)) =>
+                {
+                    let attacker = YOURS;
+                    link.tell(&Event::Hit(Hit { attacker, ..hit }));
+                }
                 Event::Hit(hit) => {
                     let (victim, attacker) = if scene.host && hit.victim == YOURS {
                         // By one of our people whom the guest's game has.
@@ -1192,11 +1211,10 @@ impl Battle {
                         let who = known.then(|| unsafe { hook::by_number(hit.victim) });
                         (who.filter(|w| *w != me && *w != their), Some(their))
                     } else if let Some(one) = scene.ours_now.iter().find(|p| p.1 == hit.victim) {
-                        // The host's player hit somebody who is ours for now.
-                        (
-                            Some(one.0).filter(|p| !unsafe { hook::dead(*p) }),
-                            Some(their),
-                        )
+                        // The host's player hit somebody who is ours for now, or
+                        // we did just before they were.
+                        let by = if hit.attacker == YOURS { me } else { their };
+                        (Some(one.0).filter(|p| !unsafe { hook::dead(*p) }), Some(by))
                     } else {
                         let who = (hit.victim == YOURS).then_some(me);
                         (who, copy(hit.attacker))
@@ -1343,7 +1361,7 @@ impl Battle {
                 | Event::NoTalk(_) => {}
                 Event::Swing(door, open) => {
                     let held = self.held(scene.host);
-                    unsafe { self.swings.swing(door, open, &held) };
+                    unsafe { self.swings.swing(door, open, scene.host, &held) };
                 }
                 Event::Loss(id, loss) => {
                     let own = scene.cars.iter().find(|c| c.0 == id).map(|c| c.1);
@@ -1368,21 +1386,27 @@ impl Battle {
             let ours = scene.cars.iter().find(|c| Some(c.0) == scene.ours);
             unsafe { self.obey.step(me, &cars, ours.map(|c| c.1)) };
         }
-        let incoming = link.shots();
-        for shot in incoming.iter().skip(AT_ONCE).filter(|s| s.shooter == MINE) {
-            crate::notice::incoming_shot(shot.weapon, None);
-        }
-        for shot in incoming.into_iter().take(AT_ONCE) {
+        for one in link.shots(AT_ONCE) {
+            let shot = one.shot;
             let shooter = if shot.shooter == MINE {
                 body.filter(|_| !their.is_null()).map(|b| b.handle)
             } else {
                 copy(shot.shooter).map(|c| unsafe { hook::handle(c) })
             };
+            let now = link.time() as u32;
             if shot.shooter == MINE {
                 crate::notice::incoming_shot(shot.weapon, Some(shooter.is_some()));
+                let what = match shooter.is_some() {
+                    true => "shown",
+                    false => "NO-BODY",
+                };
+                crate::notice::shot(what, Some(one.id), one.at, now, &shot);
             }
             if let Some(shooter) = shooter {
                 self.counts.shots[IN] += 1;
+                if let Some(age) = crate::shots::age(one.at, now) {
+                    crate::meter::meters().shown.add(age);
+                }
                 unsafe { hook::fire(shooter, &shot) };
             }
         }

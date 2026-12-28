@@ -1087,6 +1087,7 @@ fn passer(id: u32, seconds: f64, away: f32) -> Raw {
             held: (id == 2).then_some(GUN),
             burning: id == 4,
             carried: false,
+            with: Default::default(),
             joints: Vec::new(),
             reach: Vec::new(),
             away,
@@ -1212,6 +1213,7 @@ fn people_and_cars_move_smoothly() {
             held: None,
             burning: false,
             carried: false,
+            with: Default::default(),
             pose: Moves {
                 bones: 1,
                 total: 1,
@@ -1349,7 +1351,7 @@ fn hits_arrive_once_and_in_order() {
     host.tell_shots([shot; 3]);
     let mut shots = Vec::new();
     wait_for("shots", || {
-        shots.extend(guest.shots());
+        shots.extend(guest.shots(usize::MAX).into_iter().map(|n| n.shot));
         shots.len() == 3
     });
     assert_eq!(shots, [shot; 3]);

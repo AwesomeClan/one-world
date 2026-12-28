@@ -26,7 +26,7 @@ const PAGE: usize = 4096;
 pub(super) const THREAD_NOW: usize = 0x4F6_1E80;
 /// A script by that number, null when it is gone.
 pub(super) const THREAD: usize = 0x4F6_1F30;
-const SCRIPT_NAME: usize = 0x2B8;
+pub(super) const SCRIPT_NAME: usize = 0x2B8;
 
 /// Who called first since it was quiet.
 #[derive(Default)]

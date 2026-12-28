@@ -3,10 +3,12 @@
 
 use crate::clock::Moment;
 use crate::crowd::{self, Raw, RawCar, Seen, SeenCar, Shown, ShownCar, Stage, Teller};
-use crate::fight::{Event, Inbox, MOST_SHOTS, Outbox, Shot, pack_shots, read_shots};
+use crate::fight::{Event, Inbox, MINE, Outbox, Shot};
+use crate::meter::{PLAYER, STREET, Why, meters};
 use crate::playback::Playback;
 use crate::saves;
 use crate::seal::{self, Opened, Refused, Seal};
+use crate::shots::{Numbered, Sent, ShotsIn, ShotsOut};
 use crate::wire::{self, Assembler, Id, Packet, Player};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -128,8 +130,8 @@ struct Shared {
     /// What must reach the other side, and what came from there.
     outbox: Mutex<Outbox>,
     inbox: Mutex<Inbox>,
-    shots_out: Mutex<Vec<Shot>>,
-    shots_in: Mutex<Vec<Shot>>,
+    shots_out: Mutex<ShotsOut>,
+    shots_in: Mutex<ShotsIn>,
     /// The other side started again and knows nothing.
     anew: AtomicBool,
     counts: Counts,
@@ -163,7 +165,7 @@ impl Link {
         let time = if self.shared.host {
             Some(now)
         } else {
-            locked(&self.shared.ahead).map(|ahead| now.saturating_add_signed(ahead))
+            self.shared.there(now)
         };
         time.map_or(0, |t| (t / 1000).max(1))
     }
@@ -259,6 +261,11 @@ impl Link {
         self.shared.connected()
     }
 
+    /// See `Seal::packets`.
+    pub fn packets(&self) -> (u64, u64) {
+        locked(&self.shared.seal).packets()
+    }
+
     /// The host's side.
     pub fn offer_saves(&self, bytes: Vec<u8>) {
         if let Some(id) = id_of(&bytes) {
@@ -287,14 +294,18 @@ impl Link {
     /// Never waits: a player that can't go out now is old news anyway.
     pub fn send(&self, player: Player) {
         let out = Out::Player(Box::new(player));
-        let _ = self.out.try_send((self.moment().world, out));
+        if self.out.try_send((self.moment().world, out)).is_err() {
+            meters().skipped[PLAYER] += 1;
+        }
     }
 
     /// The host's side: everyone and every car around, at this moment. The
     /// guest's: those of the host's people whom it has.
     pub fn send_street(&self, cars: Vec<RawCar>, people: Vec<Raw>) {
         let out = Out::Street(cars, people);
-        let _ = self.out.try_send((self.moment().world, out));
+        if self.out.try_send((self.moment().world, out)).is_err() {
+            meters().skipped[STREET] += 1;
+        }
     }
 
     /// Reaches the other side, or they are gone.
@@ -317,19 +328,57 @@ impl Link {
         events
     }
 
+    /// Reach the other side once each, if they do so before they are too old.
     pub fn tell_shots(&self, shots: impl IntoIterator<Item = Shot>) {
-        let mut out = locked(&self.shared.shots_out);
-        let room = MOST_SHOTS.saturating_sub(out.len());
-        for shot in shots.into_iter().take(room) {
-            if shot.shooter == crate::fight::MINE {
-                crate::notice::shot_queue(true, true);
+        if !self.connected() {
+            return;
+        }
+        let (at, now) = (self.time() as u32, Instant::now());
+        for shot in shots {
+            let ours = shot.shooter == MINE;
+            if !crate::shots::is_sane(&shot) {
+                meters().unfit += 1;
+                if ours {
+                    crate::notice::shot("UNFIT", None, at, at, &shot);
+                }
+                continue;
             }
-            out.push(shot);
+            let id = locked(&self.shared.shots_out).add(shot, at, now);
+            if id.is_none() {
+                meters().no_room += 1;
+            }
+            if ours {
+                crate::notice::shot_queue(id.is_some(), true);
+                let what = if id.is_some() { "sent" } else { "NO-ROOM" };
+                crate::notice::shot(what, id, at, at, &shot);
+            }
         }
     }
 
-    pub fn shots(&self) -> Vec<Shot> {
-        std::mem::take(&mut *locked(&self.shared.shots_in))
+    /// The friend's shots to show now, at most so many; the rest is there in
+    /// the next frame.
+    pub fn shots(&self, most: usize) -> Vec<Numbered> {
+        let now = self.time() as u32;
+        let (shots, late) = locked(&self.shared.shots_in).take(most, now);
+        meters().late += late.len() as u32;
+        for one in late.iter().filter(|n| n.shot.shooter == MINE) {
+            crate::notice::incoming_shot(one.shot.weapon, None);
+            crate::notice::shot("TOO-LATE", Some(one.id), one.at, now, &one.shot);
+        }
+        shots
+    }
+
+    /// What became of our shots since the last look, and those on the way now:
+    /// how many, and for how long the oldest.
+    pub fn shots_sent(&self) -> (Sent, Option<(usize, Duration)>) {
+        let mut out = locked(&self.shared.shots_out);
+        let waits = out.waits(Instant::now());
+        (std::mem::take(&mut out.sent), waits)
+    }
+
+    /// See `crowd::Sums`; they begin anew.
+    pub fn street_sums(&self) -> crowd::Sums {
+        std::mem::take(&mut locked(&self.shared.stage).sums)
     }
 
     /// The people and cars that belong to the friend `friend` gave last, `None`
@@ -480,6 +529,71 @@ impl Shared {
         self.start.elapsed().as_micros() as u64
     }
 
+    /// The same moment by the friend's clock, once that is known.
+    fn there(&self, now: u64) -> Option<u64> {
+        locked(&self.ahead).map(|ahead| now.saturating_add_signed(ahead))
+    }
+
+    /// Something that came in is no good.
+    fn refuse(&self, why: Why) {
+        self.counts.refused.fetch_add(1, Ordering::Relaxed);
+        meters().refuse(why);
+    }
+
+    /// A whole moment came in that the friend's game had at `sent`.
+    fn came(&self, which: usize, sent: u64, last: &mut Option<u64>) {
+        let now = self.now();
+        let there = self.there(now);
+        let before = last.replace(now);
+        let mut meters = meters();
+        if let Some(there) = there {
+            meters.way[which].between(sent, there);
+        }
+        if let Some(before) = before {
+            meters.gap[which].between(before, now);
+        }
+    }
+
+    /// The friend's shots, and the answer to them.
+    fn shots(&self, oldest: u32, data: &[u8]) {
+        let (come, (next, more)) = {
+            let mut list = locked(&self.shots_in);
+            let Some(come) = list.add(oldest, data) else {
+                drop(list);
+                return self.refuse(Why::Shots);
+            };
+            (come, list.answer())
+        };
+        self.say(&Packet::GotShots { next, more });
+        for _ in 0..come.bad {
+            self.refuse(Why::Shots);
+        }
+        let now = self.now();
+        let now = if self.host {
+            Some(now)
+        } else {
+            self.there(now)
+        };
+        let now = now.map_or(0, |t| (t / 1000).max(1)) as u32;
+        {
+            let mut meters = meters();
+            meters.new += come.new.len() as u32;
+            meters.double += come.double;
+            meters.bad += come.bad;
+            meters.full += come.full.len() as u32;
+            for age in come.new.iter().filter_map(|n| crate::shots::age(n.at, now)) {
+                meters.came.add(age);
+            }
+        }
+        for (list, room) in [(&come.new, true), (&come.full, false)] {
+            for one in list.iter().filter(|n| n.shot.shooter == MINE) {
+                crate::notice::shot_queue(room, false);
+                let what = if room { "came" } else { "NO-ROOM" };
+                crate::notice::shot(what, Some(one.id), one.at, now, &one.shot);
+            }
+        }
+    }
+
     fn connected(&self) -> bool {
         let heard = self.heard.load(Ordering::Relaxed);
         heard != 0 && self.now().saturating_sub(heard) < SILENT_US
@@ -551,11 +665,11 @@ impl Shared {
         }
     }
 
-    /// Events that are new or were not answered, and the last shots.
+    /// Events and shots that are new or were not answered.
     fn flush(&self) {
-        let shots = std::mem::take(&mut *locked(&self.shots_out));
         if !self.connected() {
             locked(&self.outbox).clear();
+            locked(&self.shots_out).clear();
             return;
         }
         let events = locked(&self.outbox).send(Instant::now());
@@ -563,8 +677,13 @@ impl Shared {
             let data = &data;
             self.say(&Packet::Events { first, count, data });
         }
-        if !shots.is_empty() {
-            self.say(&Packet::Shots(&pack_shots(&shots)));
+        let trip = Duration::from_micros(self.counts.round_trip.load(Ordering::Relaxed));
+        // All that are due fit into so many.
+        for _ in 0..3 {
+            let due = locked(&self.shots_out).send(Instant::now(), trip);
+            let Some((oldest, data)) = due else { break };
+            let data = &data;
+            self.say(&Packet::Shots { oldest, data });
         }
         if let Some(parts) = crate::bars::next() {
             self.say(&Packet::Bars(parts));
@@ -638,6 +757,11 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
         if shared.anew.swap(false, Ordering::Relaxed) {
             teller = Teller::default();
         }
+        let which = match out {
+            Out::Player(_) => PLAYER,
+            Out::Street(..) => STREET,
+        };
+        meters().queue[which].between(sent, shared.now());
         let (bytes, street) = match out {
             Out::Player(player) => (wire::pack(&player), false),
             Out::Street(cars, people) => {
@@ -669,6 +793,7 @@ fn receive(shared: &Shared) {
     let mut buffer = [0u8; 2048];
     let mut parts = Assembler::default();
     let mut streets = Assembler::default();
+    let mut last = [None; 2];
     loop {
         // Windows also reports here that the other side is not there yet.
         let Ok((len, from)) = shared.socket.recv_from(&mut buffer) else {
@@ -683,11 +808,14 @@ fn receive(shared: &Shared) {
                     *locked(&shared.found) = Some(from);
                     parts = Assembler::default();
                     streets = Assembler::default();
+                    last = [None; 2];
                     *locked(&shared.playback) = Playback::default();
                     *locked(&shared.stage) = Stage::default();
                     *locked(&shared.ahead) = None;
                     locked(&shared.outbox).clear();
                     *locked(&shared.inbox) = Inbox::default();
+                    locked(&shared.shots_out).clear();
+                    *locked(&shared.shots_in) = ShotsIn::default();
                     shared.anew.store(true, Ordering::Relaxed);
                 }
                 if answer {
@@ -697,10 +825,14 @@ fn receive(shared: &Shared) {
             }
             Ok(Opened::Data(data)) => data,
             Err(why) => {
-                if let Refused::OtherVersion(v) = why {
-                    c.other_version.store(v.into(), Ordering::Relaxed);
-                }
-                c.refused.fetch_add(1, Ordering::Relaxed);
+                shared.refuse(match why {
+                    Refused::NotOurs => Why::Foreign,
+                    Refused::OtherVersion(v) => {
+                        c.other_version.store(v.into(), Ordering::Relaxed);
+                        Why::Version
+                    }
+                    Refused::Locked => Why::Locked,
+                });
                 continue;
             }
         };
@@ -709,9 +841,7 @@ fn receive(shared: &Shared) {
         shared.heard.store(shared.now().max(1), Ordering::Relaxed);
         c.got_bytes.fetch_add(len as u64, Ordering::Relaxed);
         match wire::read(&data) {
-            None => {
-                c.refused.fetch_add(1, Ordering::Relaxed);
-            }
+            None => shared.refuse(Why::Packet),
             Some(Packet::Hello { game, host, log }) => {
                 if shared.host {
                     crate::diary::told(log);
@@ -736,9 +866,7 @@ fn receive(shared: &Shared) {
                 let next = locked(&shared.inbox).add(first, count, data);
                 match next {
                     Some(next) => shared.say(&Packet::Got(next)),
-                    None => {
-                        c.refused.fetch_add(1, Ordering::Relaxed);
-                    }
+                    None => shared.refuse(Why::Events),
                 }
             }
             Some(Packet::Got(next)) => {
@@ -753,22 +881,12 @@ fn receive(shared: &Shared) {
             }
             Some(Packet::LogGot { run, next }) => crate::diary::got(run, next),
             Some(Packet::Bars(parts)) => crate::bars::heard(parts),
-            Some(Packet::Shots(data)) => match read_shots(data) {
-                Some(shots) => {
-                    let mut all = locked(&shared.shots_in);
-                    // The game may be loading and take none for a while.
-                    let room = all.len() < 4 * MOST_SHOTS;
-                    for _ in shots.iter().filter(|s| s.shooter == crate::fight::MINE) {
-                        crate::notice::shot_queue(room, false);
-                    }
-                    if room {
-                        all.extend(shots);
-                    }
-                }
-                None => {
-                    c.refused.fetch_add(1, Ordering::Relaxed);
-                }
-            },
+            Some(Packet::Shots { oldest, data }) => shared.shots(oldest, data),
+            Some(Packet::GotShots { next, more }) => {
+                let took = locked(&shared.shots_out).got(next, more, Instant::now());
+                let mut meters = meters();
+                took.into_iter().for_each(|t| meters.answered.add(t));
+            }
             Some(Packet::Part {
                 street: true,
                 number,
@@ -781,14 +899,13 @@ fn receive(shared: &Shared) {
                 let Some((sent, bytes)) = whole else {
                     continue;
                 };
+                shared.came(STREET, sent, &mut last[STREET]);
                 match crowd::unpack(&bytes) {
                     Some(news) => {
                         c.streets.fetch_add(1, Ordering::Relaxed);
                         locked(&shared.stage).add(sent, news);
                     }
-                    None => {
-                        c.refused.fetch_add(1, Ordering::Relaxed);
-                    }
+                    None => shared.refuse(Why::Street),
                 }
             }
             Some(Packet::Part {
@@ -802,8 +919,9 @@ fn receive(shared: &Shared) {
                 let whole = parts.add(number, sent, index, count, data);
                 c.lost.store(parts.lost, Ordering::Relaxed);
                 let Some((sent, bytes)) = whole else { continue };
+                shared.came(PLAYER, sent, &mut last[PLAYER]);
                 let Some(player) = wire::unpack(&bytes) else {
-                    c.refused.fetch_add(1, Ordering::Relaxed);
+                    shared.refuse(Why::Player);
                     continue;
                 };
                 c.got_players.fetch_add(1, Ordering::Relaxed);

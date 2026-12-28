@@ -6,6 +6,7 @@ use crate::garage::Someone;
 use crate::hook::{self, Handle};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Existing contact and handoff decisions, on the script thread only.
@@ -36,7 +37,7 @@ pub(crate) fn event(id: u32, kind: &str, reason: &str) {
 }
 
 // Local observed, out of range, queued, received, receive overflow,
-// replay attempted, missing body, frame cap. Only player shots.
+// replay attempted, missing body, too late. Only player shots.
 static SHOTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static WEAPONS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 fn count(i: usize) {
@@ -65,6 +66,38 @@ pub(crate) fn incoming_shot(weapon: u32, replay: Option<bool>) {
         Some(false) => 6,
         None => 7,
     });
+}
+
+/// One shot of a player on its way: the same number in both logs. Any thread.
+pub(crate) fn shot(what: &str, id: Option<u32>, at: u32, now: u32, shot: &crate::fight::Shot) {
+    /// Lines a second: a machine gun must not fill the log.
+    const MOST: u32 = 8;
+    static BUDGET: Mutex<Option<(Instant, u32, u32)>> = Mutex::new(None);
+    let begun = Instant::now();
+    let left = {
+        let mut budget = BUDGET.lock().unwrap_or_else(PoisonError::into_inner);
+        let (since, lines, left) = budget.get_or_insert((begun, 0, 0));
+        if begun - *since >= Duration::from_secs(1) {
+            (*since, *lines) = (begun, 0);
+        }
+        *lines += 1;
+        if *lines > MOST {
+            *left += 1;
+            return;
+        }
+        std::mem::take(left)
+    };
+    let role = if crate::HOST.load(Ordering::Relaxed) {
+        "host"
+    } else {
+        "guest"
+    };
+    let id = id.map_or_else(|| "-".into(), |id| id.to_string());
+    let age = crate::shots::age(at, now).map_or_else(|| "?".into(), |a| a.as_millis().to_string());
+    crate::say(&format!(
+        "sense shot t={now} pc={role} id={id} what={what} age_ms={age} weapon={:x} from={:.1?} to={:.1?} skipped={left}",
+        shot.weapon, shot.from, shot.to
+    ));
 }
 
 #[derive(Default)]
@@ -240,13 +273,13 @@ impl Notices {
                     overflow,
                     replayed,
                     missing,
-                    cap,
+                    late,
                 ] = shots;
                 let [tried, allowed, requested] = hook::hook_player::watch_counts();
                 let [ours, theirs]: [u32; 2] =
                     std::array::from_fn(|i| WEAPONS[i].load(Ordering::Relaxed));
                 crate::say(&format!(
-                    "sense totals t={clock} pc={role} nearby={} watch={tried}/{allowed}/{requested} local_shots={seen} far={far} queued={queued} peer_received={received} overflow={overflow} replay_calls={replayed} missing={missing} frame_cap={cap} last_weapon={ours:x}/{theirs:x}",
+                    "sense totals t={clock} pc={role} nearby={} watch={tried}/{allowed}/{requested} local_shots={seen} far={far} queued={queued} peer_received={received} overflow={overflow} replay_calls={replayed} missing={missing} late={late} last_weapon={ours:x}/{theirs:x}",
                     near.len()
                 ));
             }

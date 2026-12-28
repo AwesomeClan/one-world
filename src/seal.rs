@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 const MAGIC: [u8; 4] = *b"1WLD";
 /// Other versions are refused, so both sides always mean the same.
-pub const VERSION: u8 = 20;
+pub const VERSION: u8 = 21;
 /// Magic, version, kind, session, number.
 const HEAD: usize = 30;
 const TAG: usize = 16;
@@ -236,6 +236,8 @@ struct Peer {
     sent: u64,
     into: Key,
     seen: Seen,
+    /// Packets of theirs that came in.
+    got: u64,
 }
 
 pub struct Seal {
@@ -302,6 +304,13 @@ impl Seal {
         self.peer.is_some()
     }
 
+    /// How many packets the friend sent since they are there, as far as we
+    /// know, and how many of them came in.
+    pub fn packets(&self) -> (u64, u64) {
+        let peer = self.peer.as_ref();
+        peer.map_or((0, 0), |p| (p.seen.newest, p.got))
+    }
+
     fn write(kind: u8, me: &Session, number: u64, key: &Key, data: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(data.len() + EXTRA);
         out.extend(MAGIC);
@@ -366,6 +375,7 @@ impl Seal {
                 }
                 let data = peer.into.unlock(&nonce(number), head, data, tag)?;
                 peer.seen.note(number);
+                peer.got += 1;
                 Some(Opened::Data(data))
             }
             _ => None,
@@ -386,6 +396,7 @@ impl Seal {
                 sent: 0,
                 into: self.data_key(&from, &self.me)?,
                 seen: Seen::default(),
+                got: 0,
             };
             self.old
                 .extend(self.peer.replace(peer).map(|before| before.session));

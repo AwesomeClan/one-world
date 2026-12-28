@@ -2,7 +2,7 @@
 //! guest's game gets none of its own while it shows copies of the host's.
 
 use crate::car::{Car, Seat, lean_of, place_of, turn_of};
-use crate::crowd::{Held, Joints, Raw, RawCar, Seen, Shown, ShownCar, is_car};
+use crate::crowd::{Held, Joints, Raw, RawCar, Seen, Shown, ShownCar, With, is_car};
 use crate::fight::{About, Looks};
 use crate::garage::{Garage, Someone};
 use crate::hook::{self, Dressing, Handle, List};
@@ -10,7 +10,7 @@ use crate::skeleton::{Skeleton, Source, seen_from};
 use crate::solid;
 use crate::wire::Clothes;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Between two messages about the street.
@@ -96,6 +96,8 @@ const CALM: Duration = Duration::from_secs(5);
 const AWAY: f32 = 28.0;
 const THEIRS: f32 = 5.0;
 const FAR: f32 = 110.0;
+/// So long after the guest last had to do with somebody they still do.
+const DEALS: Duration = Duration::from_millis(1500);
 /// How often it is looked whether somebody is calm.
 const MOODS: Duration = Duration::from_millis(200);
 /// Metres up to which the guest talks to people, and aims at them.
@@ -112,8 +114,104 @@ const POLICE: [u32; 5] = [
 
 const PEOPLE: usize = 3;
 
-/// Where somebody was put last: the place, the way they look, how they lie.
-type Put = ([f32; 3], f32, Option<[f32; 4]>);
+/// Where somebody is put: the place, the way they look, how they lie.
+type At = ([f32; 3], f32, Option<[f32; 4]>);
+
+/// Somebody who is shown as the other game has them.
+struct Put {
+    /// Where that was last.
+    at: At,
+    /// How far this game had them from there when that began, how much further
+    /// turned, and when it began: they glide over and do not jump.
+    glide: Option<([f32; 3], f32, Instant)>,
+}
+
+/// Up to so many metres somebody glides, and for so long.
+const GLIDES: f32 = 2.5;
+const GLIDE: Duration = Duration::from_millis(300);
+
+/// Only one game runs somebody. The other one only shows them, and there they
+/// may do nothing by themselves: they would pull against what is shown and
+/// shake. The game's own calm is not enough, they still run from a gun.
+#[derive(Default)]
+struct Reins {
+    looked: Option<Instant>,
+    /// When they were stopped last, and how often lately.
+    pulled: Option<Instant>,
+    many: u8,
+}
+
+/// How often it is looked, how long there is between two stops at first and
+/// after some, and for how long they get no chance to begin again.
+const REIN: Duration = Duration::from_millis(150);
+const REINS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(2000)];
+const REINED: Duration = Duration::from_millis(3000);
+
+/// What had to be put right since the last line in the log: how often somebody
+/// was stopped, how often this game had moved somebody it only shows, and the
+/// farthest of it in metres.
+#[derive(Clone, Copy, Default)]
+struct Strays {
+    stopped: u32,
+    moved: u32,
+    most: f32,
+}
+static STRAYED: Mutex<Strays> = Mutex::new(Strays {
+    stopped: 0,
+    moved: 0,
+    most: 0.0,
+});
+
+fn strayed() -> MutexGuard<'static, Strays> {
+    STRAYED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For the log, `None` when nothing was wrong.
+pub fn strays() -> Option<String> {
+    let s = std::mem::take(&mut *strayed());
+    (s.stopped + s.moved > 0).then(|| {
+        format!(
+            "  people only shown here: acted by themselves and were stopped {} times, moved by \
+             this game {} times, at most {:.2} m",
+            s.stopped, s.moved, s.most
+        )
+    })
+}
+
+impl Reins {
+    /// Stops them if they do something by themselves, and says whether it did.
+    unsafe fn hold(&mut self, who: Handle) -> bool {
+        let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t| t.elapsed() < d);
+        if within(self.looked, REIN) {
+            return false;
+        }
+        self.looked = Some(Instant::now());
+        if !unsafe { hook::acts(who) } {
+            if !self.is_wild() {
+                self.many = 0;
+            }
+            return false;
+        }
+        // Once and again, but not for ever: ending something that has not
+        // begun is not good for the game.
+        if within(self.pulled, REINS[usize::from(self.many >= 5)]) {
+            return false;
+        }
+        self.pulled = Some(Instant::now());
+        self.many = self.many.saturating_add(1);
+        strayed().stopped += 1;
+        unsafe {
+            hook::mirror_body(who);
+            hook::stand_still(who);
+        }
+        true
+    }
+
+    /// They were stopped just now.
+    fn is_wild(&self) -> bool {
+        self.pulled.is_some_and(|t| t.elapsed() < REINED)
+    }
+}
 
 /// Since when somebody has been calm, and when that was looked at.
 struct Mood {
@@ -139,6 +237,12 @@ struct Loan {
     drawn: bool,
     /// Their weapon, 0 for none.
     weapon: u32,
+    /// The guest's game told about them, and since then this one runs them no
+    /// more. Until then nobody would: they would freeze in the middle of it.
+    held: bool,
+    /// What they have to do with the friend, as told last.
+    with: With,
+    reins: Reins,
 }
 
 /// Who the players are in this frame, for the host's side of that.
@@ -195,6 +299,7 @@ struct PersonCopy {
     called: Option<Instant>,
     said: u32,
     put: Option<Put>,
+    reins: Reins,
     /// Nobody can bump into the dead.
     dead: bool,
     /// When the fire on them was looked at last.
@@ -203,6 +308,15 @@ struct PersonCopy {
     /// When we were last seen dragging them out of a car.
     pulled: Option<Instant>,
     wears: Option<Arc<Clothes>>,
+}
+
+/// One of the guest's own who has the same name as one of the host's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    /// The host's number.
+    pub id: u32,
+    pub handle: Handle,
+    pub model: u64,
 }
 
 struct Order {
@@ -286,6 +400,10 @@ pub struct Street {
     requests: BackgroundRequests,
     /// Whom this game has itself.
     left_out: Vec<u32>,
+    /// Who of this game is to be the body of one of the host's, and what the
+    /// host's people look like.
+    stands: Vec<Stand>,
+    models: Vec<(u32, u64)>,
     pub(crate) reserved: Option<u32>,
     /// Once the local grab starts, traffic snapshots must not move the door.
     pub(crate) grabbed: Option<u32>,
@@ -438,6 +556,7 @@ unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Opt
                 held: (away <= PARTS).then(|| gun_of(person)).flatten(),
                 burning: hook::spare_handle(person).is_some_and(|h| hook::burning(h)),
                 carried: false,
+                with: With::Nothing,
                 joints: Vec::new(),
                 reach: Vec::new(),
                 away,
@@ -448,26 +567,72 @@ unsafe fn seen(id: u32, person: *const u8, away: f32, seat: Option<Seat>) -> Opt
     }
 }
 
-/// So far somebody may be from where they are in the other game.
-const ASIDE: f32 = 0.1;
+/// So far somebody may be from where they are in the other game, in metres
+/// along the ground, up or down, and in radians.
+const ASIDE: f32 = 0.05;
+const HIGHER: f32 = 0.4;
+const TURNED: f32 = 0.1;
+
+/// The short way from one heading to another.
+fn turn(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+/// What is left of a glide: all of it at first, nothing at the end.
+fn left(begun: Instant) -> f32 {
+    let part = begun.elapsed().as_secs_f32() / GLIDE.as_secs_f32();
+    let part = part.clamp(0.0, 1.0);
+    1.0 - part * part * (3.0 - 2.0 * part)
+}
 
 /// Puts somebody where they are in the other game, if they moved there.
 unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>) {
-    let now = (to.place, to.heading, to.lean);
-    let from = place_of(&unsafe { hook::matrix(person) });
+    let matrix = unsafe { hook::matrix(person) };
+    let (from, heading) = (place_of(&matrix), matrix[0][1].atan2(matrix[1][1]));
+    let glide = match last {
+        Some(put) => put.glide.filter(|g| g.2.elapsed() < GLIDE),
+        None => {
+            let off = [0, 1, 2].map(|i| from[i] - to.place[i]);
+            let long = crate::skeleton::apart(from, to.place);
+            (!to.dead && (ASIDE..GLIDES).contains(&long))
+                .then(|| (off, turn(to.heading, heading), Instant::now()))
+        }
+    };
+    let now: At = match glide {
+        Some((off, turned, begun)) => {
+            let left = left(begun);
+            let place = [0, 1, 2].map(|i| to.place[i] + off[i] * left);
+            (place, to.heading + turned * left, to.lean)
+        }
+        None => (to.place, to.heading, to.lean),
+    };
+    let was = last.replace(Put { at: now, glide });
+    if let Some(was) = &was {
+        // Nobody but this game's own ideas moves them between two frames.
+        let own = flat(from, was.at.0);
+        if own > ASIDE && !to.dead {
+            let mut strayed = strayed();
+            strayed.moved += 1;
+            strayed.most = strayed.most.max(own);
+        }
+    }
+    let (place, turned, _) = now;
     // Also back to where they were, if something here moved them.
-    let there = flat(from, to.place) < ASIDE && (from[2] - to.place[2]).abs() < 4.0 * ASIDE;
-    if last.replace(now) == Some(now) && there {
+    let there = flat(from, place) < ASIDE
+        && (from[2] - place[2]).abs() < HIGHER
+        && (to.lean.is_some() || turn(heading, turned).abs() < TURNED);
+    if there && was.is_some_and(|was| was.at == now) {
         return;
     }
-    let far = flat(from, to.place) >= 20.0 || (from[2] - to.place[2]).abs() >= 20.0;
+    let far = flat(from, place) >= 20.0 || (from[2] - place[2]).abs() >= 20.0;
     unsafe {
-        if !hook::place(person, to.place, to.heading, far, true) {
+        if !hook::place(person, place, turned, far, true) {
             *last = None;
             return;
         }
         if let Some(lean) = to.lean {
-            hook::lay(person, to.place, lean);
+            hook::lay(person, place, lean);
         }
     }
 }
@@ -499,6 +664,7 @@ impl PersonCopy {
             called: None,
             said: 0,
             put: None,
+            reins: Reins::default(),
             dead: false,
             fire: None,
             asked_seat: None,
@@ -598,7 +764,7 @@ impl PersonCopy {
                 && still
                 && !ours
                 && to.seat.is_none()
-                && self.put != Some(now)
+                && self.put.as_ref().is_none_or(|p| p.at != now)
                 && crate::skeleton::apart(here, to.place) > ASTRAY
                 && hook::vehicle_of(self.own).is_null()
             {
@@ -612,6 +778,17 @@ impl Street {
     /// Copies of these are not made: this game has the same people itself.
     pub fn leave_out(&mut self, ids: &[u32]) {
         self.left_out = ids.to_vec();
+    }
+
+    /// These of this game are the host's from now on, and all others that were
+    /// are this game's again.
+    pub fn stand_in(&mut self, who: Vec<Stand>) {
+        self.stands = who;
+    }
+
+    /// The model of one of the host's who was told about last.
+    pub fn told_model(&self, id: u32) -> Option<u64> {
+        self.models.iter().find(|m| m.0 == id).map(|m| m.1)
     }
 
     /// Who this is: the number of the game that has them, whether that is ours,
@@ -977,6 +1154,10 @@ impl Street {
             let people: Vec<&Shown> = people
                 .iter()
                 .filter(|p| scene.live && away(p.place) <= KEEP)
+                .collect();
+            self.stands(&people, scene);
+            let people: Vec<&Shown> = people
+                .into_iter()
                 // One of theirs who lives here now stays.
                 .filter(|p| {
                     let here = |c: &PersonCopy| c.id == p.id && c.ours.is_some();
@@ -1299,9 +1480,11 @@ impl Street {
                 .map_or(f32::INFINITY, |h| crate::skeleton::apart(h, to.place));
             let near = apart < TALKS;
             let free = scene.live && to.seat.is_none() && !to.dead && scene.me.is_some();
-            let available = free && near;
+            let close = free && near;
+            // Whoever just did something by themselves gets no chance to.
+            let available = close && !copy.reins.is_wild();
             // Bumping into somebody is a thing to notice, too.
-            let touched = available
+            let touched = close
                 && copy.ours.is_none()
                 && apart < REACH
                 && copy.called.is_none_or(|t| t.elapsed() >= CONTACT)
@@ -1309,7 +1492,7 @@ impl Street {
                     apart < PRESSED || unsafe { hook::touch(copy.handle, me.handle) }
                 });
             let target = touched
-                || available && [focus, foe].contains(&copy.person)
+                || close && [focus, foe].contains(&copy.person)
                 || free && apart < AIMS && aim == copy.person;
             if let Some(mood) = &mut copy.ours {
                 let place = place_of(&unsafe { hook::matrix(copy.person) });
@@ -1392,6 +1575,10 @@ impl Street {
                 unsafe { hook::bump(copy.handle, !to.dead) };
             }
             let inside = unsafe { hook::vehicle_of(copy.own) };
+            if inside.is_null() && !to.dead && unsafe { copy.reins.hold(copy.handle) } {
+                // Calm again, and not stopped once more in the next frame.
+                copy.available = false;
+            }
             if let Some((seat, (_, handle, vehicle))) =
                 to.seat.and_then(|(id, seat): Seat| Some((seat, car(id)?)))
             {
@@ -1488,12 +1675,13 @@ impl Street {
             } else if let (About::Fights, Some(us)) = (about, us) {
                 hook::fight(copy.handle, us);
             } else if copy.rest.is_some_and(|(_, t)| t.elapsed() < RESTS)
-                && let Some((_, heading, _)) = copy.put
+                && let Some(put) = &copy.put
             {
-                hook::wander(copy.handle, heading);
+                hook::wander(copy.handle, put.at.1);
             }
         }
         copy.put = None;
+        copy.reins = Reins::default();
         true
     }
 
@@ -1515,7 +1703,7 @@ impl Street {
     ///
     /// # Safety
     /// See `refresh`.
-    pub unsafe fn tell_ours(&mut self, here: [f32; 3]) -> Option<Vec<Raw>> {
+    pub unsafe fn tell_ours(&mut self, here: [f32; 3], me: Handle) -> Option<Vec<Raw>> {
         let hands = &self.hands;
         let told = |p: &PersonCopy| p.ours.is_some() || p.fell && hands.contains_key(&p.id);
         let some = self.people.iter().any(told);
@@ -1528,6 +1716,14 @@ impl Street {
             let away = flat(place_of(&hook::matrix(p.person)), here);
             let mut raw = seen(p.id, p.person, away, None)?;
             raw.seen.carried = raw.seen.dead && self.in_hands(p.id);
+            if let Some(mood) = p.ours.as_ref().filter(|_| !raw.seen.dead) {
+                raw.seen.with = match () {
+                    () if hook::is_after(p.handle, me) => With::Fights,
+                    () if hook::acts(p.handle) => With::Flees,
+                    () if mood.calm.elapsed() < DEALS => With::Deals,
+                    () => With::Nothing,
+                };
+            }
             Some(raw)
         });
         Some(raw.collect())
@@ -1797,8 +1993,6 @@ impl Street {
                 return denied(why);
             }
             let health = hook::health(person);
-            hook::mirror_body(handle);
-            hook::stand_still(handle);
             let about = match () {
                 () if how.flees => About::Flees,
                 () if at_us => About::Fights,
@@ -1827,17 +2021,26 @@ impl Street {
                     put: None,
                     drawn: arms.1,
                     weapon: arms.0,
+                    held: false,
+                    with: match about {
+                        About::Nothing if asked => With::Deals,
+                        About::Nothing => With::Nothing,
+                        About::Flees => With::Flees,
+                        About::Fights => With::Fights,
+                    },
+                    reins: Reins::default(),
                 },
             );
         }
         true
     }
 
-    /// The guest does not have them any more.
+    /// The guest does not have them any more. What they had to do with the
+    /// `friend` goes on here.
     ///
     /// # Safety
     /// See `refresh`.
-    pub(crate) unsafe fn end_loan(&mut self, id: u32, health: Option<u8>) {
+    pub(crate) unsafe fn end_loan(&mut self, id: u32, health: Option<u8>, friend: Option<Handle>) {
         let Some(loan) = self.lent.remove(&id) else {
             return;
         };
@@ -1851,12 +2054,23 @@ impl Street {
                 return;
             }
             let handle = hook::handle(person);
-            hook::release_copy(handle);
+            if loan.held {
+                hook::release_copy(handle);
+            }
             if let Some(health) = health.filter(|h| *h != 0 && *h < loan.health) {
                 hook::set_health(person, handle, health);
             }
-            if let Some((_, heading, _)) = loan.put {
-                hook::wander(handle, heading);
+            match (loan.with, friend) {
+                // This game never stopped running them, or what just happened
+                // to them here comes first.
+                _ if loan.put.is_none() => {}
+                (With::Fights, Some(friend)) => hook::fight(handle, friend),
+                (With::Flees, Some(friend)) => hook::flee(handle, friend),
+                _ => {
+                    if let Some(put) = &loan.put {
+                        hook::wander(handle, put.at.1);
+                    }
+                }
             }
         }
     }
@@ -1908,9 +2122,15 @@ impl Street {
                 if to.is_some() {
                     loan.heard = Instant::now();
                 }
+                if let Some(to) = to {
+                    loan.with = to.with;
+                }
                 let hurt = hook::dead(person) || hook::health(person) < loan.health;
-                let wanted =
-                    wants.contains(&person) && who.aim != Some(*id) && !theirs.holds(*id, now);
+                // Not out of the hands of the friend: two games would take turns
+                // in the middle of a fight.
+                let busy =
+                    loan.with != With::Nothing || who.aim == Some(*id) || theirs.holds(*id, now);
+                let wanted = wants.contains(&person) && !busy;
                 if hurt || wanted {
                     // They have to do with us now, and do not just walk on.
                     loan.put = None;
@@ -1920,6 +2140,13 @@ impl Street {
                     continue;
                 }
                 let Some(to) = to else { continue };
+                let handle = hook::handle(person);
+                if !std::mem::replace(&mut loan.held, true) {
+                    hook::mirror_body(handle);
+                    hook::stand_still(handle);
+                    loan.put = None;
+                }
+                loan.reins.hold(handle);
                 if to.burning {
                     hook::set_burning(hook::handle(person), true);
                     over.push(*id);
@@ -1957,7 +2184,7 @@ impl Street {
                     };
                     crate::say(&format!("grab: {id} is taken from the friend: {why}"));
                 }
-                self.end_loan(id, None);
+                self.end_loan(id, None, who.both[1]);
             }
         }
         if let Some(friend) = who.friend.filter(|_| who.live && !who.scene)

@@ -5,12 +5,13 @@ use one_world::doors::{self, FLAGS, FREE, OPEN, Order, Swings, USE};
 use one_world::fight::{self, Blood, Glass};
 use one_world::fight::{
     Blast, Causes, Dents, Event, Front, Hit, Hurt, Inbox, MINE, Mend, NOBODY, NONE, Outbox, Shot,
-    Verdict, YOURS, pack_shots, read_shots,
+    Verdict, YOURS,
 };
 use one_world::hook::Loose;
 use one_world::lights::{Held, Light, Lights};
 use one_world::map;
 use one_world::marks::{self, MOST_CHANGES, Mark};
+use one_world::shots::{ShotsIn, ShotsOut};
 use one_world::talk::Talk;
 use one_world::trains::{self, Train};
 use std::time::{Duration, Instant};
@@ -363,18 +364,75 @@ fn nonsense_is_refused() {
     assert!(!read(Event::Blast(Blast { kind: -1, ..blast })));
     let place = [f32::INFINITY, 0.0, 0.0];
     assert!(!read(Event::Blast(Blast { place, ..blast })));
+}
 
-    let shot = Shot {
+#[test]
+fn every_shot_comes_once() {
+    let shot = |n: u32| Shot {
+        shooter: n,
+        from: [1.0; 3],
+        to: [2.0; 3],
+        weapon: 4,
+    };
+    let ms = Duration::from_millis;
+    let begun = Instant::now();
+    let (mut out, mut there) = (ShotsOut::default(), ShotsIn::default());
+    let mut dice = 7u32;
+    let mut lost = || {
+        dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        dice >> 30 == 0
+    };
+    let mut shown = Vec::new();
+    for step in 0..400u32 {
+        let now = begun + ms(u64::from(step) * 10);
+        if step < 200 {
+            assert_eq!(out.add(shot(step), 1 + step * 10, now), Some(step));
+        }
+        while let Some((oldest, bytes)) = out.send(now, ms(40)) {
+            if lost() {
+                continue;
+            }
+            // Some come twice.
+            for _ in 0..1 + step % 2 {
+                assert!(there.add(oldest, &bytes).is_some());
+            }
+            let (next, more) = there.answer();
+            if !lost() {
+                out.got(next, more, now);
+            }
+        }
+        let (good, late) = there.take(4, 1 + step * 10);
+        assert!(late.is_empty());
+        shown.extend(good.iter().map(|n| n.shot.shooter));
+    }
+    shown.sort_unstable();
+    assert!(shown.iter().copied().eq(0..200), "{shown:?}");
+    assert_eq!(out.sent.given_up, 0);
+    assert!(out.waits(begun).is_none());
+}
+
+#[test]
+fn one_bad_shot_does_not_hide_the_others() {
+    let now = Instant::now();
+    let (mut out, mut there) = (ShotsOut::default(), ShotsIn::default());
+    let good = Shot {
         shooter: 3,
         from: [1.0; 3],
         to: [2.0; 3],
         weapon: 4,
     };
-    let bytes = pack_shots(&[shot; 500]);
-    let back = read_shots(&bytes).unwrap();
-    assert_eq!(back.len(), one_world::fight::MOST_SHOTS);
-    assert!(back.iter().all(|s| *s == shot));
-    assert!(read_shots(&bytes[..40]).is_none());
+    let to = [f32::NAN, 0.0, 0.0];
+    for one in [good, Shot { to, ..good }, good] {
+        out.add(one, 5, now);
+    }
+    let (oldest, bytes) = out.send(now, Duration::ZERO).unwrap();
+    let come = there.add(oldest, &bytes).unwrap();
+    assert_eq!((come.new.len(), come.bad, come.double), (2, 1, 0));
+    assert_eq!(there.answer(), (3, 0));
+    assert!(there.add(oldest, &bytes[1..]).is_none());
+    // Too old to be shown.
+    let (shown, late) = there.take(9, 5_000);
+    assert_eq!((shown.len(), late.len()), (0, 2));
 }
 
 #[test]
@@ -465,25 +523,72 @@ fn doors_are_told() {
 
 #[test]
 fn doors_that_somebody_pushes() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
     let mut ours = Swings::default();
-    let mut look = |near: &[(u64, f32, bool)]| ours.look(near, &[9]);
-    assert_eq!(look(&[(1, 0.5, true), (2, 0.0, true), (9, 0.0, true)]), []);
-    let open = [(1, 0.55, true), (2, 0.4, true), (9, 0.7, true)];
-    assert_eq!(look(&open), [Event::Swing(2, 40)], "9 is a mission's");
-    assert_eq!(look(&open), [], "said once");
-    // We leave it, it falls shut, and one nobody of us touched moves.
-    let left = [(1, 0.9, false), (2, 0.0, false)];
-    assert_eq!(look(&left), [Event::Swing(2, 0)]);
-    assert_eq!(look(&[(2, 0.6, false)]), []);
-    assert_eq!(look(&[(2, 0.8, true)]), [Event::Swing(2, 80)]);
-    assert_eq!(look(&[]), [Event::Swing(2, 0)], "out of sight");
-    // What they told does not go back to them while it moves.
+    let mut look = |near: &[(u64, f32, bool)], ms| ours.look(near, &[9], at(ms));
+    let shut = [(1, 0.5, true), (2, 0.0, true), (9, 0.0, true)];
+    assert_eq!(look(&shut, 0), []);
+    let open = [(1, 0.51, true), (2, 0.4, true), (9, 0.7, true)];
+    assert_eq!(look(&open, 50), [Event::Swing(2, 40)], "9 is a mission's");
+    assert_eq!(look(&open, 100), [], "said once");
+    // We leave it, it swings shut, and one nobody of us touched moves.
+    let left = |open: f32| [(1, 0.9, false), (2, open, false)];
+    assert_eq!(look(&left(-0.2), 150), [Event::Swing(2, -20)], "both ways");
+    assert_eq!(look(&left(0.03), 200), [Event::Swing(2, 3)]);
+    assert_eq!(look(&left(0.021), 250), [], "too little to tell now");
+    assert_eq!(look(&left(0.0), 300), [Event::Swing(2, 0)]);
+    assert_eq!(look(&left(0.0), 700), [], "still, and nobody's again");
+    assert_eq!(look(&left(0.6), 750), []);
+    assert_eq!(look(&[(2, 0.8, true)], 800), [Event::Swing(2, 80)]);
+    assert_eq!(
+        look(&[(2, 0.812, true)], 850),
+        [],
+        "the last bit has to wait"
+    );
+    assert_eq!(look(&[(2, 0.812, true)], 1200), [Event::Swing(2, 81)]);
+    assert_eq!(look(&[(2, 0.6, true)], 1250), [Event::Swing(2, 60)]);
+    assert_eq!(look(&[], 1300), [Event::Swing(2, 0)], "out of sight");
+}
+
+#[test]
+fn doors_that_follow() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
     let mut theirs = Swings::default();
-    theirs.look(&[(3, 0.0, true)], &[]);
-    theirs.heard(3, 0.7);
-    for open in [0.2, 0.5, 0.7] {
-        assert_eq!(theirs.look(&[(3, open, true)], &[]), []);
+    theirs.look(&[(3, 0.0, true)], &[], start);
+    // It is pushed open and falls shut again, a word each 50 ms.
+    let word = |ms: u64| {
+        let t = ms as f32 / 1000.0;
+        (if t < 0.4 { t * 2.0 } else { 0.8 - (t - 0.4) }).max(0.0)
+    };
+    let (mut was, mut furthest, mut pushed) = (0.0f32, 0.0f32, 0);
+    for ms in (0..3000).step_by(10) {
+        if ms % 50 == 0 && ms <= 1200 {
+            assert!(theirs.heard(3, word(ms), was, false, at(ms)));
+        }
+        for (door, open) in theirs.follow(at(ms)) {
+            assert_eq!(door, 3);
+            assert!((open - was).abs() < 0.04, "a jump at {ms}: {was} to {open}");
+            (was, furthest, pushed) = (open, furthest.max(open), pushed + 1);
+        }
+        if ms <= 1200 {
+            let back = theirs.look(&[(3, was, true)], &[], at(ms));
+            assert_eq!(back, [], "that is theirs");
+        }
     }
+    assert!(furthest > 0.6 && furthest <= 0.8, "{furthest}");
+    assert_eq!(was, 0.0, "shut, not ajar");
+    assert!(pushed < 200, "nothing holds it when it is there: {pushed}");
+    // Then it is ours to push.
+    theirs.look(&[(3, 0.0, true)], &[], at(3000));
+    let back = theirs.look(&[(3, 0.3, true)], &[], at(3050));
+    assert_eq!(back, [Event::Swing(3, 30)]);
+    // Both push the same one: the host keeps it, the guest lets go.
+    assert!(!theirs.heard(3, 0.5, 0.3, true, at(3060)));
+    assert_eq!(theirs.follow(at(3070)), []);
+    assert!(theirs.heard(3, 0.5, 0.3, false, at(3080)));
+    assert_eq!(theirs.look(&[(3, 0.4, true)], &[], at(3100)), []);
 }
 
 #[test]

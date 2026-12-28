@@ -1,5 +1,5 @@
-One World 0.17.18  /  NPC perception diagnostics
-This build adds logging. It does not change how NPCs are intended to react.
+One World 0.17.20  /  NPC perception diagnostics
+This build logs what NPCs notice. Shots reach the other PC more reliably since 0.17.19.
 Use the same build on both PCs. With the game closed, back up the installed
 one-world.dll outside mods, then replace that DLL. Keep your settings.
 
@@ -34,7 +34,7 @@ event tracks requests and ownership decisions. skipped counts suppressed lines.
 totals are cumulative. Compare changes before and after one action.
 watch counts checks, eligible observers and requests. A request is not detection.
 Compare local_shots and queued on the sender with peer_received and replay_calls
-on the other PC. Check far, overflow, missing and frame_cap for dropped work.
+on the other PC. Check far, overflow, missing and late for dropped work.
 A replay call alone does not prove an NPC heard anything.
 Sampling rotates through up to four nearby witnesses per scan within 20 m.
 Unchanged readings repeat periodically. Brief actions may fall between samples.

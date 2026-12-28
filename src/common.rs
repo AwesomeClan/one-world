@@ -13,6 +13,7 @@ use crate::link::Link;
 use crate::map;
 use crate::marks;
 use crate::skeleton::apart;
+use crate::street::Stand;
 use crate::wire::Reader;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -401,6 +402,14 @@ impl Gate {
             start.place
         };
         if start.sort == CASHIER {
+            // The clerks near the host are the host's: another event of ours
+            // would pull at them.
+            if !self.host && apart(place, self.friend) < NEAR {
+                self.note(start.key ^ 1 << 60, || {
+                    what("a clerk near the host, left to them")
+                });
+                return false;
+            }
             let robbed = self.robbed.iter().any(|r| apart(r.0, place) < SHOP);
             if robbed {
                 self.note(start.key, || what("the friend robs that shop"));
@@ -592,8 +601,9 @@ pub fn story_there() -> bool {
 const ROBBERY: std::ops::RangeInclusive<u8> = 2..=6;
 
 /// People with a name of their own whom both games have: at one counter stand
-/// our clerk and a copy of the friend's. The copy is left out, unless the
-/// friend has to do with theirs: then it is ours that is not shown.
+/// our clerk and the friend's. There is only ever one to be seen, and that is
+/// always the one this game made itself, or its shop would have nobody to sell
+/// anything. Together the guest's does as the host's; apart each is its own.
 #[derive(Default)]
 struct Clerks {
     told: Option<(Vec<Known>, Instant)>,
@@ -601,6 +611,13 @@ struct Clerks {
     /// When our player last had to do with one.
     busy: HashMap<u32, Instant>,
     hidden: HashMap<u32, Handle>,
+    /// The guest's: who of ours does as the host's of the same name.
+    stands: HashMap<u32, Handle>,
+    /// Whose model is another one over there, which the log has.
+    unlike: HashSet<u32>,
+    /// The host's: at whose counter the friend's robbery was begun, once for
+    /// each time that the hands are up.
+    begun: HashSet<u32>,
     /// The host's: whose hands are up only because the friend's clerk has them
     /// up.
     raised: HashMap<u32, Handle>,
@@ -758,6 +775,7 @@ impl Clerks {
         ours: &[(u32, &One)],
         all: &[One],
         (aim, body): (Option<u32>, Handle),
+        story: bool,
         now: Instant,
     ) {
         let hit = all
@@ -777,7 +795,9 @@ impl Clerks {
                 let free = || unsafe {
                     world::serves(one.person)
                         && !hook::upset(handle)
-                        && !hook::manner(handle).kept
+                        // Only a mission has to be left alone: whoever sells
+                        // something is held by a script too.
+                        && !(story && hook::manner(handle).kept)
                         && !scared(one.person)
                 };
                 if !known && !free() {
@@ -804,6 +824,9 @@ impl Clerks {
                             }
                         ));
                     }
+                    if shows && !story && self.begun.insert(*name) {
+                        unsafe { Self::begin(one, body) };
+                    }
                     if !shows && unsafe { !hook::upset(handle) } {
                         *since = now;
                         unsafe { self.scare(handle) };
@@ -818,7 +841,26 @@ impl Clerks {
             .extract_if(|_, (handle, last)| now - *last >= Self::STAY_UP || over(*handle));
         for (name, (handle, _)) in done {
             crate::say(&format!("robbery: clerk {name:08x} takes their hands down"));
+            self.begun.remove(&name);
             unsafe { lower(handle) };
+        }
+    }
+
+    /// The game itself says that a shop is robbed when its clerk gives up for a
+    /// player's gun. This one gave up because the mod said so.
+    unsafe fn begin(clerk: &One, body: Handle) {
+        const COUNTER: f32 = 20.0;
+        unsafe {
+            if let Some(shop) = hook::store_near(clerk.place, COUNTER)
+                && shop.state == i32::from(Tills::IDLE)
+                && body != Handle::default()
+            {
+                crate::say(&format!(
+                    "robbery: the friend begins to rob shop {:08x}",
+                    shop.which
+                ));
+                world::rob(shop.which, body);
+            }
         }
     }
 
@@ -890,7 +932,7 @@ impl Clerks {
             self.told = Some((known, now));
         }
         if host {
-            unsafe { self.hold_up(&ours, all, aim, now) };
+            unsafe { self.hold_up(&ours, all, aim, story, now) };
         }
         if host && story {
             return;
@@ -901,32 +943,87 @@ impl Clerks {
             .filter(|t| now - t.1 < PEOPLE * 3)
             .map_or(Vec::new(), |t| t.0.clone());
         let mut left_out = Vec::new();
+        let mut wish = Vec::new();
         for their in &theirs {
+            let name = &their.name;
             if their.how & DEAD == 0 {
-                self.mourned.remove(&their.name);
+                self.mourned.remove(name);
             }
-            let Some((name, one)) = ours.iter().find(|o| o.0 == their.name) else {
-                continue;
-            };
-            let Some(handle) = (unsafe { hook::spare_handle(one.person) }) else {
-                left_out.push(their.id);
-                continue;
+            // One of ours who does as theirs already counts as the friend's.
+            let stood = self.stands.get(name).and_then(|handle| {
+                let person = unsafe { hook::person(*handle) };
+                let one = all.iter().find(|o| o.person == person)?;
+                Some((one, *handle))
+            });
+            let own = ours.iter().find(|o| o.0 == *name).map(|o| o.1);
+            let (one, handle, stood) = match (stood, own) {
+                (Some((one, handle)), _) => (one, handle, true),
+                (None, Some(one)) => match unsafe { hook::spare_handle(one.person) } {
+                    Some(handle) => (one, handle, false),
+                    None => {
+                        left_out.push(their.id);
+                        continue;
+                    }
+                },
+                (None, None) => {
+                    self.stands.remove(name);
+                    continue;
+                }
             };
             // The host's game has no copies of the guest's people.
-            let deals = their.how & BUSY != 0 && !self.busy.contains_key(name);
-            // Together in a shop it is the host's clerk, mission or not: an aim
-            // at one's own would leave the other's cold.
+            let theirs_busy = their.how & BUSY != 0;
+            let mine = self.busy.contains_key(name) && !theirs_busy;
+            let deals = theirs_busy && !self.busy.contains_key(name);
+            // Together in a shop it is the host's clerk, mission or not. Whom we
+            // began to rob alone stays ours until that is over.
             let hidden = self.hidden.contains_key(name);
-            let near = if hidden { NO_MORE } else { WITH };
-            let with = apart(one.place, friend) < near && unsafe { world::serves(one.person) };
-            let theirs = !host && (story || deals || with);
+            let near = if hidden || stood { NO_MORE } else { WITH };
+            let serves = unsafe { world::serves(one.person) };
+            let with = apart(one.place, friend) < near && (stood || serves && !mine);
+            let follows = !host && (story || deals || with);
             if host {
                 let up = their.how & (GIVES_UP | DEAD) == GIVES_UP;
                 unsafe { self.follow(*name, one, handle, up) };
             }
+            // Of the mission's own people only a copy is safe: a script of ours
+            // may take its own away.
+            let clerk = stood || serves || !story;
+            let model = unsafe { hook::entity_model(one.person) };
+            let told = follows
+                .then(|| crate::with_street(|s| s.told_model(their.id)))
+                .flatten();
+            let like = told.map_or(stood, |told| told == model);
+            if follows && clerk && like && (stood || !one.dead) {
+                if self.stands.insert(*name, handle).is_none() {
+                    crate::say(&format!(
+                        "world: our own {name:08x} does as the friend's {:x} now",
+                        their.id
+                    ));
+                    unsafe { self.back(*name) };
+                }
+                let id = their.id;
+                wish.push(Stand { id, handle, model });
+                continue;
+            }
+            if self.stands.remove(name).is_some() {
+                crate::say(&format!("world: our own {name:08x} is ours again"));
+            }
             unsafe {
                 let copy = all.iter().find(|o| !o.ours && o.id == their.id);
-                if theirs && !one.dead && self.empty(*name, copy.is_some(), now) {
+                if follows && clerk {
+                    // Not told of yet, or they look different over there: then
+                    // ours stays, to have somebody who sells things.
+                    if told.is_some() {
+                        left_out.push(their.id);
+                        if !one.dead && self.unlike.insert(*name) {
+                            crate::say(&format!(
+                                "world: {name:08x} is another model in the friend's game, ours \
+                                 stays"
+                            ));
+                        }
+                    }
+                    self.back(*name);
+                } else if follows && !one.dead && self.empty(*name, copy.is_some(), now) {
                     // Nobody would stand there. The copy may still come.
                     if self.hidden.contains_key(name) {
                         crate::say(&format!(
@@ -935,7 +1032,7 @@ impl Clerks {
                         ));
                         self.back(*name);
                     }
-                } else if theirs && !one.dead {
+                } else if follows && !one.dead {
                     self.look(*name, copy, now);
                     if self.hidden.get(name) != Some(&handle) {
                         crate::say(&format!(
@@ -976,15 +1073,28 @@ impl Clerks {
                 }
             }
         }
-        let instead = ours.iter().filter_map(|(name, one)| {
-            self.hidden.get(name)?;
+        let known = |name: &u32| theirs.iter().any(|t| t.name == *name);
+        self.stands.retain(|name, _| {
+            let stays = known(name);
+            if !stays {
+                crate::say(&format!(
+                    "world: our own {name:08x} is ours again, the friend's is gone"
+                ));
+            }
+            stays
+        });
+        // Whom we aim at the friend has too, under a number of theirs.
+        let instead = ours.iter().filter(|_| !host).filter_map(|(name, one)| {
             let their = theirs.iter().find(|t| t.name == *name)?;
             Some((one.person as usize, their.id))
         });
         *INSTEAD.lock().unwrap_or_else(PoisonError::into_inner) = instead.collect();
-        let known = |name: &u32| theirs.iter().any(|t| t.name == *name);
-        let alone = self.raised.extract_if(|name, _| !known(name));
-        alone.for_each(|(_, handle)| unsafe { lower(handle) });
+        // Not told of any more: over there they may do as ours does by now, with
+        // the friend's gun still at them.
+        for (name, handle) in self.raised.extract_if(|name, _| !known(name)) {
+            self.held_up.entry(name).or_insert((handle, now));
+            self.ordered.entry(name).or_insert((now, true));
+        }
         self.unseen.retain(|name, _| self.hidden.contains_key(name));
         self.missing
             .retain(|name, _| theirs.iter().any(|t| t.name == *name));
@@ -993,10 +1103,10 @@ impl Clerks {
             unsafe { self.back(*name) };
         }
         self.paired.extend(left_out.iter().map(|id| (*id, now)));
-        // Hidden ones have the friend's in their place.
+        // Hidden ones have the friend's in their place, others are the friend's.
         let shown: HashSet<u32> = theirs
             .iter()
-            .filter(|t| self.hidden.contains_key(&t.name))
+            .filter(|t| self.hidden.contains_key(&t.name) || self.stands.contains_key(&t.name))
             .map(|t| t.id)
             .collect();
         self.paired
@@ -1010,7 +1120,10 @@ impl Clerks {
             ));
             self.left_out.clone_from(&left_out);
         }
-        crate::with_street(|s| s.leave_out(&left_out));
+        crate::with_street(|s| {
+            s.leave_out(&left_out);
+            s.stand_in(wish);
+        });
     }
 
     /// The host's clerk does as the one that the friend robs in their game: that
@@ -1089,8 +1202,13 @@ impl Clerks {
         raised.for_each(|(_, handle)| unsafe { lower(handle) });
         let held_up = self.held_up.drain();
         held_up.for_each(|(_, (handle, _))| unsafe { lower(handle) });
-        if !std::mem::take(&mut self.left_out).is_empty() {
-            crate::with_street(|s| s.leave_out(&[]));
+        self.begun.clear();
+        let stood = !self.stands.is_empty();
+        if !std::mem::take(&mut self.left_out).is_empty() || stood {
+            crate::with_street(|s| {
+                s.leave_out(&[]);
+                s.stand_in(Vec::new());
+            });
         }
         INSTEAD
             .lock()
@@ -1317,11 +1435,59 @@ struct Tills {
     looked: Option<Instant>,
     /// Emptied by the friend, and not yet here.
     waits: Vec<(u32, u8, Instant)>,
+    /// Shops that the friend robs, as their game tells again and again.
+    robbed: HashMap<u32, Raid>,
+}
+
+/// The friend robs a shop.
+struct Raid {
+    state: u8,
+    heard: Instant,
+    /// Here it is robbed too, or it was: never twice for one time over there.
+    here: bool,
+    /// When this game was told so, until the log has what came of it.
+    asked: Option<Instant>,
 }
 
 impl Tills {
     /// The friend may have taken it long before we come by.
     const KEPT: Duration = Duration::from_secs(600);
+    /// Nobody robs it: only from this state on this game is told to.
+    const IDLE: u8 = 1;
+    /// Somebody is in there and robs it. Later states are what comes after.
+    const ROBS: u8 = 2;
+
+    /// What the friend's game says of a shop.
+    fn heard(&mut self, which: u32, state: u8, now: Instant) {
+        if !ROBBERY.contains(&state) {
+            self.robbed.remove(&which);
+            return;
+        }
+        let raid = self.robbed.entry(which).or_insert(Raid {
+            state,
+            heard: now,
+            here: false,
+            asked: None,
+        });
+        (raid.state, raid.heard) = (state, now);
+    }
+
+    /// Whether this game has to be told that the friend robs the shop we are at.
+    fn joins(&mut self, which: u32, state: u8, now: Instant) -> bool {
+        self.robbed.retain(|_, r| now - r.heard < OLD);
+        let Some(raid) = self.robbed.get_mut(&which) else {
+            return false;
+        };
+        if ROBBERY.contains(&state) {
+            raid.here = true;
+        }
+        if raid.here || state != Tills::IDLE || raid.state != Tills::ROBS {
+            return false;
+        }
+        raid.here = true;
+        raid.asked = Some(now);
+        true
+    }
 
     /// What to tell and which tills to empty.
     fn look(
@@ -1362,7 +1528,9 @@ impl Tills {
 
     /// # Safety
     /// See `hook::set_clock`.
-    unsafe fn step(&mut self, link: &Link, me: [f32; 3], now: Instant) {
+    /// `friend`: their body here, `None` when this game may not begin a robbery
+    /// for them.
+    unsafe fn step(&mut self, link: &Link, me: [f32; 3], friend: Option<Handle>, now: Instant) {
         if self.looked.is_some_and(|t| now - t < LOOK) {
             return;
         }
@@ -1374,6 +1542,24 @@ impl Tills {
         };
         let left: Vec<u32> = store.tills.iter().map(|t| t[1]).collect();
         let state = u8::try_from(store.state).unwrap_or(0);
+        if let Some(raid) = self.robbed.get_mut(&store.which)
+            && raid.asked.is_some_and(|t| t < now)
+        {
+            raid.asked = None;
+            crate::say(&format!(
+                "robbery: shop {:08x} is state {state} here after that",
+                store.which
+            ));
+        }
+        if let Some(friend) = friend
+            && self.joins(store.which, state, now)
+        {
+            crate::say(&format!(
+                "robbery: the friend robs shop {:08x}, so it is robbed here too",
+                store.which
+            ));
+            unsafe { world::rob(store.which, friend) };
+        }
         let (tell, empty) = self.look(store.which, state, left, me, now);
         for told in tell {
             crate::say(&format!("world: shop {:08x}: {told:?}", store.which));
@@ -1876,7 +2062,14 @@ impl Common {
                 gate().theirs.remove(&key);
             }
             Told::People(all) => self.clerks.theirs = Some((all, now)),
-            Told::Store { state, place, .. } => gate().robs(place, state, now),
+            Told::Store {
+                which,
+                state,
+                place,
+            } => {
+                gate().robs(place, state, now);
+                self.tills.heard(which, state, now);
+            }
             Told::Emptied(which, till) => {
                 self.tills.waits.retain(|w| (w.0, w.1) != (which, till));
                 self.tills.waits.push((which, till, now));
@@ -1982,7 +2175,10 @@ impl Common {
         if !me.is_null() && is_on(LOOT) {
             let ours = place_of(&unsafe { hook::matrix(me) });
             unsafe {
-                self.tills.step(link, ours, now);
+                // The host's mission says itself when its shop is robbed.
+                let body = their_body(scene);
+                let may = body != Handle::default() && !(scene.host && mission);
+                self.tills.step(link, ours, may.then_some(body), now);
                 self.cases.step(link, ours, now);
                 self.taken.step(link, ours, now);
             }
@@ -2084,7 +2280,8 @@ impl Common {
             let gate = gate();
             (gate.ours.len(), gate.theirs.len())
         };
-        let clerks = self.clerks.left_out.len() + self.clerks.hidden.len();
+        let clerks = &self.clerks;
+        let clerks = clerks.left_out.len() + clerks.hidden.len() + clerks.stands.len();
         (ours + theirs + clerks > 0).then(|| {
             format!("  events here {ours}, in the friend's game {theirs}; people in both {clerks}")
         })

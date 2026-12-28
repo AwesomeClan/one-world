@@ -26,6 +26,11 @@ const START_HOW: usize = 0x20;
 const START_PLACE: usize = 0x30;
 const START_SORT: usize = 0x60;
 
+/// Of a running script: 1 once the game's own starter noted what of its list
+/// the script was started for, and the 16 bytes that name it there.
+const FOR_WHAT: usize = 0x398;
+const WHAT_ID: usize = 0x410;
+
 /// The named character with this body, by the number of the body.
 pub(super) const CHARACTER_BY: usize = 0x6A_FD10;
 /// What a named character is, which begins with the name.
@@ -44,6 +49,8 @@ const CASE: u32 = 0x9B9C_F860;
 pub(super) const STORE_ACT: usize = 0x446_A780;
 /// Turns a whole case into a smashed one, which may set off the alarm.
 const SMASH: u32 = 0xAD3C_A73D;
+/// `(store, people)`: these people rob this store now.
+pub(super) const STORE_ROB: usize = 0x446_A640;
 /// A part of a store by its kind and place in the list.
 pub(super) const STORE_PART: usize = 0x55_D640;
 const CASES: u32 = 0xB;
@@ -128,24 +135,59 @@ unsafe fn start_of(key: u64) -> Option<Start> {
     }
 }
 
+/// The one of the list that these 16 bytes name.
+unsafe fn start_named(id: [u8; 16]) -> Option<Start> {
+    type KeyOf = unsafe extern "system" fn(*const Id, *mut u64) -> *mut u64;
+    #[repr(C, align(16))]
+    struct Id([u8; 16]);
+    unsafe {
+        let mut key = 0;
+        game::<KeyOf>(KEY_OF)(&Id(id), &mut key);
+        start_of(key)
+    }
+}
+
 /// Whether the game may start this now.
 ///
 /// # Safety
 /// `wish` is what the game gave the function in place of `MISSION`.
 pub(super) unsafe fn may_start(wish: *const c_void) -> bool {
-    type KeyOf = unsafe extern "system" fn(*const Id, *mut u64) -> *mut u64;
-    #[repr(C, align(16))]
-    struct Id([u8; 16]);
     if !common::sorts() || wish.is_null() {
         return true;
     }
-    let start = unsafe {
-        let id = Id(wish.cast::<[u8; 16]>().read_unaligned());
-        let mut key = 0;
-        game::<KeyOf>(KEY_OF)(&id, &mut key);
-        start_of(key)
-    };
+    let start = unsafe { start_named(wish.cast::<[u8; 16]>().read_unaligned()) };
     common::may_start(start.as_ref())
+}
+
+/// What a running script is and what it was started for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Script {
+    pub name: u32,
+    /// The game's starter noted something of its list for it.
+    pub noted: bool,
+    pub start: Option<Start>,
+}
+
+/// `None` when there is no such script, or no longer.
+///
+/// # Safety
+/// See `set_clock`.
+pub(super) unsafe fn script_of(thread: u32) -> Option<Script> {
+    unsafe {
+        let _lock = ScriptLock::take();
+        let find = game::<unsafe extern "system" fn(u32) -> *const u8>(hook_tiny::THREAD);
+        let script = find(thread);
+        if script.is_null() {
+            return None;
+        }
+        let noted = script.add(FOR_WHAT).read() == 1;
+        let id = script.add(WHAT_ID).cast::<[u8; 16]>().read_unaligned();
+        Some(Script {
+            name: script.add(hook_tiny::SCRIPT_NAME).cast::<u32>().read(),
+            noted,
+            start: if noted { start_named(id) } else { None },
+        })
+    }
 }
 
 /// What was started and is not over, of the sorts that are asked for.
@@ -520,6 +562,27 @@ pub unsafe fn smash(store: u32, which: u32) -> bool {
         }
         case_state(store, which).is_some_and(|state| state > 0)
     }
+}
+
+/// Somebody robs this store, the way the scripts say so. With nobody named
+/// everyone in it would be a robber.
+///
+/// # Safety
+/// `who` is a living player's body, the store is here. See `set_clock`.
+pub unsafe fn rob(store: u32, who: Handle) {
+    /// A list as the scripts have them: how many, how far from one to the next,
+    /// and the first from 0x28 on.
+    #[repr(C, align(16))]
+    struct List([u64; 8]);
+    if who == Handle::default() {
+        return;
+    }
+    let mut list = List([0; 8]);
+    (list.0[1], list.0[2]) = (1, 16);
+    (list.0[5], list.0[6]) = (who[0], who[1]);
+    let at = list.0.as_mut_ptr() as u64;
+    unsafe { call(STORE_ROB, &mut [store.into(), at]) };
+    std::hint::black_box(&list);
 }
 
 /// Whether they hold up their hands because a script told them to.

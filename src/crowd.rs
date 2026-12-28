@@ -33,6 +33,12 @@ const LATER: f64 = 80_000.0;
 const SILENT: f64 = 2_000_000.0;
 /// Farther than this between two messages is a jump.
 const JUMP: f32 = 12.0;
+/// News that put somebody elsewhere than they were shown on their way: up to
+/// so many metres the difference fades, in about this time, and is not jumped.
+const EASES: f32 = 3.0;
+const EASE: f32 = 0.1;
+/// Less than this nobody sees.
+const SEEN_OFF: f32 = 0.05;
 
 pub type Joints = Vec<Option<Joint>>;
 
@@ -49,6 +55,25 @@ pub fn is_car(number: u32) -> bool {
 
 pub fn is_person(number: u32) -> bool {
     number & 0x3E_0000 == 0x6_0000
+}
+
+/// What somebody has to do with the player whose game runs them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum With {
+    #[default]
+    Nothing,
+    /// They talk, are aimed at or have just been.
+    Deals,
+    Flees,
+    Fights,
+}
+
+impl With {
+    fn read(byte: u8) -> Option<With> {
+        [With::Nothing, With::Deals, With::Flees, With::Fights]
+            .get(usize::from(byte))
+            .copied()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +121,7 @@ pub struct PersonNews {
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
+    pub with: With,
     pub pose: Moves,
 }
 
@@ -163,8 +189,12 @@ pub fn pack(news: &News) -> Vec<u8> {
                 | u8::from(p.dead) << 3
                 | u8::from(p.held.is_some()) << 4
                 | u8::from(p.burning) << 5
-                | u8::from(p.carried) << 6,
+                | u8::from(p.carried) << 6
+                | u8::from(p.with != With::Nothing) << 7,
         );
+        if p.with != With::Nothing {
+            out.push(p.with as u8);
+        }
         floats(&mut out, &p.place);
         floats(&mut out, &[p.heading]);
         floats(&mut out, p.lean.as_ref().map_or(&[], |l| l));
@@ -284,7 +314,11 @@ fn unpack_car(r: &mut Reader) -> Option<CarNews> {
 
 fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
     let id = u32::from_le_bytes(r.take()?);
-    let has = r.byte().filter(|b| *b < 128)?;
+    let has = r.byte()?;
+    let with = match has & 128 {
+        0 => With::Nothing,
+        _ => With::read(r.byte()?)?,
+    };
     let place = spot(r)?;
     let heading = r.float(10.0)?;
     let lean = if has & 4 != 0 {
@@ -333,6 +367,7 @@ fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
         held,
         burning: has & 32 != 0,
         carried: has & 64 != 0,
+        with,
         pose,
     })
 }
@@ -351,6 +386,7 @@ pub struct Seen {
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
+    pub with: With,
     pub joints: Joints,
     /// How far the body goes on after each bone, in m. Empty when not known.
     pub reach: Vec<f32>,
@@ -648,6 +684,7 @@ impl Teller {
                     held: p.held,
                     burning: p.burning,
                     carried: p.carried,
+                    with: p.with,
                     pose,
                 }
             })
@@ -671,6 +708,7 @@ pub struct Shown {
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
+    pub with: With,
     /// `None` until all of the body is known.
     pub joints: Option<Arc<Joints>>,
 }
@@ -743,7 +781,10 @@ impl Pose {
 
 struct Figure {
     news: PersonNews,
-    before: ([f32; 3], f32),
+    before: ([f32; 3], f32, Option<[f32; 4]>),
+    /// How far they are still shown from where the news have them, and how
+    /// much further turned.
+    off: ([f32; 3], f32),
     what: Option<(u64, Arc<Clothes>)>,
     pose: Pose,
 }
@@ -755,9 +796,85 @@ struct Ride {
     pose: Pose,
 }
 
+/// The short way from one heading to another.
+fn turn(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+impl Figure {
+    /// Where the news have them, and which way they look.
+    fn told(&self, part: f32) -> ([f32; 3], f32) {
+        let (place, heading) = (self.news.place, self.news.heading);
+        let (was, was_turned, _) = self.before;
+        if far(was, place) {
+            return (place, heading);
+        }
+        (
+            [0, 1, 2].map(|i| was[i] + (place[i] - was[i]) * part),
+            was_turned + turn(was_turned, heading) * part.min(1.0),
+        )
+    }
+
+    fn shown(&self, part: f32) -> ([f32; 3], f32) {
+        let (place, heading) = self.told(part);
+        let (off, turned) = self.off;
+        ([0, 1, 2].map(|i| place[i] + off[i]), heading + turned)
+    }
+
+    /// Whoever lies or falls turns from one message to the next as well.
+    fn lean(&self, part: f32) -> Option<[f32; 4]> {
+        let to = self.news.lean?;
+        let (was, heading, lean) = self.before;
+        if far(was, self.news.place) {
+            return Some(to);
+        }
+        let (sin, cos) = (heading / 2.0).sin_cos();
+        let from = lean.unwrap_or([0.0, 0.0, sin, cos]);
+        Some(turn_between(from, to, part.min(1.0)))
+    }
+
+    /// New news: they go on from where they were shown.
+    fn ease(&mut self, from: ([f32; 3], f32), part: f32, sums: &mut Sums) {
+        let (place, heading) = self.told(part);
+        let off = [0, 1, 2].map(|i| from.0[i] - place[i]);
+        let long = off.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if long > EASES {
+            sums.jumps += 1;
+            self.off = Default::default();
+            return;
+        }
+        if long > SEEN_OFF {
+            sums.eased += 1;
+            sums.most = sums.most.max(long);
+        }
+        self.off = (off, turn(heading, from.1));
+    }
+
+    fn fade(&mut self, left: f32) {
+        // What nobody can see is nothing: whoever stands is then left alone.
+        let faded = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v * left };
+        self.off = (self.off.0.map(faded), faded(self.off.1));
+    }
+}
+
+/// How well the people of the other game could be shown, since the last look.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sums {
+    /// Frames, and those of them after the newest news.
+    pub frames: u32,
+    pub guessed: u32,
+    /// How often somebody was elsewhere by the news than they were shown, the
+    /// farthest in metres, and how often it was too far to be faded.
+    pub eased: u32,
+    pub most: f32,
+    pub jumps: u32,
+}
+
 /// The guest's side: plays back what the host told.
 #[derive(Default)]
 pub struct Stage {
+    pub sums: Sums,
     coming: VecDeque<(f64, News)>,
     people: HashMap<u32, Figure>,
     cars: HashMap<u32, Ride>,
@@ -788,12 +905,37 @@ impl Stage {
 
     /// `time` is the moment of the friend that is shown now.
     pub fn go(&mut self, time: f64) {
+        let passed = (time - LATER - self.time).max(0.0) / 1_000_000.0;
         self.time = time - LATER;
-        while self.time > self.to && !self.coming.is_empty() {
-            self.take_next();
+        let left = (-passed as f32 / EASE).exp();
+        self.people.values_mut().for_each(|f| f.fade(left));
+        if self.time > self.to && !self.coming.is_empty() {
+            // Where everybody would be now if nothing had come.
+            let part = self.part();
+            let shown: Vec<_> = self
+                .people
+                .iter()
+                .map(|(id, f)| (*id, f.shown(part)))
+                .collect();
+            while self.time > self.to && !self.coming.is_empty() {
+                self.take_next();
+            }
+            let part = self.part();
+            for (id, from) in shown {
+                if let Some(figure) = self.people.get_mut(&id) {
+                    figure.ease(from, part, &mut self.sums);
+                }
+            }
+        }
+        if self.is_told() {
+            self.sums.frames += 1;
+            self.sums.guessed += u32::from(self.time > self.to);
         }
         if self.time - self.to > SILENT {
-            *self = Stage::default();
+            *self = Stage {
+                sums: self.sums,
+                ..Stage::default()
+            };
         }
     }
 
@@ -822,9 +964,9 @@ impl Stage {
         let mut people = std::mem::take(&mut self.people);
         for mut p in news.people {
             let old = people.remove(&p.id);
-            let before = old
-                .as_ref()
-                .map_or((p.place, p.heading), |o| (o.news.place, o.news.heading));
+            let before = old.as_ref().map_or((p.place, p.heading, p.lean), |o| {
+                (o.news.place, o.news.heading, o.news.lean)
+            });
             let what = p
                 .what
                 .take()
@@ -834,6 +976,7 @@ impl Stage {
             let figure = Figure {
                 news: p,
                 before,
+                off: Default::default(),
                 what,
                 pose: Pose::next(old.as_ref().map(|o| &o.pose), pose),
             };
@@ -885,22 +1028,15 @@ impl Stage {
 
     /// `smooth` says for whom the joints between two messages are worth it.
     pub fn people(&self, smooth: impl Fn([f32; 3]) -> bool) -> Vec<Shown> {
-        use std::f32::consts::{PI, TAU};
         let part = self.part();
         let shown = |f: &Figure| {
             let (model, clothes) = f.what.clone()?;
-            let (mut place, mut heading) = (f.news.place, f.news.heading);
-            let (was, was_turned) = f.before;
-            if !far(was, place) {
-                place = [0, 1, 2].map(|i| was[i] + (place[i] - was[i]) * part);
-                let turn = (heading - was_turned + PI).rem_euclid(TAU) - PI;
-                heading = was_turned + turn * part.min(1.0);
-            }
+            let (place, heading) = f.shown(part);
             Some(Shown {
                 id: f.news.id,
                 place,
                 heading,
-                lean: f.news.lean,
+                lean: f.lean(part),
                 dead: f.news.dead,
                 seat: f.news.seat,
                 model,
@@ -908,6 +1044,7 @@ impl Stage {
                 held: f.news.held,
                 burning: f.news.burning,
                 carried: f.news.carried,
+                with: f.news.with,
                 joints: f.pose.at(part, smooth(place)),
             })
         };
