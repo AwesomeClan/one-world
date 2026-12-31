@@ -4771,13 +4771,34 @@ pub fn find_game() -> Option<usize> {
     })
 }
 
-/// The first function whose code is not the expected one.
-pub fn mismatch(base: usize) -> Option<usize> {
-    EXPECTED.iter().find_map(|(rva, code)| {
+/// The functions whose code is not the expected one.
+pub fn mismatches(base: usize) -> Vec<usize> {
+    let wrong = EXPECTED.iter().filter(|(rva, code)| {
         // SAFETY: inside the image found by `find_game`.
         let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) };
-        (found != *code).then_some(*rva)
-    })
+        !as_loaded(found, code)
+    });
+    wrong.map(|one| one.0).collect()
+}
+
+/// The same code, also after larp loaded it: wherever the game reads what a
+/// thread has of its own (`mov ?, gs:[0x58]`), larp puts a call that does the
+/// same and fills up with a long nop.
+fn as_loaded(found: &[u8], code: &[u8]) -> bool {
+    const LONG: usize = 9;
+    let reads_own = |c: &[u8]| matches!(c, [0x65, 0x48 | 0x4C, 0x8B, _, 0x25, 0x58, 0, 0, 0]);
+    let calls_larp = |c: &[u8]| matches!(c, [0xE8, _, _, _, _, 0x0F, 0x1F, 0x40, 0]);
+    let mut at = 0;
+    while at < code.len() {
+        let whole = at..at + LONG;
+        let swapped = code.get(whole.clone()).is_some_and(reads_own)
+            && found.get(whole).is_some_and(calls_larp);
+        if !swapped && found.get(at) != Some(&code[at]) {
+            return false;
+        }
+        at += if swapped { LONG } else { 1 };
+    }
+    true
 }
 
 /// A page the five-byte jump at `from` can reach.

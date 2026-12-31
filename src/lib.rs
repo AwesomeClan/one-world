@@ -3601,10 +3601,17 @@ extern "system" fn run(_: *mut c_void) -> u32 {
         }
     };
     let since = Instant::now();
-    while let Some(rva) = hook::mismatch(base) {
+    loop {
+        let wrong = hook::mismatches(base);
+        let Some(rva) = wrong.first() else {
+            break;
+        };
         if since.elapsed() > Duration::from_secs(60) {
             say(&format!(
-                "the game's code at {rva:#x} is not the expected one, nothing changed"
+                "the game's code at {rva:#x} is not the expected one, nothing changed \
+                 ({} such places: {:x?})",
+                wrong.len(),
+                &wrong[..wrong.len().min(8)]
             ));
             return 0;
         }
