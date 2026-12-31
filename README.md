@@ -44,6 +44,10 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.24. The game no longer crashes when your friend takes a car off the street. 0.17.23
+did that, so both players should update. The two versions do connect to each other. The fix has
+not been tried by two players yet.
+
 New in 0.17.23. **Both players have to update: it does not connect to any older version.** It
 holds everything since 0.17.20. None of it has been tried in the real game yet. Make a manual
 save first, and don't let your friend drive a car you paid upgrades for until you have seen that
@@ -481,7 +485,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.23`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.24`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

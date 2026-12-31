@@ -414,7 +414,9 @@ impl Work {
                 }
                 Work::Through(one, other) => hook::pass_through(one, other),
                 Work::Pulled(car) => solid::pulled(car),
-                Work::For(vehicle, why) => hook::set_made_for(vehicle, why),
+                Work::For(vehicle, why) => {
+                    hook::set_made_for(vehicle, why);
+                }
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
                 Work::Enter(who, car, seat) => hook::get_in(who, car, seat, seat == WHEEL),
                 Work::Drag(who, car, seat) => hook::get_in(who, car, seat, true),

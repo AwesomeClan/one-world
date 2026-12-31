@@ -364,9 +364,16 @@ const SCRIPT_PART_KIND: usize = 0xAAE_383C;
 const REMOVE_PERSON: usize = 0x1A2_3380;
 const REMOVE_OBJECT: usize = 0x136_3EA0;
 const REMOVE_CAR: usize = 0x9E_A7E0;
-/// `fn(entity, what it is made for)`, see `made_for`: also tells the parts of it
-/// that go by that.
+/// `fn(person, what they are made for)`, see `made_for`: also tells the parts of
+/// them that go by that. Only for people: it asks what only a person has, and the
+/// game falls over with a car.
 const SET_MADE_FOR: usize = 0xCD_D5C0;
+/// The same for every kind of car, which the game also counts by that.
+const SET_CAR_MADE_FOR: usize = 0xCB_6F80;
+/// The table of a thing has the right one of the two here; for people it is a
+/// jump to theirs.
+const MADE_FOR_OF: usize = 0x310;
+const TO_SET_MADE_FOR: usize = 0xCD_D5B0;
 /// How many the game makes by itself, for one frame each.
 const FEW_PEOPLE: usize = 0x4BD_8960;
 const FEW_SCENES: usize = 0x4BD_B5E0;
@@ -926,7 +933,7 @@ const EVENTS_BLOCKED: usize = 0x4BCA690;
 const DUCKING_NOW: usize = 0x4BD0260;
 const RUNNING_NOW: usize = 0x44C1430;
 const SPRINTING_NOW: usize = 0x44C14B0;
-const EXPECTED: [(usize, &[u8]); 506] = [
+const EXPECTED: [(usize, &[u8]); 508] = [
     (
         SEE_CACHED,
         &[
@@ -4115,6 +4122,14 @@ const EXPECTED: [(usize, &[u8]); 506] = [
         &[
             0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0xe8, 0x00, 0x00, 0x00, 0x48,
             0x89, 0xce,
+        ],
+    ),
+    (TO_SET_MADE_FOR, &[0xe9, 0x0b, 0x00, 0x00, 0x00]),
+    (
+        SET_CAR_MADE_FOR,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0xe8, 0x00, 0x00, 0x00, 0x41,
+            0xb8, 0x12,
         ],
     ),
     (
@@ -7729,12 +7744,22 @@ pub unsafe fn made_for(entity: *const u8) -> (u32, bool) {
 /// away as it likes. This one is a script's, like the cars the mod has made.
 pub const A_SCRIPTS: u32 = 7;
 
+/// False, and nothing done, for what is neither a person nor a car.
+///
 /// # Safety
 /// `entity` is a living person or car. See `set_clock`.
-pub unsafe fn set_made_for(entity: *const u8, why: u32) {
+pub unsafe fn set_made_for(entity: *const u8, why: u32) -> bool {
     unsafe {
+        let way = entity.cast::<*const u8>().read().add(MADE_FOR_OF);
+        let way = way.cast::<usize>().read();
+        let way = match way.wrapping_sub(BASE.load(Ordering::Acquire)) {
+            TO_SET_MADE_FOR => SET_MADE_FOR,
+            SET_CAR_MADE_FOR => SET_CAR_MADE_FOR,
+            _ => return false,
+        };
         let _lock = ScriptLock::take();
-        game::<unsafe extern "system" fn(*const u8, u32)>(SET_MADE_FOR)(entity, why);
+        game::<unsafe extern "system" fn(*const u8, u32)>(way)(entity, why);
+        true
     }
 }
 
@@ -7748,8 +7773,7 @@ pub unsafe fn keep(entity: *const u8) -> Option<u32> {
     if script || !(1..=5).contains(&why) {
         return None;
     }
-    unsafe { set_made_for(entity, A_SCRIPTS) };
-    Some(why)
+    unsafe { set_made_for(entity, A_SCRIPTS) }.then_some(why)
 }
 
 /// One of the street again, unless a script of the game has them by now.
