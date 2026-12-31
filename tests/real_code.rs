@@ -2976,6 +2976,8 @@ fn the_friend_goes_along() {
     let host = |place: [f32; 3], character: u32, k: f32| Player {
         trailer: None,
         aim: None,
+        marker: None,
+        fitted: None,
         place,
         heading: 1.0,
         lean: None,
@@ -2994,6 +2996,7 @@ fn the_friend_goes_along() {
         dark: false,
         ride: None,
         slips: Vec::new(),
+        motor: None,
     };
     let frame = |from: Player| {
         friend.send(from);
@@ -3554,6 +3557,8 @@ fn the_friend_goes_along() {
                 yours: false,
                 away: false,
                 gun: None,
+                arm: None,
+                lit: false,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -3588,6 +3593,8 @@ fn the_friend_goes_along() {
                 yours: false,
                 away,
                 gun: None,
+                arm: None,
+                lit: false,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -3839,6 +3846,7 @@ fn the_friend_goes_along() {
                 }),
                 pace,
                 goal: goal.to_vec(),
+                sky: Default::default(),
                 stars: if goal.is_empty() { 0 } else { 3 },
             }),
             ..host(near_me, JASON, 0.2)
@@ -4569,6 +4577,7 @@ fn the_friend_goes_along() {
             model: 0x1234,
             clothes: outfit(500),
             held: None,
+            holds: Vec::new(),
             burning: false,
             carried: false,
             with: Default::default(),
@@ -4849,7 +4858,7 @@ fn the_friend_goes_along() {
     );
     // Shots.
     let shoots = |who: *mut u8, y: f32| {
-        let (part, weapon, shot) = (zeroed(0x40), zeroed(0x40), zeroed(0x80));
+        let (part, weapon, shot) = (zeroed(0x1200), zeroed(0x40), zeroed(0x80));
         unsafe {
             put(part, 0x28, weapon);
             put(weapon, 0x20, 0xABCu32);
@@ -4870,6 +4879,7 @@ fn the_friend_goes_along() {
         from: [100.0, 20.0, 8.0],
         to: [130.0, 20.0, 8.0],
         weapon: 0xABC,
+        quiet: 0,
     };
     let heard: Vec<_> = friend.shots(usize::MAX).iter().map(|n| n.shot).collect();
     assert_eq!(heard, [shot]);
@@ -5070,6 +5080,8 @@ fn the_friend_goes_along() {
         radio: 0x4AEC_77DA,
         dirt: [3, 15],
         horn: true,
+        locks: 0,
+        alarm: false,
     };
     let falls = |hurt: Hurt, dead: bool| {
         let mut one = someone(112.0, 0.4, None);

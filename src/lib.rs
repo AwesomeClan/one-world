@@ -23,11 +23,13 @@ pub mod drawn;
 pub mod effect;
 pub mod fight;
 mod film_log;
+pub mod fits;
 pub mod gaps;
 pub mod garage;
 mod grips;
 pub mod hook;
 pub mod law;
+pub mod lead;
 pub mod lights;
 pub mod link;
 pub mod looks;
@@ -36,8 +38,10 @@ pub mod marks;
 pub mod menu;
 pub mod meter;
 pub mod names;
+pub mod noise;
 pub mod notice;
 pub mod overlay;
+pub mod pace;
 pub mod playback;
 pub mod props;
 pub mod riding;
@@ -51,6 +55,8 @@ pub mod shots;
 pub mod shove;
 pub mod skeleton;
 pub mod solid;
+pub mod squeeze;
+pub mod stage;
 pub mod stand_in;
 pub mod store;
 pub mod story;
@@ -977,6 +983,8 @@ enum Step {
     Me(looks::Now),
     /// Where the friend's dot on the map is, if they are there.
     Dot(Option<[f32; 3]>),
+    /// The marker the friend put on their map.
+    Marker(Option<[f32; 3]>),
     /// Somebody's stars.
     Stars(hook::Handle, u8),
     /// The friend's body, if it may be a player for the game, and whether the
@@ -1086,7 +1094,13 @@ impl Step {
                         with_battle(|b| b.step(link, &scene));
                     }
                 }
-                Step::Film(shot) => hook::film(shot),
+                Step::Film(shot) => {
+                    hook::film(shot);
+                    // Who watches a scene does not walk or drive on blindly.
+                    if shot.is_some() && hook::films() {
+                        hook::no_controls();
+                    }
+                }
                 Step::Cameras => hook::ready_cameras(),
                 Step::Dark(on) => hook::set_dark(on),
                 Step::Peace => with_battle(|b| b.stop(LINK.get())),
@@ -1117,6 +1131,13 @@ impl Step {
                     Act::Goal(words) => hook::show_goal(&words),
                     Act::NoGoal => hook::hide_goal(),
                     Act::Stars(to) => hook::set_stars(to),
+                    Act::Sky(to) => {
+                        // It dries and rains all the time.
+                        if !matches!(to, world::SkyAct::Wet(_)) {
+                            say(&format!("sky: {to:?}, as over there"));
+                        }
+                        hook::hook_screens::set_sky(to);
+                    }
                 },
                 Step::Street(cars, people, scene) => {
                     let (poses, mut here) =
@@ -1140,6 +1161,7 @@ impl Step {
                     with_me(|m| m.step(now, wardrobe.get_or_insert_default()));
                 }
                 Step::Dot(place) => with_dot(|d| d.show(place)),
+                Step::Marker(place) => with_marker(|d| d.show(place)),
                 Step::Hands(host, me) => with_street(|s| s.note_hands(host, me)),
                 Step::Things(things) => with_props(|p| p.show(&things)),
                 Step::Dress(me, friend) => {
@@ -1223,6 +1245,12 @@ fn with_me<T>(work: impl FnOnce(&mut looks::Me) -> T) -> T {
 fn with_dot<T>(work: impl FnOnce(&mut marks::Dot) -> T) -> T {
     static DOT: Mutex<marks::Dot> = Mutex::new(marks::Dot::new());
     work(&mut DOT.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Where the friend put a marker on their map.
+fn with_marker<T>(work: impl FnOnce(&mut marks::Dot) -> T) -> T {
+    static MARKER: Mutex<marks::Dot> = Mutex::new(marks::Dot::marker());
+    work(&mut MARKER.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 fn is_host() -> bool {
@@ -1314,29 +1342,49 @@ unsafe fn someone(person: *const u8) -> Option<Someone> {
     Some(Someone { person, id, handle })
 }
 
-/// The gun of somebody in the host's street, as a thing of its own. Another
-/// model is another thing.
-fn gun_of(who: &crowd::Shown) -> Option<Thing> {
-    let held = who.held?;
+/// What somebody in the host's street has in the hands, each as a thing of its
+/// own. Another model is another thing.
+fn in_hands(who: &crowd::Shown) -> Vec<Thing> {
     let whose = street::stance(who.place, who.heading, who.lean);
-    let (place, turn) = skeleton::put_to(whose, held.place, held.turn);
-    let model = (held.model ^ held.model >> 32) as u32;
-    Some(Thing {
-        id: (who.id.wrapping_mul(0x9E37_79B1) ^ model) | GUNS,
-        model: held.model,
-        place,
-        turn,
-        tint: 0,
-        carry: 0,
-        turns: 0,
-        yours: false,
-        away: false,
-        gun: None,
-    })
+    let thing = |held: &crowd::Held, id: u32| {
+        let (place, turn) = skeleton::put_to(whose, held.place, held.turn);
+        Thing {
+            id,
+            model: held.model,
+            place,
+            turn,
+            tint: 0,
+            carry: 0,
+            turns: 0,
+            yours: false,
+            away: false,
+            gun: None,
+            arm: None,
+            lit: false,
+        }
+    };
+    let number = |model: u64, same: usize| {
+        let model = (model ^ model >> 32) as u32;
+        let more = (same as u32).wrapping_mul(0x51ED_270B);
+        who.id.wrapping_mul(0x9E37_79B1) ^ model ^ more
+    };
+    let gun = who
+        .held
+        .iter()
+        .map(|h| thing(h, number(h.model, 0) & !HOLDS | GUNS));
+    let rest = who.holds.iter().enumerate().map(|(i, h)| {
+        let same = who.holds[..i].iter().filter(|o| o.model == h.model).count();
+        thing(h, number(h.model, same) | HOLDS | GUNS)
+    });
+    gun.chain(rest).collect()
 }
 
+const FILM_WAITS: Duration = Duration::from_secs(3);
+
 /// Set in the numbers of those; the friend counts their own things from 1.
-const GUNS: u32 = 1 << 31;
+pub(crate) const GUNS: u32 = 1 << 31;
+/// Set too when it is no gun.
+pub(crate) const HOLDS: u32 = 1 << 29;
 
 /// Whose body the friend has: the other main character's while the story lets
 /// us have them, or else one of their own.
@@ -1598,6 +1646,7 @@ unsafe fn next_steps() -> Vec<Step> {
         hook::set_partner(0, 0);
         hook::forget_flags();
         hook::take_story();
+        bars::screen_is(bars::Screen::Game);
         state().get_or_insert_default().led = story::Led::default();
         steps.push(Step::Second(None, false));
         steps.push(Step::Peace);
@@ -1608,6 +1657,9 @@ unsafe fn next_steps() -> Vec<Step> {
         }
         if with_dot(|d| d.is_there()) {
             steps.push(Step::Dot(None));
+        }
+        if with_marker(|d| d.is_there()) {
+            steps.push(Step::Marker(None));
         }
         let left = GARAGE
             .lock()
@@ -1677,6 +1729,12 @@ unsafe fn next_steps() -> Vec<Step> {
     }
     let dot = friend.as_ref().filter(|_| me.is_some()).map(|f| f.place);
     steps.push(Step::Dot(dot));
+    let marker = friend
+        .as_ref()
+        .filter(|_| me.is_some())
+        .and_then(|f| f.marker);
+    steps.push(Step::Marker(marker));
+    bars::screen_is(unsafe { hook::hook_screens::screen() });
     let story = unsafe { hook::mission_runs() };
     let mission = host && story;
     let us = me.map(|m| unsafe {
@@ -1708,6 +1766,9 @@ unsafe fn next_steps() -> Vec<Step> {
         .zip(friend.as_ref())
         .map(|(m, f)| flat(unsafe { place_of(m.person) }, f.place));
     let with_us = away.is_some_and(|a| a < SCENE_WITH);
+    if friend.is_some() {
+        film_log::plays(&unsafe { hook::hook_scenes::plays() });
+    }
     let filmed = (host && friend.is_some())
         .then(|| unsafe { hook::filmed(actors, mission && with_us, (mission, with_us, away)) })
         .flatten();
@@ -1788,7 +1849,7 @@ unsafe fn next_steps() -> Vec<Step> {
             // Whoever is ours has a real one.
             let ours: Vec<u32> = with_street(|s| s.ours().iter().map(|p| p.1).collect());
             let told = people.iter().filter(|p| !ours.contains(&p.id));
-            guns = told.filter_map(gun_of).collect();
+            guns = told.flat_map(in_hands).collect();
             let scene = Scene {
                 here,
                 me,
@@ -1809,6 +1870,11 @@ unsafe fn next_steps() -> Vec<Step> {
     } else if let (Some(friend), Some(link)) = (&friend, LINK.get()) {
         unsafe { tell_street(link, me, body, [cars.ours, cars.theirs], friend) };
         let people = link.street(|place| flat(place, friend.place) <= SMOOTH);
+        // Guns they have here by themselves.
+        guns = (people.iter().flat_map(|p| &p.1))
+            .flat_map(in_hands)
+            .filter(|t| t.id & HOLDS != 0)
+            .collect();
         let here = me.map(|m| unsafe { place_of(m.person) });
         let who = street::Players {
             friend: (friend.health != 0).then_some(friend.place),
@@ -1833,7 +1899,8 @@ unsafe fn next_steps() -> Vec<Step> {
     let shot = friend
         .as_ref()
         .and_then(|f| f.shot.clone())
-        .filter(|_| !host);
+        // While the host has a break, we do not stand before a still picture.
+        .filter(|_| !host && !bars::friend_waits_for(FILM_WAITS));
     if !host {
         film_log::came(shot.as_ref().map(|s| s.place));
         if friend.is_some() {
@@ -1844,6 +1911,7 @@ unsafe fn next_steps() -> Vec<Step> {
         let seen = shot.as_ref().map(|s| (s.place, s.turn, s.wide));
         steps.push(Step::Film(seen));
     }
+    let shown_film = shot.is_some();
     let acts = shot.and_then(|s| s.you);
     if let (Some(you), Some(me)) = (&acts, me) {
         let from = unsafe { place_of(me.person) };
@@ -1863,7 +1931,7 @@ unsafe fn next_steps() -> Vec<Step> {
     let mut guard = state();
     let st = guard.get_or_insert_default();
     let dark = !host && friend.as_ref().is_some_and(|f| f.dark);
-    let film = filmed.is_some() || friend.as_ref().is_some_and(|f| f.shot.is_some());
+    let film = filmed.is_some() || shown_film;
     FILMED.store(film || black || dark, Ordering::Relaxed);
     steps.extend(darken(&mut st.dark, dark));
     let actor = actor.filter(|_| !st.apart);
@@ -1907,6 +1975,8 @@ unsafe fn next_steps() -> Vec<Step> {
     };
     let slips = friend.as_ref().map(|f| f.slips.clone());
     hook::show_slips(st.theirs, slips.unwrap_or_default());
+    let theirs_does = friend.as_ref().and_then(|f| f.motor);
+    let motor = hook::hook_engine::motors(st.ours, st.theirs, theirs_does);
     let theirs = friend
         .as_ref()
         .map(|f| f.things.clone())
@@ -1946,12 +2016,15 @@ unsafe fn next_steps() -> Vec<Step> {
             body,
             parts: st.parts.clone().filter(|_| st.car.is_some()),
             slips: unsafe { hook::slips(st.ours as *const u8) },
+            motor,
             clothes: st.clothes.clone(),
             things,
             world,
             shot,
             dark: black,
             ride,
+            marker: unsafe { hook::marker() },
+            fitted: cars.fitted.clone(),
         });
     }
     st.counts.steps += 1;
@@ -2797,6 +2870,35 @@ fn report(link: &Link, since: Duration) {
             "  hits by hand: told {out}, heard {back}, on people we have ourselves {here}"
         ));
     }
+    if fights.shots[1] + fights.quiet[0] > 0 {
+        let ([told, heard], flashes) = (fights.quiet, fights.flashes);
+        say(&format!(
+            "  silent shots: told {told}, heard {heard}; of the friend's shots {flashes} had a gun here to flash at"
+        ));
+    }
+    if fights.alarms != [0; 2] {
+        let [told, heard] = fights.alarms;
+        say(&format!(
+            "  car alarms: told {told}, set off for the friend {heard}"
+        ));
+    }
+    if fights.locks > 0 {
+        say(&format!(
+            "  locks: {} cars were locked in another way than in the friend's game, made the same",
+            fights.locks
+        ));
+    }
+    let engine = hook::hook_engine::motor_counts();
+    if engine.steps > 0 {
+        let of = |sum: f32| 100.0 * sum / engine.steps as f32;
+        say(&format!(
+            "  engine: the friend's car sounded as they drive it {} times, at {:.0}% of its \
+             revs; by itself it would have been {:.0}%",
+            engine.steps,
+            of(engine.there),
+            of(engine.here)
+        ));
+    }
     let unfit = hook::unfit();
     if unfit > 0 {
         say(&format!(
@@ -2928,6 +3030,14 @@ fn say_connection(link: &link::Link) -> Vec<String> {
     if let Some(refused) = refused {
         out.push(format!("  refused by reason: {refused}"));
     }
+    out.extend(m.moments());
+    out.extend(link.lead());
+    let again = link.events_again();
+    if again > 0 {
+        out.push(format!(
+            "  events told again for want of an answer: {again}"
+        ));
+    }
     let (told, waits) = link.shots_sent();
     if told != shots::Sent::default() || m.no_room + m.unfit > 0 || waits.is_some() {
         let waits = waits.map_or_else(
@@ -2954,11 +3064,11 @@ fn say_connection(link: &link::Link) -> Vec<String> {
              {far} of them would have been refused before"
         ));
     }
-    let s = link.street_sums();
+    let (s, later) = link.street_sums();
     if s.frames > 0 {
         out.push(format!(
             "  the friend's street: {} frames, {} past the newest news, put right {} times, at \
-             most {:.2} m, jumped {} times",
+             most {:.2} m, jumped {} times, shown {later:.0} ms after the friend",
             s.frames, s.guessed, s.eased, s.most, s.jumps
         ));
     }

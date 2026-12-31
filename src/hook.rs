@@ -25,12 +25,30 @@ use std::time::{Duration, Instant};
 // world
 #[path = "hook_catch.rs"]
 mod hook_catch;
+#[path = "hook_engine.rs"]
+pub mod hook_engine;
+#[path = "hook_fire.rs"]
+pub mod hook_fire;
+#[path = "hook_fit.rs"]
+pub mod hook_fit;
 #[path = "hook_guns.rs"]
 pub mod hook_guns;
+#[path = "hook_hands.rs"]
+pub mod hook_hands;
+#[path = "hook_locks.rs"]
+pub mod hook_locks;
+#[path = "hook_noise.rs"]
+pub mod hook_noise;
 #[path = "hook_places.rs"]
 mod hook_places;
 #[path = "hook_player.rs"]
 pub mod hook_player;
+#[path = "hook_scenes.rs"]
+pub mod hook_scenes;
+#[path = "hook_screens.rs"]
+pub mod hook_screens;
+#[path = "hook_stage.rs"]
+pub mod hook_stage;
 #[path = "hook_tiny.rs"]
 pub mod hook_tiny;
 #[path = "hook_world.rs"]
@@ -235,8 +253,8 @@ const MODEL_INFO: usize = 0xB_F810;
 const PERSON_ORDER: usize = 0x9A_C2E0;
 /// `fn(done, failed, still wanted, order, 1, 32 zero bytes) -> number`, or -1.
 const PERSON_SEND: usize = 0xC4_FF40;
-/// `fn(person, 2, 1, 1)`: made for a script, so that the game does not clear them
-/// away like someone in the street.
+/// `fn(person, 2, 1, 1)`: they are to be seen. What keeps the game from clearing
+/// them away is what they were made for, see `A_SCRIPTS`.
 const KEEP: usize = 0xB1_9CC0;
 
 /// The names of the two main characters, as the game's numbers.
@@ -346,6 +364,9 @@ const SCRIPT_PART_KIND: usize = 0xAAE_383C;
 const REMOVE_PERSON: usize = 0x1A2_3380;
 const REMOVE_OBJECT: usize = 0x136_3EA0;
 const REMOVE_CAR: usize = 0x9E_A7E0;
+/// `fn(entity, what it is made for)`, see `made_for`: also tells the parts of it
+/// that go by that.
+const SET_MADE_FOR: usize = 0xCD_D5C0;
 /// How many the game makes by itself, for one frame each.
 const FEW_PEOPLE: usize = 0x4BD_8960;
 const FEW_SCENES: usize = 0x4BD_B5E0;
@@ -905,7 +926,7 @@ const EVENTS_BLOCKED: usize = 0x4BCA690;
 const DUCKING_NOW: usize = 0x4BD0260;
 const RUNNING_NOW: usize = 0x44C1430;
 const SPRINTING_NOW: usize = 0x44C14B0;
-const EXPECTED: [(usize, &[u8]); 466] = [
+const EXPECTED: [(usize, &[u8]); 506] = [
     (
         SEE_CACHED,
         &[
@@ -4089,6 +4110,286 @@ const EXPECTED: [(usize, &[u8]); 466] = [
             0x2b, 0x48,
         ],
     ),
+    (
+        SET_MADE_FOR,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0xe8, 0x00, 0x00, 0x00, 0x48,
+            0x89, 0xce,
+        ],
+    ),
+    (
+        hook_engine::MOTOR,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b,
+            0x41, 0x10,
+        ],
+    ),
+    (
+        hook_engine::SOUNDS_OF,
+        &[
+            0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+            0xcc, 0xcc,
+        ],
+    ),
+    (
+        hook_locks::DOORS_OF,
+        &[
+            0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x24, 0xbc, 0xd0, 0x05, 0xc4, 0xe2,
+            0x78, 0xf7,
+        ],
+    ),
+    (
+        hook_locks::SET_LOCK,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        hook_locks::OWNED,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        hook_locks::HALT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x4c, 0x48,
+        ],
+    ),
+    (
+        hook_locks::NO_HALT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x32, 0x48,
+        ],
+    ),
+    (
+        hook_locks::WAILS,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x8b,
+            0x3d, 0x6d,
+        ],
+    ),
+    (
+        hook_locks::HAS_ALARM,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        hook_locks::SET_OFF,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x85, 0xc9, 0x74,
+            0x6c, 0x89,
+        ],
+    ),
+    (
+        hook_locks::SILENCE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x84, 0xd2, 0x75, 0x0f, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+            0x48, 0x83,
+        ],
+    ),
+    (
+        hook_screens::IS_OPEN,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x24, 0x6a, 0xd0, 0xfb, 0x48, 0x85,
+            0xc0, 0x74,
+        ],
+    ),
+    (
+        hook_screens::SET_RAIN,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x29, 0x48,
+        ],
+    ),
+    (
+        hook_screens::SET_WIND,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x29, 0x48,
+        ],
+    ),
+    (
+        hook_screens::SET_WATER,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x29, 0x48,
+        ],
+    ),
+    (
+        hook_screens::SET_WAVES,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x29, 0x48,
+        ],
+    ),
+    (
+        hook_screens::SET_DATE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x2e, 0x48,
+        ],
+    ),
+    (
+        hook_scenes::READ_LOCK,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
+            0x30, 0x48,
+        ],
+    ),
+    (
+        hook_scenes::READ_DONE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b,
+            0x79, 0x18,
+        ],
+    ),
+    (
+        hook_fire::MAKE_WEAPON,
+        &[
+            0x48, 0x83, 0xec, 0x38, 0x45, 0x31, 0xc0, 0x48, 0x83, 0xfa, 0x01, 0x49, 0x89, 0xd1,
+            0xba, 0x01,
+        ],
+    ),
+    (
+        hook_fire::FLASH,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x78, 0x31, 0xff, 0x83, 0xba, 0xd0,
+            0x00, 0x00,
+        ],
+    ),
+    (
+        hook_fire::FLASH_BONES,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x89, 0x40,
+            0x03, 0x00,
+        ],
+    ),
+    (
+        hook_fire::FITTING,
+        &[
+            0x56, 0x57, 0x53, 0x4c, 0x8b, 0x0d, 0x1e, 0x37, 0x46, 0x0a, 0x4d, 0x85, 0xc9, 0x0f,
+            0x94, 0xc0,
+        ],
+    ),
+    (
+        hook_fire::ABLE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x85,
+            0xc9, 0x74,
+        ],
+    ),
+    (
+        hook_fire::LIGHT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x39, 0x48,
+        ],
+    ),
+    (
+        hook_fit::FIT,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        hook_fit::TAKE_OFF,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x35, 0x48,
+        ],
+    ),
+    (
+        hook_hands::CHUTE,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x85, 0xc9, 0x74, 0x30, 0x48, 0x89, 0xce, 0x8b,
+            0x89, 0x9c,
+        ],
+    ),
+    (
+        hook_noise::NEW_FIRE,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x18,
+        ],
+    ),
+    (
+        hook_noise::NO_FIRE,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78,
+            0x37, 0x48,
+        ],
+    ),
+    (
+        hook_noise::GET_SET,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x98,
+        ],
+    ),
+    (
+        hook_noise::LOAD_SET,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x64, 0xe3, 0xc4, 0xfb, 0x48, 0x89,
+            0x05, 0x85,
+        ],
+    ),
+    (
+        hook_noise::HAS_SET,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x24, 0xe3, 0xc4, 0xfb, 0x89, 0xf1,
+            0x48, 0x89,
+        ],
+    ),
+    (
+        hook_noise::END_SET,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x44, 0x7b, 0x99, 0xff, 0x48, 0x89,
+            0x05, 0x65,
+        ],
+    ),
+    (
+        hook_noise::NEW_SOUND,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x89, 0xc6, 0x89, 0xd7, 0x89, 0xcb,
+            0xe8, 0xed,
+        ],
+    ),
+    (
+        hook_noise::PLAY_SOUND,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd6, 0x89, 0xcf, 0xe8, 0xc0, 0xbe,
+            0x27, 0xfc,
+        ],
+    ),
+    (
+        hook_noise::STOP_SOUND,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x89, 0xcf, 0xe8, 0x21, 0xfc, 0xec,
+            0xfc, 0x48,
+        ],
+    ),
+    (
+        hook_noise::END_SOUND,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0xb4, 0xe3, 0xc4, 0xfb, 0x48, 0x89,
+            0x05, 0xdd,
+        ],
+    ),
+    (
+        hook_noise::PLAYS,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x34, 0xfa, 0xec, 0xfc, 0x48, 0x89,
+            0x05, 0x5d,
+        ],
+    ),
 ];
 
 #[link(name = "kernel32")]
@@ -4551,6 +4852,7 @@ pub unsafe fn facts() -> Facts {
 /// See `set_clock`.
 pub unsafe fn world(who: Option<Someone>) -> World {
     let stars = who.map_or(0, |w| unsafe { stars(w.handle) });
+    let sky = unsafe { hook_screens::sky() };
     unsafe {
         let _lock = ScriptLock::take();
         let at = |rva: usize| (BASE.load(Ordering::Acquire) + rva) as *const u32;
@@ -4577,6 +4879,7 @@ pub unsafe fn world(who: Option<Someone>) -> World {
             pace: at(PACE).cast::<f32>().read().clamp(0.0, 1.0),
             goal: words,
             stars,
+            sky,
         }
     }
 }
@@ -6378,9 +6681,15 @@ pub unsafe fn delete_object(thing: Handle) {
 
 static MADE_OBJECTS: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
 
-/// What came since the last time, with the numbers it was ordered under.
-pub fn made_objects() -> Vec<(u32, Handle)> {
-    std::mem::take(&mut *MADE_OBJECTS.lock().unwrap_or_else(PoisonError::into_inner))
+/// What came since the last time, with the numbers it was ordered under, of
+/// those that are asked for.
+pub fn made_objects(which: impl Fn(u32) -> bool) -> Vec<(u32, Handle)> {
+    let mut all = MADE_OBJECTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (out, rest) = std::mem::take(&mut *all)
+        .into_iter()
+        .partition(|m: &(u32, Handle)| which(m.0));
+    *all = rest;
+    out
 }
 
 unsafe extern "system" fn object_made(number: *const u32, _: u32, object: *const u8) {
@@ -7416,6 +7725,43 @@ pub unsafe fn made_for(entity: *const u8) -> (u32, bool) {
     }
 }
 
+/// Of the numbers of `made_for`: 1 to 5 fill the street, and the game takes them
+/// away as it likes. This one is a script's, like the cars the mod has made.
+pub const A_SCRIPTS: u32 = 7;
+
+/// # Safety
+/// `entity` is a living person or car. See `set_clock`.
+pub unsafe fn set_made_for(entity: *const u8, why: u32) {
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<unsafe extern "system" fn(*const u8, u32)>(SET_MADE_FOR)(entity, why);
+    }
+}
+
+/// Somebody of the street whom the friend's game has: this one must not take
+/// them away. What they were made for until now, `None` when there is nothing to do.
+///
+/// # Safety
+/// `entity` is a person of this frame. See `set_clock`.
+pub unsafe fn keep(entity: *const u8) -> Option<u32> {
+    let (why, script) = unsafe { made_for(entity) };
+    if script || !(1..=5).contains(&why) {
+        return None;
+    }
+    unsafe { set_made_for(entity, A_SCRIPTS) };
+    Some(why)
+}
+
+/// One of the street again, unless a script of the game has them by now.
+///
+/// # Safety
+/// `entity` is a person of this frame. See `set_clock`.
+pub unsafe fn keep_no_more(entity: *const u8, why: u32) {
+    if unsafe { made_for(entity) } == (A_SCRIPTS, false) {
+        unsafe { set_made_for(entity, why) };
+    }
+}
+
 /// False when the game keeps them for something.
 ///
 /// # Safety
@@ -7767,7 +8113,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 68;
+const HOOKS: usize = 71;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -7867,6 +8213,18 @@ fn fights() -> [Fight; HOOKS] {
         (STATUS, 6, status as *const () as usize, &OWN_STATUS),
         (HIT, HIT_BEGIN, hit as *const () as usize, &OWN_HIT),
         (SHOT, SHOT_BEGIN, shot as *const () as usize, &OWN_SHOT),
+        (
+            hook_fire::MAKE_WEAPON,
+            hook_fire::MAKE_WEAPON_BEGIN,
+            hook_fire::make_weapon as *const () as usize,
+            &hook_fire::OWN_MAKE_WEAPON,
+        ),
+        (
+            hook_fire::FLASH,
+            hook_fire::FLASH_BEGIN,
+            hook_fire::flash as *const () as usize,
+            &hook_fire::OWN_FLASH,
+        ),
         (BLAST, BLAST_BEGIN, blast as *const () as usize, &OWN_BLAST),
         (SIT, 5, story::<0> as *const () as usize, &OWN_STORY[0]),
         (ENTER, 6, enter as *const () as usize, &OWN_ENTER),
@@ -8060,6 +8418,12 @@ fn fights() -> [Fight; HOOKS] {
             5,
             hook_player::watch as *const () as usize,
             &hook_player::OWN_WATCH,
+        ),
+        (
+            hook_engine::MOTOR,
+            6,
+            hook_engine::motor as *const () as usize,
+            &hook_engine::OWN_MOTOR,
         ),
         (
             hook_tiny::NEWS,
@@ -8586,6 +8950,7 @@ pub struct CaughtShot {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub weapon: u32,
+    pub quiet: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -9538,12 +9903,13 @@ unsafe extern "system" fn shot(part: *const u8, shot: *const u8) {
             let shooter = shot.add(8).cast::<usize>().read();
             let weapon = part.add(0x28).cast::<*const u8>().read();
             let place = |at: usize| plain(shot.add(at).cast::<[f32; 4]>().read_unaligned());
-            if shooter != 0 && !weapon.is_null() {
+            if shooter != 0 && !weapon.is_null() && !hook_fire::flies(part) {
                 let now = CaughtShot {
                     shooter,
                     from: place(0x50),
                     to: place(0x60),
                     weapon: weapon.add(0x20).cast::<u32>().read(),
+                    quiet: hook_fire::quiet(part),
                 };
                 caught(|c| {
                     if c.front.is_some() && c.shots.len() < MOST_CAUGHT {
@@ -9641,11 +10007,12 @@ pub unsafe fn explode(owner: Option<Handle>, b: &Blast, scale: f32) {
     });
 }
 
-/// A bullet that is seen and heard and hurts nobody.
+/// A bullet that is seen and heard and hurts nobody. `gun`: what it comes from
+/// in this game, null when that is not there.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn fire(shooter: Handle, shot: &Shot) {
+pub unsafe fn fire(shooter: Handle, shot: &Shot, gun: *const u8) {
     let vector = |v: [f32; 3]| {
         let [x, y, z] = v.map(|v| u64::from(v.to_bits()));
         [x | y << 32, z]
@@ -9653,12 +10020,8 @@ pub unsafe fn fire(shooter: Handle, shot: &Shot) {
     let ([a, b], [c, d]) = (vector(shot.from), vector(shot.to));
     let speed = u64::from((-1.0f32).to_bits());
     let [e, f] = shooter;
-    unsafe {
-        call(
-            FIRE,
-            &mut [a, b, c, d, 0, 1, shot.weapon.into(), e, f, 1, speed, 0],
-        )
-    };
+    let mut with = [a, b, c, d, 0, 1, shot.weapon.into(), e, f, 1, speed, 0];
+    hook_fire::again(shot.quiet, gun, || unsafe { call(FIRE, &mut with) });
 }
 
 unsafe fn is_dead(person: *const u8) -> bool {
@@ -9988,6 +10351,17 @@ pub unsafe fn set_dents(car: *const u8, to: &[[f32; 3]]) -> Result<[usize; 2], S
     }
 }
 
+/// Of the health of a car's parts, the engine's.
+const ENGINE: usize = 1;
+
+/// The game takes an engine for dead once a fifth of it is broken, and says how
+/// it is by that fifth. It is written by the whole: what was lost came out five
+/// times as large in the other game, and engines burned in one of the two only.
+pub fn of_engine(told: f32) -> f32 {
+    const COUNTS: f32 = 0.2;
+    1.0 - (1.0 - told) * COUNTS
+}
+
 /// # Safety
 /// See `car_hurt`.
 pub unsafe fn set_car_hurt([a, b]: Handle, from: &Hurt, to: &Hurt) {
@@ -10010,6 +10384,7 @@ pub unsafe fn set_car_hurt([a, b]: Handle, from: &Hurt, to: &Hurt) {
         for (i, at) in SET_CAR_HEALTH.into_iter().enumerate() {
             if from.parts[i] != to.parts[i] {
                 let part = f32::from(to.parts[i]) / 255.0;
+                let part = if i == ENGINE { of_engine(part) } else { part };
                 call(at, &mut [a, b, part.to_bits().into()]);
             }
         }
@@ -10991,13 +11366,19 @@ pub unsafe fn drop_mark(id: u32) {
 /// also one when neither of the two has a part in it, but others do: in some the
 /// player only sits there while the others talk.
 ///
-/// `mission` and `away` are for the log: the mission runs, and how far the
-/// friend is.
+/// `mission`: one runs. `near` and `away`: the friend is with us, and how far.
+///
+/// While a mission runs, a camera of the game's own story scenes is one for
+/// both, wherever the parts are: the game does not always count people as part
+/// of the scene they are in, and two long ones were not shown for that reason.
 pub unsafe fn filmed(
     actors: [Option<Handle>; 2],
     story: bool,
     (mission, near, away): (bool, bool, Option<f32>),
 ) -> Option<([f32; 3], [f32; 3], f32)> {
+    use hook_scenes::Picture;
+    // Metres to the friend, further than the world is there for both.
+    const REACHES: f32 = 250.0;
     // Frames another camera than the player's has had the picture.
     static OTHER: AtomicU32 = AtomicU32::new(0);
     const SURE: u32 = 8;
@@ -11006,6 +11387,9 @@ pub unsafe fn filmed(
     unsafe {
         let [we_act, friend_acts] = actors.map(|a| a.is_some_and(|a| in_scene(a)));
         let other = call(GAME_CAM, &mut [0]) & 0xFF == 0;
+        let picture = hook_scenes::picture();
+        let scene =
+            other && mission && picture == Picture::Story && away.is_some_and(|a| a < REACHES);
         let frames = if other {
             OTHER.load(Ordering::Relaxed).saturating_add(1)
         } else {
@@ -11019,14 +11403,17 @@ pub unsafe fn filmed(
         let mut others = false;
         if !other {
             stands(None);
-        } else if !friend_acts {
+        } else if !friend_acts && !scene {
             let may = we_act && (mission || near) || !we_act && story && frames >= SURE;
             let place = three(call_wide(FINAL_PLACE, &mut [0]));
             let turn = three(call_wide(FINAL_TURN, &mut [TURN_ORDER]));
             let stands = stands(Some([place, turn]));
             others = may && !stands && others_act(place);
         }
-        let is = other && (friend_acts || others);
+        // What the host looks at for themselves is no scene.
+        let alone = matches!(picture, Picture::Cinema | Picture::Photo)
+            || picture == Picture::Switch && !friend_acts;
+        let is = other && !alone && (friend_acts || others || scene);
         let mut told = crate::film_log::Host {
             other: is || other && frames >= SURE,
             we_act,
@@ -11034,6 +11421,7 @@ pub unsafe fn filmed(
             others,
             mission,
             near,
+            picture,
             chosen: is,
             good: true,
         };
@@ -11162,7 +11550,9 @@ unsafe extern "system" fn finish_cameras(mode: u32) {
 }
 
 /// Our camera for the host's scenes, while there is one.
-static CAMERA: Mutex<Option<(u32, [f32; 3])>> = Mutex::new(None);
+static CAMERA: Mutex<Option<(u32, Pictured)>> = Mutex::new(None);
+/// Place, turn and width of a picture.
+type Pictured = ([f32; 3], [f32; 3], f32);
 /// Where the world was last asked for on its account.
 static FOCUSED: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 /// Metres it moves before that is asked anew.
@@ -11213,6 +11603,16 @@ unsafe fn camera_needs() -> crate::film_log::Needs {
 }
 /// Metres in one frame that are a cut.
 const CAMERA_CUT: f32 = 1.0;
+
+/// Whether the picture jumps from the one to the other: it does not move there.
+pub fn is_cut(a: Pictured, b: Pictured) -> bool {
+    use std::f32::consts::{PI, TAU};
+    const TURN: f32 = 0.35;
+    const WIDER: f32 = 1.25;
+    let turn = |i: usize| ((b.1[i] - a.1[i] + PI).rem_euclid(TAU) - PI).abs();
+    let wider = (a.2 / b.2).max(b.2 / a.2);
+    apart(a.0, b.0) > CAMERA_CUT || (0..3).any(|i| turn(i) > TURN) || wider > WIDER
+}
 
 pub fn films() -> bool {
     CAMERA
@@ -11320,8 +11720,8 @@ pub unsafe fn film(shot: Option<([f32; 3], [f32; 3], f32)>) {
                 id
             }
         };
-        let cut = known.is_none_or(|k| apart(k.1, place) > CAMERA_CUT);
-        *camera = Some((id, place));
+        let cut = known.is_none_or(|k| is_cut(k.1, (place, turn, wide)));
+        *camera = Some((id, (place, turn, wide)));
         crate::film_log::asked(place, turn);
         let own = u64::from(id);
         let pair = |v: [f32; 3]| [bits(v[0]) | bits(v[1]) << 32, bits(v[2])];
@@ -11363,11 +11763,44 @@ pub unsafe fn scene_things(place: [f32; 3]) -> Vec<Handle> {
         .filter(|t| t.0 < REACH && unsafe { has_handle(t.1) })
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let story = unsafe { hook_scenes::picture() } == hook_scenes::Picture::Story;
     near.into_iter()
+        .filter(|t| story && unsafe { moves(t.1) } || unsafe { in_scene(handle(t.1)) })
         .map(|t| unsafe { handle(t.1) })
-        .filter(|h| h[0] != 0 && unsafe { in_scene(*h) })
+        .filter(|h| h[0] != 0)
         .take(crate::wire::MOST_THINGS)
         .collect()
+}
+
+/// Whether a thing in a scene has moved in the last seconds: then the scene
+/// moves it, also when the game does not count it as a part of one.
+unsafe fn moves(thing: *const u8) -> bool {
+    const RESTS: Duration = Duration::from_secs(5);
+    const FORGET: Duration = Duration::from_secs(30);
+    struct Was {
+        at: Matrix,
+        looked: Instant,
+        moved: Option<Instant>,
+    }
+    static WAS: Mutex<Option<std::collections::HashMap<u32, Was>>> = Mutex::new(None);
+    let id = unsafe { thing.add(0x9C).cast::<u32>().read() };
+    let at = unsafe { matrix(thing) };
+    let now = Instant::now();
+    let mut was = WAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let was = was.get_or_insert_default();
+    was.retain(|_, w| w.looked.elapsed() < FORGET);
+    let one = was.entry(id).or_insert(Was {
+        at,
+        looked: now,
+        moved: None,
+    });
+    let far =
+        |a: &Matrix, b: &Matrix| (0..4).any(|r| (0..3).any(|i| (a[r][i] - b[r][i]).abs() > 0.004));
+    if far(&one.at, &at) {
+        (one.at, one.moved) = (at, Some(now));
+    }
+    one.looked = now;
+    one.moved.is_some_and(|m| m.elapsed() < RESTS)
 }
 
 /// What scripts did with doors, the newest last: the script, a number that
@@ -12725,9 +13158,13 @@ pub unsafe fn lamps(vehicle: *const u8) -> Lamps {
         let radio = radio(vehicle);
         let dirt = dirt(number);
         let horn = game::<unsafe extern "system" fn(*const u8) -> u8>(HORN_SOUNDS)(vehicle) != 0;
+        let locks = hook_locks::locks(vehicle);
+        let alarm = hook_locks::wails(vehicle);
         let all = lamps_of(vehicle);
         if all.is_null() {
             return Lamps {
+                locks,
+                alarm,
                 engine,
                 radio,
                 dirt,
@@ -12736,6 +13173,8 @@ pub unsafe fn lamps(vehicle: *const u8) -> Lamps {
             };
         }
         Lamps {
+            locks,
+            alarm,
             engine,
             radio,
             dirt,
@@ -12746,15 +13185,9 @@ pub unsafe fn lamps(vehicle: *const u8) -> Lamps {
     }
 }
 
-/// The lamps inside of a car: `0x4C86100` switches them by these names.
-const INSIDE: [u32; 6] = [
-    0xBD3F_844B,
-    0x6D5B_C0DC,
-    0x4549_7C0D,
-    0xE91D_4563,
-    0xC6A2_C4F2,
-    0xE3A0_BAC9,
-];
+/// The lamp inside of a car, as `SET_VEHICLE_INTERIORLIGHT` has it. The others
+/// that `0x4C86100` switches are outside: brakes, full beam, one indicator.
+const INSIDE: [u32; 1] = [0xBD3F_844B];
 
 /// Which groups of lamps are inside of it, as `Lamps::on` counts them.
 ///
@@ -13397,6 +13830,12 @@ pub unsafe fn set_lamps([a, b]: Handle, vehicle: *const u8, to: &Lamps) {
     type Set = unsafe extern "system" fn(*mut u8, *const u32, u8, u8, u32, u32, *const NoAnswer);
     unsafe {
         let now = lamps(vehicle);
+        if now.locks != to.locks {
+            hook_locks::set_locks([a, b], vehicle, to.locks);
+        }
+        if now.alarm != to.alarm {
+            hook_locks::wail([a, b], vehicle, to.alarm);
+        }
         if now.engine != to.engine {
             // At once, and not kept from starting again.
             call(SET_ENGINE, &mut [a, b, to.engine.into(), 1, 0]);

@@ -4,15 +4,15 @@
 //!
 //! Each of them gets a jump to a few bytes of ours, which count, do the
 //! function's own beginning and go back. Only the first call after a quiet time
-//! asks who it was. A file `one-world-no-code-log.txt` next to the mod turns all
-//! of it off.
+//! asks who it was. Only with a file `one-world-code-log.txt` next to the mod:
+//! ten thousand counters that all threads write to cost time in every frame.
 
 use super::hook_places::{OUTSIDE, SCRIPTS};
 use super::*;
 use std::sync::OnceLock;
 
-/// While this is there nothing is counted.
-const NOT: &str = "one-world-no-code-log.txt";
+/// Nothing is counted without this.
+const COUNTS: &str = "one-world-code-log.txt";
 /// How much room each has in our page.
 const WIDE: usize = 64;
 /// Where in it the function's own beginning stands.
@@ -242,8 +242,8 @@ pub(super) fn past(at: usize) -> usize {
 /// # Safety
 /// Once, after the game's code is the expected one and after all other hooks.
 pub(super) unsafe fn begin_all(base: usize) -> String {
-    if crate::beside_dll(NOT).exists() {
-        return format!("code: nothing is counted, {NOT} is there");
+    if !crate::beside_dll(COUNTS).exists() {
+        return format!("code: nothing is counted, that needs a file {COUNTS} beside the mod");
     }
     match unsafe { prepare(base) } {
         Err(why) => format!("code: nothing is counted: {why}"),

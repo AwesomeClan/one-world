@@ -2,16 +2,17 @@
 //! make them jerk.
 
 use crate::car;
+use crate::pace::Pace;
 use crate::skeleton::{Bone, SIZE};
 use crate::wire::{Film, Player};
 use std::collections::VecDeque;
 
-/// Arrivals looked at to learn how the connection behaves, about three seconds.
-const WINDOW: usize = 90;
-/// Millionths of a second.
-const LEAST_DELAY: f64 = 40_000.0;
-const MOST_DELAY: f64 = 250_000.0;
-/// How long to go on in the same direction when nothing new is there.
+/// How much slower and faster than life they may go, so that nobody sees it. A
+/// pose that is not there yet is worse than one that is a little old.
+const SLOWER: f64 = 0.06;
+const FASTER: f64 = 0.03;
+/// How long to go on in the same direction when nothing new is there, in
+/// millionths of a second.
 const AHEAD: f64 = 100_000.0;
 /// A game that loads something is quiet for a moment: they stand still in
 /// their last pose until this is over.
@@ -20,9 +21,8 @@ const SILENT: f64 = 5_000_000.0;
 const JUMP: f32 = 5.0;
 /// The same in a car: 100 metres a second with some packets lost.
 const CAR_JUMP: f32 = 30.0;
-/// The same for the camera of a cutscene, and in radians: a cut, not a move.
+/// The same for the body in a cutscene.
 const CUT: f32 = 1.0;
-const CUT_TURN: f32 = 0.35;
 
 struct Shot {
     sent: f64,
@@ -32,8 +32,7 @@ struct Shot {
 #[derive(Default)]
 pub struct Playback {
     shots: VecDeque<Shot>,
-    /// Sent when, and how much later by our clock.
-    arrivals: VecDeque<(f64, f64)>,
+    pace: Pace,
     /// Our time minus the time shown.
     behind: Option<f64>,
     last_now: f64,
@@ -46,10 +45,7 @@ pub struct Playback {
 impl Playback {
     pub fn add(&mut self, now: u64, sent: u64, player: Player) {
         let (now, sent) = (now as f64, sent as f64);
-        self.arrivals.push_back((sent, now - sent));
-        if self.arrivals.len() > WINDOW {
-            self.arrivals.pop_front();
-        }
+        self.pace.add(now, sent);
         let at = self.shots.partition_point(|s| s.sent < sent);
         if self.shots.get(at).is_none_or(|s| s.sent != sent) {
             self.shots.insert(at, Shot { sent, player });
@@ -62,44 +58,29 @@ impl Playback {
 
     /// How late they are shown behind the fastest packets, in milliseconds.
     pub fn delay(&self) -> f64 {
-        let fastest = self
-            .arrivals
-            .iter()
-            .map(|a| a.1)
-            .fold(f64::INFINITY, f64::min);
-        self.behind.map_or(0.0, |b| (b - fastest) / 1000.0)
+        let fastest = self.pace.fastest();
+        let both = self.behind.zip(fastest);
+        both.map_or(0.0, |(b, fastest)| (b - fastest) / 1000.0)
+    }
+
+    /// Our time minus the moment that was shown last.
+    pub fn behind(&self) -> Option<f64> {
+        self.behind
     }
 
     pub fn shown(&self) -> Option<f64> {
         self.shown
     }
 
-    fn wanted(&self) -> Option<f64> {
-        let mut late: Vec<f64> = self.arrivals.iter().map(|a| a.1).collect();
-        late.sort_by(f64::total_cmp);
-        let fastest = *late.first()?;
-        let slow = late[(late.len() - 1) * 95 / 100] - fastest;
-        let (first, last) = self
-            .arrivals
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-                (a.min(x.0), b.max(x.0))
-            });
-        let between = (last - first) / (late.len().max(2) - 1) as f64;
-        // Room for one lost moment.
-        Some(fastest + (2.0 * between + slow).clamp(LEAST_DELAY, MOST_DELAY))
-    }
-
     /// The other player as they are to be shown now, `None` when they are gone.
     pub fn at(&mut self, now: u64) -> Option<Player> {
         let now = now as f64;
-        let wanted = self.wanted()?;
+        let wanted = self.pace.wanted()?;
         let passed = (now - self.last_now).max(0.0);
         self.last_now = now;
         let behind = match self.behind {
-            // Slightly slower or faster than life, so nobody sees it.
             Some(b) if (wanted - b).abs() < 400_000.0 => {
-                b + (wanted - b).clamp(-0.05 * passed, 0.05 * passed)
+                b + (wanted - b).clamp(-FASTER * passed, SLOWER * passed)
             }
             _ => wanted,
         };
@@ -113,9 +94,9 @@ impl Playback {
         let next = next.min(2);
         let Some(after) = self.shots.get(next) else {
             let last = self.shots.back()?;
-            if time - last.sent > SILENT {
+            if time - last.sent > SILENT && !crate::bars::friend_waits() {
                 self.shots.clear();
-                self.arrivals.clear();
+                self.pace.clear();
                 self.behind = None;
                 self.shown = None;
                 return None;
@@ -125,7 +106,17 @@ impl Playback {
             if let Some(before) = self.shots.len().checked_sub(2).map(|i| &self.shots[i])
                 && !jumps(&before.player, &last.player)
             {
-                let part = (time - last.sent).min(AHEAD) / (last.sent - before.sent);
+                let past = time - last.sent;
+                let gap = last.sent - before.sent;
+                let part = past.min(AHEAD) / gap;
+                // The pose goes on a little and comes back: nobody freezes in
+                // the middle of a step because of one late moment.
+                let on = past.min(AHEAD - past).max(0.0) / gap;
+                let (was, is) = (&before.player.body, &last.player.body);
+                if was.slots == is.slots && was.pieces == is.pieces {
+                    shown.body.pose.clone_from(&was.pose);
+                    blend(&mut shown.body.pose, &is.pose, 1.0 + on.min(0.5) as f32);
+                }
                 for i in 0..3 {
                     let step = last.player.place[i] - before.player.place[i];
                     shown.place[i] += step * part as f32;
@@ -243,7 +234,8 @@ fn shot_between(a: Option<&Film>, b: Option<&Film>, part: f32) -> Option<Film> {
     let Some(b) = b else { return Some(out) };
     let way = |from: f32, to: f32| (to - from + PI).rem_euclid(TAU) - PI;
     let turns = [0, 1, 2].map(|i| way(out.turn[i], b.turn[i]));
-    if flat(out.place, b.place) < CUT && turns.iter().all(|t| t.abs() < CUT_TURN) {
+    let view = |f: &Film| (f.place, f.turn, f.wide);
+    if !crate::hook::is_cut(view(&out), view(b)) {
         for (i, turn) in turns.into_iter().enumerate() {
             out.place[i] += (b.place[i] - out.place[i]) * part;
             out.turn[i] += turn * part;

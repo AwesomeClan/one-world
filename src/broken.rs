@@ -204,6 +204,9 @@ const LOOKS_AGAIN: Duration = Duration::from_secs(3);
 const AT_ONCE: usize = 8;
 /// One that will not stay so is put right this often.
 const MOST_AGAIN: u32 = 5;
+/// Only this close to us: what is farther off has no physics here, and trying it
+/// there did nothing and used up the tries.
+const REACHES: f32 = 45.0;
 
 /// How the other side has one thing. What was done here once is not always
 /// what is there later: the game makes things anew, or they never came loose.
@@ -349,11 +352,14 @@ impl Broken {
     }
 
     /// What is not any more, or never was, as the other side has it.
-    pub fn again(&mut self, model: impl Fn(u32) -> u64) -> Vec<Do> {
+    pub fn again(&mut self, here: [f32; 3], model: impl Fn(u32) -> u64) -> Vec<Do> {
         let mut out = Vec::new();
         let mut looked = 0;
         for kept in &mut self.kept {
-            if kept.looked.elapsed() < LOOKS_AGAIN || kept.tries > MOST_AGAIN {
+            if kept.looked.elapsed() < LOOKS_AGAIN
+                || kept.tries > MOST_AGAIN
+                || apart(kept.from, here) > REACHES
+            {
                 continue;
             }
             // The others in the next steps, not all of them in one frame.
@@ -887,7 +893,7 @@ impl Broken {
         let plain = |thing: &Loose| unsafe { hook::entity_model(thing.at) };
         let mut acts = self.wanted(host, |id| which(id).map_or(0, plain));
         self.counts.done += acts.len() as u32;
-        let again = self.again(|id| which(id).map_or(0, model));
+        let again = self.again(me, |id| which(id).map_or(0, model));
         self.counts.again += again.len() as u32;
         acts.extend(again);
         let last_car = self.their_car.take();

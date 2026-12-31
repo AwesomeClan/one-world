@@ -116,14 +116,13 @@ fn events_survive_a_bad_line() {
             assert!(out.add(&hit(tick)));
         }
         let now = start + Duration::from_millis(u64::from(tick) * 20);
-        if let Some(message) = out.send(now) {
+        if let Some(message) = out.send(now, Duration::from_millis(60)) {
             // Four in ten are lost, some come twice and out of order.
-            for (first, count, bytes) in [Some(message.clone()), late.take()].into_iter().flatten()
-            {
+            for m in [Some(message.clone()), late.take()].into_iter().flatten() {
                 if lucky() {
-                    let answer = inbox.add(first, count, &bytes).unwrap();
+                    let (next, more) = inbox.add(m.oldest, m.first, m.count, &m.data);
                     if lucky() {
-                        out.got(answer);
+                        out.got(next, more);
                     }
                 }
             }
@@ -137,17 +136,20 @@ fn events_survive_a_bad_line() {
     // Gone for a while: what was given up does not come back, the rest goes on.
     (0..5).for_each(|n| assert!(out.add(&hit(n))));
     out.clear();
-    assert!(out.send(start).is_none());
+    let patience = Duration::from_millis(60);
+    assert!(out.send(start, patience).is_none());
     out.add(&hit(7));
-    let (first, count, bytes) = out.send(start).unwrap();
-    out.got(inbox.add(first, count, &bytes).unwrap());
+    let sent = out.send(start, patience).unwrap();
+    let (first, bytes) = (sent.first, sent.data);
+    let (next, more) = inbox.add(sent.oldest, first, sent.count, &bytes);
+    out.got(next, more);
     assert_eq!(inbox.take(), [hit(7)]);
-    assert!(out.send(start + Duration::from_secs(9)).is_none());
+    assert!(out.send(start + Duration::from_secs(9), patience).is_none());
     // Broken ones change nothing.
     // What is broken is left out, and what comes after it still counts.
     inbox.take();
-    assert_eq!(inbox.add(first + 1, 1, &bytes[..9]), Some(first + 2));
-    assert_eq!(inbox.add(first + 2, 2, &bytes), Some(first + 4));
+    assert_eq!(inbox.add(first, first + 1, 1, &bytes[..9]), (first + 2, 0));
+    assert_eq!(inbox.add(first, first + 2, 2, &bytes), (first + 4, 0));
     assert_eq!(inbox.take(), [hit(7)]);
     assert!(inbox.take().is_empty());
 }
@@ -159,7 +161,8 @@ fn nonsense_is_refused() {
         event.pack(&mut bytes);
         let bytes = [&(bytes.len() as u16).to_le_bytes()[..], &bytes].concat();
         let mut inbox = Inbox::default();
-        inbox.add(0, 1, &bytes).is_some() && inbox.take() == [event]
+        inbox.add(0, 0, 1, &bytes);
+        inbox.take() == [event]
     };
     assert!(read(Event::Contact(0x60001, 0)));
     assert!(read(Event::Contact(0x60001, 42)));
@@ -270,7 +273,7 @@ fn nonsense_is_refused() {
         let (mut bytes, mut inbox) = (Vec::new(), Inbox::default());
         event.pack(&mut bytes);
         let bytes = [&(bytes.len() as u16).to_le_bytes()[..], &bytes].concat();
-        inbox.add(0, 1, &bytes);
+        inbox.add(0, 0, 1, &bytes);
         inbox.take()
     };
     for piece in [None, Some(0), Some(u64::MAX)] {
@@ -373,6 +376,7 @@ fn every_shot_comes_once() {
         from: [1.0; 3],
         to: [2.0; 3],
         weapon: 4,
+        quiet: 0,
     };
     let ms = Duration::from_millis;
     let begun = Instant::now();
@@ -420,6 +424,7 @@ fn one_bad_shot_does_not_hide_the_others() {
         from: [1.0; 3],
         to: [2.0; 3],
         weapon: 4,
+        quiet: 0,
     };
     let to = [f32::NAN, 0.0, 0.0];
     for one in [good, Shot { to, ..good }, good] {

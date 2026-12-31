@@ -1,19 +1,23 @@
 //! The connection to the other player, straight from one PC to the other over
 //! UDP. Both send first, which opens most home routers for the answer.
 
+use crate::car::Car;
 use crate::clock::Moment;
 use crate::crowd::{self, Raw, RawCar, Seen, SeenCar, Shown, ShownCar, Stage, Teller};
 use crate::fight::{Event, Inbox, MINE, Outbox, Shot};
+use crate::lead::{self, Lead, Whose};
 use crate::meter::{PLAYER, STREET, Why, meters};
 use crate::playback::Playback;
 use crate::saves;
 use crate::seal::{self, Opened, Refused, Seal};
-use crate::shots::{Numbered, Sent, ShotsIn, ShotsOut};
+use crate::shots::{self, Numbered, Sent, ShotsIn, ShotsOut};
+use crate::squeeze::{Heard, Told};
 use crate::wire::{self, Assembler, Id, Packet, Player};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Without a word for this long, the friend is gone.
@@ -22,6 +26,10 @@ const SILENT_US: u64 = 5_000_000;
 /// for: about 3 megabits a second, which leaves room for the game.
 const PIECE: usize = 1100;
 const ASK_EVERY: Duration = Duration::from_millis(100);
+/// So often it is looked whether something has to go out again.
+const LOOK_AGAIN: Duration = Duration::from_millis(15);
+/// Messages with events that go out at once, at most.
+const EVENTS_AT_ONCE: usize = 8;
 
 #[derive(Default)]
 pub struct Counts {
@@ -120,8 +128,8 @@ struct Shared {
     game: u32,
     host: bool,
     start: Instant,
-    /// How much the friend's clock is ahead of ours.
-    ahead: Mutex<Option<i64>>,
+    post: Post,
+    clocks: Mutex<Clocks>,
     /// When the friend was last heard, by `now`; 0 = never.
     heard: AtomicU64,
     playback: Mutex<Playback>,
@@ -132,6 +140,11 @@ struct Shared {
     inbox: Mutex<Inbox>,
     shots_out: Mutex<ShotsOut>,
     shots_in: Mutex<ShotsIn>,
+    /// Our moments as the friend has them, and which street messages came in.
+    moments: Mutex<Told>,
+    streets: Mutex<Streets>,
+    /// The friend's cars where they are now.
+    lead: Mutex<Lead>,
     /// The other side started again and knows nothing.
     anew: AtomicBool,
     counts: Counts,
@@ -142,9 +155,160 @@ enum Out {
     Street(Vec<RawCar>, Vec<Raw>),
 }
 
+impl Out {
+    fn kind(&self) -> usize {
+        match self {
+            Out::Player(_) => PLAYER,
+            Out::Street(..) => STREET,
+        }
+    }
+}
+
+/// What the game's thread leaves for the sender: the newest moments, and a bell
+/// for what waits elsewhere. The game itself never waits.
+#[derive(Default)]
+struct Post {
+    inside: Mutex<Inside>,
+    bell: Condvar,
+}
+
+#[derive(Default)]
+struct Inside {
+    moments: VecDeque<(u64, Out)>,
+    rung: bool,
+    over: bool,
+}
+
+enum Next {
+    Moment(u64, Out),
+    /// Time to look at everything else.
+    Look,
+    Over,
+}
+
+impl Post {
+    /// Old news makes room for new.
+    fn put(&self, at: u64, out: Out) {
+        const MOST: usize = 4;
+        let mut inside = locked(&self.inside);
+        if inside.moments.len() >= MOST
+            && let Some((_, old)) = inside.moments.pop_front()
+        {
+            meters().skipped[old.kind()] += 1;
+        }
+        inside.moments.push_back((at, out));
+        drop(inside);
+        self.bell.notify_one();
+    }
+
+    fn ring(&self) {
+        locked(&self.inside).rung = true;
+        self.bell.notify_one();
+    }
+
+    fn close(&self) {
+        locked(&self.inside).over = true;
+        self.bell.notify_one();
+    }
+
+    fn next(&self, patience: Duration) -> Next {
+        let inside = locked(&self.inside);
+        let nothing = |i: &mut Inside| i.moments.is_empty() && !i.rung && !i.over;
+        let waited = self.bell.wait_timeout_while(inside, patience, nothing);
+        let (mut inside, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        inside.rung = false;
+        if inside.over {
+            return Next::Over;
+        }
+        match inside.moments.pop_front() {
+            Some((at, out)) => Next::Moment(at, out),
+            None => Next::Look,
+        }
+    }
+}
+
+/// How much the friend's clock is ahead of ours. An answer that took long says
+/// little about it: the fastest of the last ones counts.
+#[derive(Default)]
+struct Clocks {
+    /// There and back, and how much ahead.
+    looks: VecDeque<(u64, i64)>,
+    ahead: Option<i64>,
+    /// There and back, evened out.
+    trip: u64,
+}
+
+impl Clocks {
+    fn add(&mut self, trip: u64, ahead: i64) {
+        const LOOKS: usize = 12;
+        self.looks.push_back((trip, ahead));
+        if self.looks.len() > LOOKS {
+            self.looks.pop_front();
+        }
+        self.ahead = self.looks.iter().min_by_key(|l| l.0).map(|l| l.1);
+        self.trip = match self.trip {
+            0 => trip,
+            old => (old * 7 + trip) / 8,
+        };
+    }
+}
+
+/// Messages about the street on their way, oldest first.
+#[derive(Default)]
+struct Streets {
+    sent: VecDeque<u32>,
+    /// One that went out before another one that came in did not come in.
+    lost: u32,
+}
+
+impl Streets {
+    fn send(&mut self, number: u32) {
+        const MOST: usize = 128;
+        self.sent.push_back(number);
+        if self.sent.len() > MOST {
+            self.sent.pop_front();
+            self.lost += 1;
+        }
+    }
+
+    fn took(&mut self, number: u32) {
+        if let Some(at) = self.sent.iter().position(|n| *n == number) {
+            self.sent.drain(..=at);
+            self.lost += at as u32;
+        }
+    }
+}
+
+/// A moment is many packets at once, and Windows by itself has room for few. The
+/// two threads have little to do but should not wait for the game's.
+fn make_room(socket: &UdpSocket) {
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(socket: usize, level: i32, name: i32, value: *const i32, size: i32) -> i32;
+    }
+    const SOCKET: i32 = 0xFFFF;
+    const TO_SEND: i32 = 0x1001;
+    const TO_RECEIVE: i32 = 0x1002;
+    const ROOM: i32 = 1 << 20;
+    let at = socket.as_raw_socket() as usize;
+    for name in [TO_SEND, TO_RECEIVE] {
+        // SAFETY: the socket is ours, and Windows only reads the number.
+        unsafe { setsockopt(at, SOCKET, name, &ROOM, 4) };
+    }
+}
+
+fn go_first() {
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, to: i32) -> i32;
+    }
+    const HIGHEST: i32 = 2;
+    // SAFETY: of this thread itself.
+    unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) };
+}
+
 pub struct Link {
     shared: Arc<Shared>,
-    out: SyncSender<(u64, Out)>,
     /// The moment of this frame, and when that was, by `now`.
     moment: Mutex<Option<(Moment, u64)>>,
 }
@@ -155,6 +319,12 @@ const FRAME: u64 = 500_000;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.shared.post.close();
+    }
 }
 
 impl Link {
@@ -179,6 +349,7 @@ impl Link {
         host: bool,
     ) -> std::io::Result<Link> {
         let seal = Seal::new(key).ok_or_else(|| std::io::Error::other("Windows has no key"))?;
+        make_room(&socket);
         let shared = Arc::new(Shared {
             offer: Mutex::default(),
             fetch: Mutex::default(),
@@ -192,7 +363,8 @@ impl Link {
             game,
             host,
             start: Instant::now(),
-            ahead: Mutex::new(None),
+            post: Post::default(),
+            clocks: Mutex::default(),
             heard: AtomicU64::new(0),
             playback: Mutex::default(),
             stage: Mutex::default(),
@@ -200,23 +372,21 @@ impl Link {
             inbox: Mutex::default(),
             shots_out: Mutex::default(),
             shots_in: Mutex::default(),
+            moments: Mutex::default(),
+            streets: Mutex::default(),
+            lead: Mutex::default(),
             anew: AtomicBool::new(false),
             counts: Counts::default(),
         });
-        let (out, players) = sync_channel(3);
         let (a, b) = (shared.clone(), shared.clone());
         std::thread::Builder::new()
             .name("one-world send".into())
-            .spawn(move || send(&a, &players))?;
+            .spawn(move || send(&a))?;
         std::thread::Builder::new()
             .name("one-world receive".into())
             .spawn(move || receive(&b))?;
         let moment = Mutex::new(None);
-        Ok(Link {
-            shared,
-            out,
-            moment,
-        })
+        Ok(Link { shared, moment })
     }
 
     pub fn counts(&self) -> &Counts {
@@ -291,34 +461,35 @@ impl Link {
         Some((got.0?, bytes))
     }
 
-    /// Never waits: a player that can't go out now is old news anyway.
     pub fn send(&self, player: Player) {
         let out = Out::Player(Box::new(player));
-        if self.out.try_send((self.moment().world, out)).is_err() {
-            meters().skipped[PLAYER] += 1;
-        }
+        self.shared.post.put(self.moment().world, out);
     }
 
     /// The host's side: everyone and every car around, at this moment. The
     /// guest's: those of the host's people whom it has.
     pub fn send_street(&self, cars: Vec<RawCar>, people: Vec<Raw>) {
         let out = Out::Street(cars, people);
-        if self.out.try_send((self.moment().world, out)).is_err() {
-            meters().skipped[STREET] += 1;
-        }
+        self.shared.post.put(self.moment().world, out);
     }
 
     /// Reaches the other side, or they are gone.
     pub fn tell(&self, event: &Event) {
-        if self.connected() {
-            count(event, 0);
+        if !self.connected() {
+            return;
         }
-        if self.connected() && !locked(&self.shared.outbox).add(event) {
-            self.shared
-                .counts
-                .lost_events
-                .fetch_add(1, Ordering::Relaxed);
+        count(event, 0);
+        if locked(&self.shared.outbox).add(event) {
+            self.shared.post.ring();
+        } else {
+            let lost = &self.shared.counts.lost_events;
+            lost.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Events that went out more than once since the last look.
+    pub fn events_again(&self) -> u32 {
+        std::mem::take(&mut locked(&self.shared.outbox).again)
     }
 
     /// What the other side told since the last time, in order.
@@ -353,6 +524,7 @@ impl Link {
                 crate::notice::shot(what, id, at, at, &shot);
             }
         }
+        self.shared.post.ring();
     }
 
     /// The friend's shots to show now, at most so many; the rest is there in
@@ -376,26 +548,84 @@ impl Link {
         (std::mem::take(&mut out.sent), waits)
     }
 
-    /// See `crowd::Sums`; they begin anew.
-    pub fn street_sums(&self) -> crowd::Sums {
-        std::mem::take(&mut locked(&self.shared.stage).sums)
+    /// See `crowd::Sums`; they begin anew. And how much later than the friend
+    /// they are shown, in milliseconds.
+    pub fn street_sums(&self) -> (crowd::Sums, f64) {
+        let mut stage = locked(&self.shared.stage);
+        (std::mem::take(&mut stage.sums), stage.later())
     }
 
     /// The people and cars that belong to the friend `friend` gave last, `None`
     /// when the host says nothing about them.
     pub fn street(&self, near: impl Fn([f32; 3]) -> bool) -> Option<(Vec<ShownCar>, Vec<Shown>)> {
-        let time = self.playback().shown()?;
+        let (time, behind) = {
+            let friend = self.playback();
+            (friend.shown()?, friend.behind()?)
+        };
         let mut stage = locked(&self.shared.stage);
+        stage.keep_up(behind);
         stage.go(time);
-        stage
-            .is_told()
-            .then(|| (stage.cars(&near), stage.people(&near)))
+        if !stage.is_told() {
+            return None;
+        }
+        let (mut cars, people) = (stage.cars(&near), stage.people(&near));
+        drop(stage);
+        if let Some((mut lead, time)) = self.now_there() {
+            for car in cars.iter_mut().map(|c| &mut c.car) {
+                lead_on(&mut lead, Whose::Street, car, time);
+            }
+        }
+        Some((cars, people))
+    }
+
+    /// What is known of the friend's cars, and what their clock says when this
+    /// frame is drawn. `None` when they are to be shown as late as people.
+    fn now_there(&self) -> Option<(MutexGuard<'_, Lead>, f64)> {
+        let ahead = locked(&self.shared.clocks).ahead;
+        let ahead = ahead.filter(|_| lead::is_on())?;
+        let mut lead = locked(&self.shared.lead);
+        let time = lead.time(self.moment().drawn, ahead);
+        Some((lead, time))
+    }
+
+    /// See `Lead::told`.
+    pub fn lead(&self) -> Option<String> {
+        locked(&self.shared.lead).told()
     }
 
     /// The other player as they are to be shown now.
     pub fn friend(&self) -> Option<Player> {
         let now = self.moment().drawn;
-        self.playback().at(now)
+        let mut friend = self.playback().at(now)?;
+        // A film has its own time.
+        if friend.shot.is_none()
+            && let Some((mut lead, time)) = self.now_there()
+        {
+            if let Some(car) = &mut friend.car {
+                let from = car.place;
+                lead_on(&mut lead, Whose::Friend, car, time);
+                // Whoever sits in it goes with it.
+                if friend.seat.is_some_and(|s| s.0 == car.id) {
+                    let went = car.place.iter().zip(from).map(|(to, from)| to - from);
+                    friend
+                        .place
+                        .iter_mut()
+                        .zip(went)
+                        .for_each(|(p, by)| *p += by);
+                }
+            }
+            if let Some(towed) = &mut friend.trailer {
+                lead_on(&mut lead, Whose::Friend, towed, time);
+            }
+        }
+        Some(friend)
+    }
+}
+
+/// Puts it where it is now.
+fn lead_on(lead: &mut Lead, whose: Whose, car: &mut Car, time: f64) {
+    if let Some((place, turn)) = lead.at(whose, car.id, time) {
+        (car.place, car.turn) = (place, turn);
     }
 }
 
@@ -531,7 +761,19 @@ impl Shared {
 
     /// The same moment by the friend's clock, once that is known.
     fn there(&self, now: u64) -> Option<u64> {
-        locked(&self.ahead).map(|ahead| now.saturating_add_signed(ahead))
+        let ahead = locked(&self.clocks).ahead;
+        ahead.map(|ahead| now.saturating_add_signed(ahead))
+    }
+
+    /// Without an answer for this long something goes out again.
+    fn patience(&self) -> Duration {
+        shots::patience(Duration::from_micros(locked(&self.clocks).trip))
+    }
+
+    /// Something was told that has no answer yet.
+    fn waits(&self) -> bool {
+        locked(&self.outbox).waits().is_some()
+            || locked(&self.shots_out).waits(Instant::now()).is_some()
     }
 
     /// Something that came in is no good.
@@ -672,12 +914,18 @@ impl Shared {
             locked(&self.shots_out).clear();
             return;
         }
-        let events = locked(&self.outbox).send(Instant::now());
-        if let Some((first, count, data)) = events {
-            let data = &data;
-            self.say(&Packet::Events { first, count, data });
+        let (now, patience) = (Instant::now(), self.patience());
+        for _ in 0..EVENTS_AT_ONCE {
+            let due = locked(&self.outbox).send(now, patience);
+            let Some(due) = due else { break };
+            self.say(&Packet::Events {
+                oldest: due.oldest,
+                first: due.first,
+                count: due.count,
+                data: &due.data,
+            });
         }
-        let trip = Duration::from_micros(self.counts.round_trip.load(Ordering::Relaxed));
+        let trip = Duration::from_micros(locked(&self.clocks).trip);
         // All that are due fit into so many.
         for _ in 0..3 {
             let due = locked(&self.shots_out).send(Instant::now(), trip);
@@ -704,7 +952,8 @@ impl Shared {
     }
 }
 
-fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
+fn send(shared: &Shared) {
+    go_first();
     let mut number = 0u32;
     let mut teller = Teller::default();
     let mut greeted: Option<Instant> = None;
@@ -746,10 +995,14 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
             }
         }
         shared.flush();
-        let (sent, out) = match players.recv_timeout(ASK_EVERY) {
-            Ok(p) => p,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
+        let patience = match shared.waits() {
+            true => LOOK_AGAIN,
+            false => ASK_EVERY,
+        };
+        let (sent, out) = match shared.post.next(patience) {
+            Next::Moment(sent, out) => (sent, out),
+            Next::Look => continue,
+            Next::Over => return,
         };
         if !shared.connected() {
             continue;
@@ -757,17 +1010,32 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
         if shared.anew.swap(false, Ordering::Relaxed) {
             teller = Teller::default();
         }
-        let which = match out {
-            Out::Player(_) => PLAYER,
-            Out::Street(..) => STREET,
-        };
-        meters().queue[which].between(sent, shared.now());
+        meters().queue[out.kind()].between(sent, shared.now());
         let (bytes, street) = match out {
-            Out::Player(player) => (wire::pack(&player), false),
+            Out::Player(player) => {
+                let (now, good) = wire::sure_moment(*player);
+                if !good {
+                    continue;
+                }
+                let now = Arc::new(now);
+                let plan = locked(&shared.moments).plan(number, &now);
+                let bytes = plan.write(&now);
+                meters().squeezed(now.bytes.len(), bytes.len(), plan.is_whole());
+                (bytes, false)
+            }
             Out::Street(cars, people) => {
+                let lost = {
+                    let mut streets = locked(&shared.streets);
+                    streets.send(number);
+                    std::mem::take(&mut streets.lost)
+                };
+                if lost > 0 {
+                    teller.lost();
+                    meters().streets_lost += lost;
+                }
                 let people = people.into_iter().map(Seen::from).collect();
                 let cars = cars.into_iter().map(SeenCar::from).collect();
-                (crowd::pack(&teller.tell(cars, people)), true)
+                (crowd::sure_pack(teller.tell(cars, people)), true)
             }
         };
         let count = bytes.len().div_ceil(wire::PART) as u8;
@@ -789,10 +1057,12 @@ fn send(shared: &Shared, players: &Receiver<(u64, Out)>) {
 }
 
 fn receive(shared: &Shared) {
+    go_first();
     let c = &shared.counts;
     let mut buffer = [0u8; 2048];
     let mut parts = Assembler::default();
     let mut streets = Assembler::default();
+    let mut heard = Heard::default();
     let mut last = [None; 2];
     loop {
         // Windows also reports here that the other side is not there yet.
@@ -808,10 +1078,14 @@ fn receive(shared: &Shared) {
                     *locked(&shared.found) = Some(from);
                     parts = Assembler::default();
                     streets = Assembler::default();
+                    heard = Heard::default();
                     last = [None; 2];
                     *locked(&shared.playback) = Playback::default();
                     *locked(&shared.stage) = Stage::default();
-                    *locked(&shared.ahead) = None;
+                    *locked(&shared.clocks) = Clocks::default();
+                    *locked(&shared.moments) = Told::default();
+                    *locked(&shared.streets) = Streets::default();
+                    *locked(&shared.lead) = Lead::default();
                     locked(&shared.outbox).clear();
                     *locked(&shared.inbox) = Inbox::default();
                     locked(&shared.shots_out).clear();
@@ -854,25 +1128,32 @@ fn receive(shared: &Shared) {
             Some(Packet::Pong(time, there)) => {
                 let now = shared.now();
                 let trip = now.saturating_sub(time);
-                c.round_trip.store(trip, Ordering::Relaxed);
                 // Theirs is from the middle of the trip.
                 let then = now.saturating_sub(trip / 2);
-                *locked(&shared.ahead) = Some(there.wrapping_sub(then) as i64);
+                let mut clocks = locked(&shared.clocks);
+                clocks.add(trip, there.wrapping_sub(then) as i64);
+                c.round_trip.store(clocks.trip, Ordering::Relaxed);
             }
             Some(Packet::Saves { id, size }) => shared.offered(id, size),
             Some(Packet::Want { id, first, more }) => shared.give(id, first, more),
             Some(Packet::Piece { id, index, data }) => shared.piece(id, index, data),
-            Some(Packet::Events { first, count, data }) => {
-                let next = locked(&shared.inbox).add(first, count, data);
-                match next {
-                    Some(next) => shared.say(&Packet::Got(next)),
-                    None => shared.refuse(Why::Events),
-                }
+            Some(Packet::Events {
+                oldest,
+                first,
+                count,
+                data,
+            }) => {
+                let (next, more) = locked(&shared.inbox).add(oldest, first, count, data);
+                shared.say(&Packet::Got { next, more });
             }
-            Some(Packet::Got(next)) => {
-                let done = locked(&shared.outbox).got(next);
+            Some(Packet::Got { next, more }) => {
+                let done = locked(&shared.outbox).got(next, more);
                 took(done);
             }
+            Some(Packet::Took { street, number }) => match street {
+                true => locked(&shared.streets).took(number),
+                false => locked(&shared.moments).took(number),
+            },
             Some(Packet::Log { run, at, data }) => {
                 if shared.host {
                     let next = crate::diary::heard(run, at, data);
@@ -900,12 +1181,29 @@ fn receive(shared: &Shared) {
                     continue;
                 };
                 shared.came(STREET, sent, &mut last[STREET]);
-                match crowd::unpack(&bytes) {
-                    Some(news) => {
-                        c.streets.fetch_add(1, Ordering::Relaxed);
-                        locked(&shared.stage).add(sent, news);
+                let Some(news) = crowd::unpack(&bytes) else {
+                    shared.refuse(Why::Street);
+                    continue;
+                };
+                c.streets.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut lead = locked(&shared.lead);
+                    for car in &news.cars {
+                        lead.add(Whose::Street, car.id, sent, car.place, car.turn);
                     }
-                    None => shared.refuse(Why::Street),
+                }
+                let now = shared.now();
+                let used = {
+                    let mut stage = locked(&shared.stage);
+                    stage.came(now, sent);
+                    stage.add(sent, news)
+                };
+                // One that is not used has to be told again.
+                if used {
+                    shared.say(&Packet::Took {
+                        street: true,
+                        number,
+                    });
                 }
             }
             Some(Packet::Part {
@@ -920,11 +1218,25 @@ fn receive(shared: &Shared) {
                 c.lost.store(parts.lost, Ordering::Relaxed);
                 let Some((sent, bytes)) = whole else { continue };
                 shared.came(PLAYER, sent, &mut last[PLAYER]);
-                let Some(player) = wire::unpack(&bytes) else {
+                let Some(moment) = heard.read(number, &bytes) else {
+                    shared.refuse(Why::Moment);
+                    continue;
+                };
+                shared.say(&Packet::Took {
+                    street: false,
+                    number,
+                });
+                let Some(player) = wire::unpack(&moment.bytes) else {
                     shared.refuse(Why::Player);
                     continue;
                 };
                 c.got_players.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut lead = locked(&shared.lead);
+                    for car in player.car.iter().chain(&player.trailer) {
+                        lead.add(Whose::Friend, car.id, sent, car.place, car.turn);
+                    }
+                }
                 let now = shared.now();
                 locked(&shared.playback).add(now, sent, player);
             }

@@ -1,8 +1,9 @@
 //! The cars both have. Whoever drives a car, or drove it last, says where it
 //! is; the other game shows it there, with its own car or with a copy.
 
-use crate::car::{Car, PRESET, Seat, WHEEL, place_of, turn_of};
+use crate::car::{Car, Lamps, PRESET, Seat, WHEEL, place_of, turn_of};
 use crate::fight::{Hurt, Looks};
+use crate::fits::{Fit, Fits, Here};
 use crate::hook::{self, Handle};
 use crate::solid;
 use crate::street::Street;
@@ -85,6 +86,12 @@ const ANEW: Duration = Duration::from_secs(2);
 const ONCE_MORE: Duration = Duration::from_millis(600);
 /// In place of a seat: they do not get in after all.
 pub const NOT: i8 = -2;
+
+/// A car of the street waits so many seconds for the friend to get in.
+const HALTS: u8 = 6;
+
+/// So many cars are remembered that one of the two sat in.
+const MOST_USED: usize = 64;
 
 /// Somebody on the way into a car, the game's own way. Into the seat of the
 /// driver they drag out whoever has it.
@@ -346,11 +353,22 @@ struct Known {
     preset: Option<u32>,
 }
 
+/// A car of the street that the friend has something to do with, and what this
+/// game had made it for. As one of the street it was steered and taken away
+/// under them.
+struct Kept {
+    id: u32,
+    handle: Handle,
+    was: u32,
+}
+
 /// What has to be done in the game, in this order.
 pub enum Work {
     GetOut(*const u8),
     Freeze(Handle, bool),
     Paint(Handle, u32),
+    /// The same parts on it as on the friend's.
+    Fit(Handle, *const u8, Fit),
     Drive(*const u8, Car, Vec<*const u8>),
     /// The same for one that goes there by its own weight.
     Roll(Handle, *const u8, Car, Vec<*const u8>),
@@ -358,6 +376,8 @@ pub enum Work {
     Through(Handle, Handle),
     /// It hangs on our hook, with the friend in it.
     Pulled(Handle),
+    /// What the game is to take it for, see `hook::made_for`.
+    For(*const u8, u32),
     Sit(Handle, Handle, i8),
     /// Walks to the door and gets in.
     Enter(Handle, Handle, i8),
@@ -365,6 +385,10 @@ pub enum Work {
     Drag(Handle, Handle, i8),
     /// Stops trying to.
     LetBe(Handle),
+    /// Nobody has to break into it, and nobody steals it.
+    Unlock(Handle, *const u8),
+    /// It stays where it is for so many seconds, or no longer.
+    Halt(Handle, Option<u8>),
     /// The door of a seat: open or shut, and whether at once.
     Door(Handle, i8, bool, bool),
     /// As damaged as it was.
@@ -381,16 +405,22 @@ impl Work {
                 Work::GetOut(person) => hook::get_out(person),
                 Work::Freeze(car, on) => hook::freeze(car, on),
                 Work::Paint(car, preset) => hook::paint(car, preset),
+                Work::Fit(car, vehicle, to) => {
+                    hook::hook_fit::fit(car, vehicle, &to);
+                }
                 Work::Drive(vehicle, to, riders) => hook::drive(vehicle, &to, &riders),
                 Work::Roll(car, vehicle, to, riders) => {
                     solid::drive(car, vehicle, &to, &riders, false)
                 }
                 Work::Through(one, other) => hook::pass_through(one, other),
                 Work::Pulled(car) => solid::pulled(car),
+                Work::For(vehicle, why) => hook::set_made_for(vehicle, why),
                 Work::Sit(who, car, seat) => hook::sit(who, car, seat),
                 Work::Enter(who, car, seat) => hook::get_in(who, car, seat, seat == WHEEL),
                 Work::Drag(who, car, seat) => hook::get_in(who, car, seat, true),
                 Work::LetBe(who) => hook::let_be(who),
+                Work::Unlock(car, vehicle) => hook::hook_locks::for_both(car, vehicle),
+                Work::Halt(car, seconds) => hook::hook_locks::halt(car, seconds),
                 Work::Door(car, seat, open, at_once) => hook::swing_door(car, seat, open, at_once),
                 Work::Hurt(car, to) => {
                     if let Some(now) = hook::car_hurt(car) {
@@ -501,6 +531,7 @@ pub struct Garage {
     /// What hangs on our car, and what of this game hangs on the friend's.
     tows: Option<u32>,
     hung: Option<u32>,
+    kept: Vec<Kept>,
     /// What we drive, since when, and whether the log has it.
     wheel: Option<(u32, Instant, bool)>,
     /// The car of the street we are getting into, since when, and when that was
@@ -531,6 +562,13 @@ pub struct Garage {
     rode: Option<Rode>,
     /// The friend is on the way into ours, and what they said last about it.
     their_getting: Option<Getting>,
+    /// The friend's car and where it is over there.
+    their_car: Option<(u32, [f32; 3])>,
+    /// Cars one of the two sat in: open for both.
+    used: Vec<u32>,
+    fits: Fits,
+    /// One of the host's street stands still until the friend is in.
+    halted: Option<(u32, Instant)>,
     pub heard: Option<(u32, i8)>,
     pace: Pace,
 }
@@ -565,6 +603,8 @@ pub struct Shared {
     pub getting: Option<(u32, i8)>,
     /// The friend is to be told that we take this car.
     pub take: Option<u32>,
+    /// What a shop fitted to one of the cars.
+    pub fitted: Option<Fit>,
     pub work: Vec<Work>,
     pub news: Vec<String>,
 }
@@ -584,7 +624,7 @@ fn again(since: &mut Option<Instant>) -> bool {
 impl Garage {
     /// Nothing of ours is in the world.
     pub fn is_empty(&self) -> bool {
-        self.list.is_empty() && self.ordered.is_none()
+        self.list.is_empty() && self.kept.is_empty() && self.ordered.is_none()
     }
 
     /// The cars of the two players, for the street.
@@ -719,6 +759,7 @@ impl Garage {
         let mut out = Shared::default();
         unsafe { street.refresh() };
         let theirs = friend.and_then(|f| f.car);
+        self.their_car = theirs.map(|c| (c.id, c.place));
         if !host && me.is_some() && friend.is_some() {
             let at = unsafe { hook::aimed_person() };
             out.aim = street.aim_id(at).or_else(|| crate::common::instead_of(at));
@@ -809,12 +850,18 @@ impl Garage {
             known.vehicle = unsafe { hook::vehicle(known.handle) };
         }
         let drives = theirs.map(|c| c.id);
+        let kept = &self.kept;
         self.list.retain(|k| {
             let there = !k.vehicle.is_null();
             if !there && drives == Some(k.id) {
                 out.news.push(format!(
-                    "the game took the friend's car away, it counts {} cars",
-                    hook::cars_counted()
+                    "the game took the friend's car away, it counts {} cars; {}",
+                    hook::cars_counted(),
+                    match (k.copy, kept.iter().any(|c| c.id == k.id)) {
+                        (true, _) => "it was made here",
+                        (_, true) => "it was kept for them",
+                        _ => "it was one of the street",
+                    }
                 ));
             }
             there
@@ -878,17 +925,27 @@ impl Garage {
                 }
             }
         }
+        for (id, _) in [out.seat, their_seat].into_iter().flatten() {
+            if !self.used.contains(&id) {
+                self.used.push(id);
+                if self.used.len() > MOST_USED {
+                    self.used.remove(0);
+                }
+            }
+        }
         // A driver of the host's street who is dragged out is not put back, and
-        // the host's game does the same with the real one.
+        // the host's game does the same with the real one. The host tells too:
+        // without it the friend saw nothing of the way in, and the driver only
+        // disappeared.
         let free = self.getting.is_none() && self.taking.is_none();
         let target = me
-            .filter(|_| !host && friend.is_some() && mine.is_none() && free)
+            .filter(|_| friend.is_some() && mine.is_none() && free)
             .and_then(|m| unsafe {
                 let v = hook::entering(m.handle);
                 if v.is_null() {
                     return None;
                 }
-                let id = street.id_of(false, v).or_else(|| self.id_of(v))?;
+                let id = self.id_of(v).or_else(|| street.id_of(host, v))?;
                 let ahead = i8::try_from(hook::seat_ahead(m.handle)).unwrap_or(WHEEL);
                 let pulling = hook::jacking(m.handle);
                 if pulling {
@@ -908,6 +965,10 @@ impl Garage {
             if self.jack.is_none_or(|j| j.0 != id || j.3 != seat) {
                 self.jack = Some((id, now, now, seat));
                 self.jack_tries = 1;
+                if self.was_used(id) {
+                    let car = unsafe { hook::handle(v) };
+                    out.work.push(Work::Unlock(car, v));
+                }
                 out.getting = Some((id, seat));
                 out.news
                     .push(format!("getting into {id:x} of the street, seat {seat}"));
@@ -918,7 +979,9 @@ impl Garage {
                 let long = now - *since;
                 // Never put on the seat: that would skip the way in, and the
                 // driver would be gone without being dragged out.
-                if self.jack_tries == 1 && long >= HANGS && !unsafe { hook::jacking(who) } {
+                if host {
+                    // Real people and cars: the game gets it done by itself.
+                } else if self.jack_tries == 1 && long >= HANGS && !unsafe { hook::jacking(who) } {
                     self.jack_tries = 2;
                     out.work
                         .push(Work::Enter(who, unsafe { hook::handle(v) }, seat));
@@ -1020,6 +1083,22 @@ impl Garage {
                 &mut out,
             )
         };
+        // The doors of a car somebody gets into move by themselves here.
+        let ways = [
+            self.jack.map(|j| j.0),
+            self.getting.as_ref().map(|g| g.id),
+            self.their_getting.as_ref().map(|g| g.id),
+        ];
+        street.opens(ways.into_iter().flatten());
+        // Whoever drives the car the friend gets into is dragged out here too.
+        let taken = self
+            .their_getting
+            .as_ref()
+            .filter(|g| g.seat == WHEEL)
+            .map(|g| g.id);
+        let pulls = body.is_some_and(|b| unsafe { hook::jacking(b.handle) });
+        street.friend_grabs = taken.filter(|id| pulls || street.friend_grabs == Some(*id));
+        street.friend_takes = taken;
         // Dragged out by us.
         let dragged = self
             .getting
@@ -1332,7 +1411,11 @@ impl Garage {
             if let Some(to) = to {
                 out.theirs = known.vehicle as usize;
                 let preset = to.look[PRESET];
-                if known.preset.replace(preset) != Some(preset)
+                // On the real one only what changed since: their copy may have
+                // been made before it was painted here.
+                let was = known.preset.replace(preset);
+                if was != Some(preset)
+                    && (known.copy || was.is_some())
                     && preset != 0
                     && unsafe { hook::look(known.vehicle) }[PRESET] != preset
                 {
@@ -1357,6 +1440,7 @@ impl Garage {
 
         // What nobody uses any more.
         let drove = self.drove;
+        let kept = &self.kept;
         let mut gone = Vec::new();
         self.list.retain(|k| {
             let occupied = [mine, sits].iter().flatten().any(|s| s.0 == k.vehicle);
@@ -1367,7 +1451,8 @@ impl Garage {
                 return true;
             }
             let place = place_of(&unsafe { hook::matrix(k.vehicle) });
-            if host && k.copy && friend.is_some() {
+            let stays = k.copy || kept.iter().any(|c| c.id == k.id);
+            if host && stays && friend.is_some() {
                 let parked = self.left.iter().any(|l| l.car.id == k.id);
                 let by_them = friend.is_some_and(|f| apart(f.place, place) <= GONE);
                 if parked && (by_them || near(place, GONE)) {
@@ -1401,7 +1486,11 @@ impl Garage {
                 turn: turn_of(&matrix),
                 look: unsafe { hook::look(k.vehicle) },
                 hurt: looks.at(k.id, LOOK, || unsafe { hook::car_hurt(k.handle) }),
-                lamps: unsafe { hook::lamps(k.vehicle) },
+                // One of us drives or drove it: open for both.
+                lamps: Lamps {
+                    locks: 0,
+                    ..unsafe { hook::lamps(k.vehicle) }
+                },
             }
         });
         // Without the car the other side could do nothing with a seat in it.
@@ -1447,7 +1536,120 @@ impl Garage {
                 out.work.push(Work::Through(car, truck.handle));
             }
         }
+        // At our own wheel it is safe, and ours.
+        let uses = [
+            (
+                theirs.filter(|c| near(c.place, GONE)).map(|c| c.id),
+                "drives",
+            ),
+            (their_seat.filter(|_| shown).map(|s| s.0), "rides in"),
+            (self.hung, "tows"),
+        ];
+        let uses = uses.map(|(id, how)| (id.filter(|id| at_wheel != Some(*id)), how));
+        unsafe { self.keep_cars(host, uses, at_wheel, street, &mut out) };
+        match friend {
+            Some(friend) => unsafe {
+                self.fit(host, friend.fitted.as_ref(), at_wheel, street, &mut out);
+            },
+            None => self.fits.alone(),
+        }
         out
+    }
+
+    /// Shop parts, both ways.
+    unsafe fn fit(
+        &mut self,
+        host: bool,
+        told: Option<&Fit>,
+        at_wheel: Option<u32>,
+        street: &Street,
+        out: &mut Shared,
+    ) {
+        let here = |k: &Known| Here {
+            id: k.id,
+            handle: k.handle,
+            vehicle: k.vehicle,
+            copy: k.copy,
+        };
+        let there = self.list.iter().filter(|k| !k.vehicle.is_null());
+        let cars: Vec<Here> = there.map(here).collect();
+        // Before anything is asked for here: it is done after this.
+        out.fitted = unsafe { self.fits.tell(at_wheel, &cars) };
+        if let Some(told) = told {
+            let known = cars.iter().find(|c| c.id == told.car).copied();
+            let ours = known.or_else(|| {
+                let (handle, vehicle) = unsafe { street.find(host, told.car) }?;
+                (!vehicle.is_null()).then_some(Here {
+                    id: told.car,
+                    handle,
+                    vehicle,
+                    copy: !host,
+                })
+            });
+            // After the ready-made paint, not in the same step.
+            let paints = |c: &Here| {
+                let mut work = out.work.iter();
+                work.any(|w| matches!(w, Work::Paint(car, _) if *car == c.handle))
+            };
+            if let Some(ours) = ours.filter(|c| !paints(c))
+                && self.fits.takes(told, &ours, at_wheel == Some(told.car))
+            {
+                let to = told.clone();
+                out.work.push(Work::Fit(ours.handle, ours.vehicle, to));
+            }
+        }
+    }
+
+    /// Cars of the street which the friend uses, or left and may come back to:
+    /// this game must not take them away.
+    unsafe fn keep_cars(
+        &mut self,
+        host: bool,
+        uses: [(Option<u32>, &str); 3],
+        at_wheel: Option<u32>,
+        street: &mut Street,
+        out: &mut Shared,
+    ) {
+        let used = |id: u32| uses.iter().any(|u| u.0 == Some(id));
+        let (list, left) = (&self.list, &self.left);
+        self.kept.retain(|k| {
+            let vehicle = unsafe { hook::vehicle(k.handle) };
+            if vehicle.is_null() {
+                out.news
+                    .push(format!("car {:x} is gone though this game kept it", k.id));
+                return false;
+            }
+            let parked = at_wheel != Some(k.id)
+                && list.iter().any(|c| c.id == k.id)
+                && left.iter().any(|l| l.car.id == k.id);
+            if used(k.id) || parked {
+                return true;
+            }
+            // Unless a script of the game has it by now.
+            if unsafe { hook::made_for(vehicle) } == (hook::A_SCRIPTS, false) {
+                out.work.push(Work::For(vehicle, k.was));
+            }
+            out.news
+                .push(format!("car {:x} is one of the street again", k.id));
+            false
+        });
+        for (id, how) in uses {
+            let Some(id) = id.filter(|id| self.kept.iter().all(|k| k.id != *id)) else {
+                continue;
+            };
+            let Some((vehicle, handle)) = (unsafe { self.car_of(host, id, street) }) else {
+                continue;
+            };
+            let (was, script) = unsafe { hook::made_for(vehicle) };
+            if script || !(1..=5).contains(&was) || unsafe { hook::carriage(vehicle) }.is_some() {
+                continue;
+            }
+            self.kept.push(Kept { id, handle, was });
+            out.work.push(Work::For(vehicle, hook::A_SCRIPTS));
+            out.news.push(format!(
+                "car {id:x} of the street, which the friend {how}, is kept here (was {was})"
+            ));
+        }
     }
 
     /// What hangs on a hook in one game hangs on it in the other: with only
@@ -1558,6 +1760,10 @@ impl Garage {
     }
 
     /// Whether we drove it last.
+    pub(crate) fn was_used(&self, car: u32) -> bool {
+        self.used.contains(&car)
+    }
+
     pub fn is_ours(&self, car: u32) -> bool {
         self.drove == Some(car)
     }
@@ -1804,7 +2010,15 @@ impl Garage {
         let now = Instant::now();
         // A street entry can arrive before the car or the stand-in. Keep the
         // ID only, and resolve both handles fresh on every frame.
-        let street_driver = |id| host && crate::crowd::is_car(id) && at_wheel != Some(id);
+        let street_driver = |id| crate::crowd::is_car(id) && at_wheel != Some(id);
+        // One of us had it before: the friend has it open over there, and their
+        // body must not stand at a locked door here.
+        if let Some((id, WHEEL..)) = self.heard
+            && self.was_used(id)
+            && let Some((vehicle, car)) = unsafe { self.car_of(host, id, street) }
+        {
+            out.work.push(Work::Unlock(car, vehicle));
+        }
         if let Some((id, WHEEL)) = self.heard
             && street_driver(id)
         {
@@ -1851,6 +2065,20 @@ impl Garage {
             && street_driver(id)
         {
             self.their_getting = Some(Getting::street(id, now));
+        }
+        // In or not coming any more: it may go again.
+        let comes = self.their_getting.as_ref().filter(|g| g.street);
+        let comes = comes.filter(|g| g.sat.is_none() && their_seat.is_none_or(|s| s.0 != g.id));
+        if let Some((id, since)) = self.halted
+            && comes.is_none_or(|g| g.id != id)
+        {
+            self.halted = None;
+            // By itself it does so after that time.
+            if now - since < Duration::from_secs(HALTS.into())
+                && let Some((_, car)) = unsafe { self.car_of(host, id, street) }
+            {
+                out.work.push(Work::Halt(car, None));
+            }
         }
         let Some(mut going) = self.their_getting.take() else {
             return;
@@ -1921,7 +2149,16 @@ impl Garage {
                 return;
             }
             let active = entering || drags || here;
-            let action = going.replay(active, there, now);
+            // They sit for a while and their car is gone from here: there is
+            // nothing left to get into.
+            let drove_off = going.sat.is_some_and(|t| now - t >= SITS)
+                && self
+                    .their_car
+                    .is_some_and(|c| c.0 == going.id && apart(c.1, place(vehicle)) > DRIVES_OFF);
+            let action = match drove_off {
+                true => Replay::Recover,
+                false => going.replay(active, there, now),
+            };
             match action {
                 Replay::Cancel => {
                     out.work.push(Work::LetBe(body.handle));
@@ -1942,6 +2179,12 @@ impl Garage {
                     // Release the indefinite stand-still order before asking for
                     // native entry. Never restart a live approach or drag.
                     out.work.push(Work::LetBe(body.handle));
+                    // In the friend's game they are at the door already. Here
+                    // its driver would go on, and drag the way in along.
+                    if host && !there && self.halted.is_none_or(|h| h.0 != going.id) {
+                        self.halted = Some((going.id, now));
+                        out.work.push(Work::Halt(handle, Some(HALTS)));
+                    }
                     out.work.push(Work::Enter(body.handle, handle, WHEEL));
                     out.news.push(format!(
                         "steal: native entry {:x} try {}, {away:.1} m",

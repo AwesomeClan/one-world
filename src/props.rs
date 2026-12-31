@@ -249,6 +249,12 @@ struct Copy {
     ours: bool,
     left: Option<Instant>,
     lying: Lying,
+    /// It is somebody's gun: shots come from it.
+    gun: bool,
+    /// What it was made as, when it is a real weapon with things fitted to it,
+    /// and what was asked for in its place.
+    arm: Option<Gun>,
+    wants: Option<(Gun, Instant)>,
     /// A weapon that lies there was asked for.
     asked: bool,
     retry_item: Option<Instant>,
@@ -267,6 +273,9 @@ impl Copy {
             ours: false,
             left: None,
             lying: Lying::default(),
+            gun: false,
+            arm: None,
+            wants: None,
             asked: false,
             retry_item: None,
             real: None,
@@ -344,6 +353,8 @@ pub struct Props {
     gun: Option<(Handle, Instant, bool)>,
     /// Models this game would not make.
     refused: Vec<u64>,
+    /// Those of things in the hands of the street that the log has.
+    said: Vec<u64>,
     /// Items of the friend's that this game has too, at the same place.
     same: Vec<(u32, Handle)>,
     /// Weapons of the friend's that our player took, as long as they are told
@@ -360,6 +371,15 @@ pub struct Props {
     /// Theirs that lie here, and whether the log has what this game says of
     /// taking them.
     asked: Vec<(u32, Take)>,
+}
+
+/// Set in the number a gun is asked for by when somebody carries it. Things are
+/// counted from 1 and never come that far.
+const ARMS: u32 = 1 << 30;
+
+/// How many things are fitted to it.
+fn fitted(gun: &Gun) -> usize {
+    gun.parts.iter().filter(|p| **p != 0).count()
 }
 
 /// Whether the first count is the newer one.
@@ -449,7 +469,17 @@ impl Props {
             .chain(carried)
             .collect();
         // What is screwed onto a gun is a thing of its own.
-        let parts = unsafe { hook::fastened(&hands, here) };
+        // Not of one whose parts are told by name.
+        let named = |h: &Handle| {
+            let gun = guns.contains(h) || worn.contains(h);
+            gun && unsafe { hook::as_gun(*h) }.is_some_and(|g| fitted(&g) != 0)
+        };
+        let bare: Vec<Handle> = hands.iter().copied().filter(|h| !named(h)).collect();
+        let mut parts = unsafe { hook::fastened(&bare, here) };
+        // And what is on us without being in one of the places above.
+        let mut more = unsafe { hook::hook_hands::on_us(me.person) };
+        more.retain(|h| !hands.contains(h) && !parts.contains(h));
+        parts.append(&mut more);
         unsafe { self.note(guns[0], here) };
         // A real weapon in our hands is ours from now on.
         let (taken, copies) = std::mem::take(&mut self.copies)
@@ -494,6 +524,7 @@ impl Props {
                 unsafe { hook::loosen(mine.handle) };
             }
         }
+        let armed = [&guns[..], &worn[..]].concat();
         let many = hands.len();
         for (i, held) in hands.into_iter().chain(parts).chain(scene).enumerate() {
             // Not what only shows something of the friend's.
@@ -585,6 +616,13 @@ impl Props {
                             None
                         }
                     };
+                    // What is fitted to it is a part of it and no thing of
+                    // its own, so it is told by name.
+                    let arm = Some(thing.handle)
+                        .filter(|h| !lies && armed.contains(h))
+                        .and_then(|h| unsafe { hook::as_gun(h) })
+                        .map(|g| Gun { loaded: 0, ..g });
+                    let lit = arm.is_some() && unsafe { hook::hook_fire::is_lit(thing.handle) };
                     out.push(Thing {
                         id: thing.id,
                         model,
@@ -596,6 +634,8 @@ impl Props {
                         yours: false,
                         away: thing.away.is_some(),
                         gun: item,
+                        arm,
+                        lit,
                     });
                 }
             }
@@ -618,6 +658,8 @@ impl Props {
                 yours: true,
                 away: false,
                 gun: None,
+                arm: None,
+                lit: false,
             });
         }
         // The oldest go first, those in hand are the newest or still used.
@@ -634,6 +676,22 @@ impl Props {
                 .retain(|m| old.yours || m.id != old.id || m.right != Right::Ours);
         }
         out
+    }
+
+    /// The gun we show that a shot from there comes from, null for none.
+    ///
+    /// # Safety
+    /// In place of the game's scripts step.
+    pub unsafe fn gun_at(&self, from: [f32; 3]) -> *const u8 {
+        /// From the hand to where a long one ends.
+        const LONG: f32 = 1.8;
+        let guns = self.copies.iter().filter(|c| c.gun && !c.ours);
+        guns.map(|c| unsafe { hook::object(c.handle) })
+            .filter(|o| !o.is_null() && unsafe { hook::visible(*o) })
+            .map(|o| (apart(place_of(&unsafe { hook::matrix(o) }), from), o))
+            .filter(|g| g.0 < LONG)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(std::ptr::null(), |g| g.1)
     }
 
     /// This lies around and can be taken: the friend gets it too, for as long
@@ -1042,7 +1100,9 @@ impl Props {
                 unsafe { mine.lying.follow(mine.handle, object, thing, interact) };
             }
         }
-        for (id, handle) in hook::made_objects() {
+        for (id, handle) in
+            hook::made_objects(|id| id & (crate::stage::STAGE | crate::GUNS) != crate::stage::STAGE)
+        {
             let awaited = self.ordered.iter().position(|o| o.0 == id);
             if awaited.is_some_and(|at| {
                 self.ordered.remove(at);
@@ -1056,6 +1116,33 @@ impl Props {
         }
         // Real weapons, in place of what only looked like them.
         for (id, handle) in hook::made_guns(|n| n < crate::arms::OURS) {
+            if id & ARMS != 0 {
+                let id = id & !ARMS;
+                let object = unsafe { hook::object(handle) };
+                let copy = self
+                    .copies
+                    .iter_mut()
+                    .find(|c| c.id == id && c.real.is_none() && !c.ours && c.wants.is_some());
+                let thing = theirs.iter().find(|t| t.id == id && t.arm.is_some());
+                let (Some(thing), Some(copy), false) = (thing, copy, object.is_null()) else {
+                    unsafe { hook::delete_object(handle) };
+                    continue;
+                };
+                unsafe {
+                    hook::delete_object(copy.handle);
+                    hook::keep_from_us(handle, true);
+                    hook::hold_still(handle);
+                    hook::move_object(object, thing.place, thing.turn);
+                }
+                copy.arm = copy.wants.take().map(|w| w.0);
+                (copy.handle, copy.painted) = (handle, None);
+                copy.lying = Lying::default();
+                crate::say(&format!(
+                    "things: the friend's gun {id} is a real one here, with {} parts",
+                    thing.arm.map_or(0, |a| fitted(&a))
+                ));
+                continue;
+            }
             let thing = theirs.iter().find(|t| t.id == id && t.gun.is_some());
             let copy = self
                 .copies
@@ -1157,9 +1244,29 @@ impl Props {
                     copy.turns = thing.turns;
                     // It looks different now, a full one is an empty one.
                     let looks = unsafe { hook::model(copy.handle) };
-                    if looks != 0 && looks != thing.model && !self.refused.contains(&thing.model) {
+                    let other = looks != thing.model && copy.arm.is_none();
+                    if looks != 0 && other && !self.refused.contains(&thing.model) {
                         unsafe { hook::delete_object(copy.handle) };
                         return false;
+                    }
+                    let theirs = thing.id & (crate::GUNS | crate::HOLDS) == crate::GUNS;
+                    copy.gun = thing.arm.is_some() || theirs;
+                    if let Some(arm) = thing.arm {
+                        let again = |w: &(Gun, Instant)| w.0 != arm || w.1.elapsed() >= LATE;
+                        // Also when the last one came off.
+                        if (fitted(&arm) != 0 || thing.lit || copy.arm.is_some())
+                            && copy.arm != Some(arm)
+                            && copy.wants.as_ref().is_none_or(again)
+                            && copy.id & (ARMS | crate::GUNS) == 0
+                        {
+                            copy.wants = Some((arm, Instant::now()));
+                            if !unsafe { hook::order_gun(copy.id | ARMS, thing.place, &arm) } {
+                                crate::say(&format!("things: no weapon {:x} to show", arm.kind));
+                            }
+                        }
+                        if thing.lit && copy.arm.is_some() {
+                            unsafe { hook::hook_fire::light(copy.handle) };
+                        }
                     }
                     // Again now and then: what it looks like may load late.
                     if copy.painted.is_none_or(|t| t.elapsed() >= PAINTS) {
@@ -1232,11 +1339,19 @@ impl Props {
                 continue;
             }
             budget -= 1;
-            // Before it is made: if the game stops there, the log tells.
-            crate::say(&format!(
-                "things: the friend's {}, {:x}, is made here",
-                thing.id, thing.model
-            ));
+            // Before it is made: if the game stops there, the log tells. Of what
+            // people of the street have on them only once for each model.
+            let street = thing.id & (crate::GUNS | crate::HOLDS) == crate::GUNS | crate::HOLDS;
+            if !street || !self.said.contains(&thing.model) {
+                if street {
+                    self.said.push(thing.model);
+                }
+                let whose = if street { "somebody's" } else { "the friend's" };
+                crate::say(&format!(
+                    "things: {whose} {}, {:x}, is made here",
+                    thing.id, thing.model
+                ));
+            }
             if unsafe { hook::order_object(thing) } {
                 self.ordered.push((thing.id, Instant::now()));
             } else {

@@ -39,13 +39,104 @@ pub struct Bars {
 }
 
 static OURS: Mutex<Option<Told>> = Mutex::new(None);
-static SENT: Mutex<Option<Instant>> = Mutex::new(None);
+static SENT: Mutex<Option<(Instant, u8)>> = Mutex::new(None);
 static THEIRS: Mutex<Option<(Instant, Told)>> = Mutex::new(None);
 /// How Jason and Lucia are in our game, as places in `WORDS`.
 static STATUS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
-/// Health, and how the character is.
+/// Health, and how the character is, with what is on the screen.
 pub type Told = (Amounts, u8);
+
+/// What somebody has on their screen in place of the game.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub enum Screen {
+    #[default]
+    Game,
+    /// The menu, or anything else that lets the game stand still.
+    Paused,
+    Map,
+    /// The game takes no steps: it loads, or hangs.
+    Waits,
+    Photo,
+}
+
+impl Screen {
+    const ALL: [Screen; 5] = [
+        Screen::Game,
+        Screen::Paused,
+        Screen::Map,
+        Screen::Waits,
+        Screen::Photo,
+    ];
+
+    fn word(self) -> &'static str {
+        match self {
+            Screen::Game => "",
+            Screen::Paused => "Paused",
+            Screen::Map => "In the map",
+            Screen::Waits => "Loading",
+            Screen::Photo => "Taking a photo",
+        }
+    }
+}
+
+/// The lower half of the told byte is how they are, the upper one the screen.
+const HOW: u8 = 15;
+const SCREEN_AT: u32 = 4;
+/// What was on our screen in the last step.
+static SCREEN: AtomicU8 = AtomicU8::new(0);
+/// Without a step for so long the game does not go on.
+const NO_STEP: Duration = Duration::from_millis(900);
+/// Waits that long at most for a friend whose game does not go on: longer than
+/// any loading.
+const PATIENCE: Duration = Duration::from_secs(180);
+/// They have to go on saying so.
+const SAYS_SO: Duration = Duration::from_secs(2);
+
+/// What is on our screen, once in each step.
+pub fn screen_is(now: Screen) {
+    let was = SCREEN.swap(now as u8, Ordering::Relaxed);
+    if was != now as u8 {
+        crate::say(&format!("screen: {now:?}, the friend is told"));
+    }
+}
+
+/// The same for the sender, which also goes on while the game does not.
+fn our_screen() -> Screen {
+    let last = SCREEN.load(Ordering::Relaxed);
+    let last = Screen::ALL
+        .get(usize::from(last))
+        .copied()
+        .unwrap_or_default();
+    match crate::stands_still() > NO_STEP {
+        true if last != Screen::Game => last,
+        true if crate::hook::hook_screens::stands() => Screen::Paused,
+        true => Screen::Waits,
+        false => last,
+    }
+}
+
+fn screen_of(status: u8) -> Screen {
+    let at = usize::from(status >> SCREEN_AT);
+    Screen::ALL.get(at).copied().unwrap_or_default()
+}
+
+/// Since when the friend's game does not go on.
+static THEY_WAIT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The friend's game stands still, and they still say so: what is known of them
+/// and their world stays until it goes on.
+pub fn friend_waits() -> bool {
+    let says_so = locked(&THEIRS)
+        .is_some_and(|t| t.0.elapsed() < SAYS_SO && screen_of(t.1.1) != Screen::Game);
+    says_so && locked(&THEY_WAIT).is_some_and(|t| t.elapsed() < PATIENCE)
+}
+
+/// The same, for so long already.
+pub fn friend_waits_for(long: Duration) -> bool {
+    friend_waits() && locked(&THEY_WAIT).is_some_and(|t| t.elapsed() >= long)
+}
 
 /// The script's word, and what is shown for it. The first is for not knowing.
 const WORDS: [(&str, &str); 5] = [
@@ -92,17 +183,30 @@ pub fn ours(amounts: Amounts, character: u32) {
 
 /// What is to be told now, if it is time for it.
 pub fn next() -> Option<Told> {
-    let told = (*locked(&OURS))?;
+    let (amounts, how) = (*locked(&OURS))?;
+    let status = how & HOW | (our_screen() as u8) << SCREEN_AT;
     let mut sent = locked(&SENT);
-    if sent.is_some_and(|t| t.elapsed() < OFTEN) {
+    // A change goes out at once.
+    if sent.is_some_and(|(t, was)| was == status && t.elapsed() < OFTEN) {
         return None;
     }
-    *sent = Some(Instant::now());
-    Some(told)
+    *sent = Some((Instant::now(), status));
+    Some((amounts, status))
 }
 
 pub fn heard((amounts, status): Told) {
-    *locked(&THEIRS) = Some((Instant::now(), (sane(amounts), status)));
+    let before = locked(&THEIRS).replace((Instant::now(), (sane(amounts), status)));
+    let (was, now) = (before.map(|b| screen_of(b.1.1)), screen_of(status));
+    if was != Some(now) && (was.is_some() || now != Screen::Game) {
+        crate::say(&format!("screen: the friend has {now:?}"));
+    }
+    let mut waits = locked(&THEY_WAIT);
+    match now {
+        Screen::Game => *waits = None,
+        _ => {
+            waits.get_or_insert_with(Instant::now);
+        }
+    }
 }
 
 fn theirs() -> Option<Told> {
@@ -114,8 +218,8 @@ fn theirs() -> Option<Told> {
 pub fn told() -> String {
     let of = |all: Option<Told>| match all {
         Some(([now, most], status)) => {
-            let word = WORDS.get(usize::from(status)).map_or("?", |w| w.0);
-            format!("{now}/{most} {word}")
+            let word = WORDS.get(usize::from(status & HOW)).map_or("?", |w| w.0);
+            format!("{now}/{most} {word} {}", screen_of(status).word())
         }
         None => "nothing".into(),
     };
@@ -172,7 +276,11 @@ impl Watch {
         Some(View {
             bars: Some(Bars {
                 name: name.into(),
-                status: WORDS.get(usize::from(status)).map_or("", |w| w.1),
+                // What they do now says more than how they feel.
+                status: match screen_of(status) {
+                    Screen::Game => WORDS.get(usize::from(status & HOW)).map_or("", |w| w.1),
+                    other => other.word(),
+                },
                 long: long.round() as i32,
                 full: full.round() as i32,
                 hit: self.hit.is_some_and(|t| t.elapsed() < RED),

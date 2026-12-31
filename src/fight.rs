@@ -60,6 +60,9 @@ pub struct Shot {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub weapon: u32,
+    /// 0 for a loud one, 1 for one that is silent by itself, else the name of
+    /// what is on the gun and makes it so.
+    pub quiet: u32,
 }
 
 /// How a car is: body, engine and tank, 255 when whole, which tyres are flat
@@ -187,6 +190,16 @@ pub enum Event {
     /// A marker on the host's map, by the host's number, and one that is gone.
     Mark(u32, Mark),
     NoMark(u32),
+    /// Something a mission of the host's put into the world, by the host's
+    /// number; and that it is gone.
+    Piece(u32, crate::stage::Piece),
+    NoPiece(u32),
+    /// A sound a script of the host's plays, by a number of theirs; and that it
+    /// is over.
+    Noise(u32, crate::noise::Sound),
+    NoNoise(u32),
+    /// All fires on the ground there.
+    Fires(Vec<[f32; 3]>),
     /// The host's story did something with a door; the number counts up.
     Door(u32, Order),
     /// How far one of us has pushed a door open, in hundredths.
@@ -369,6 +382,36 @@ impl Event {
             Event::NoMark(id) => {
                 out.push(8);
                 out.extend(id.to_le_bytes());
+            }
+            Event::Piece(id, piece) => {
+                out.push(72);
+                out.extend(id.to_le_bytes());
+                out.extend(piece.model.to_le_bytes());
+                floats(out, &piece.place);
+                floats(out, &piece.turn);
+                out.push(piece.tint);
+                out.extend(piece.on.to_le_bytes());
+            }
+            Event::NoPiece(id) => {
+                out.push(73);
+                out.extend(id.to_le_bytes());
+            }
+            Event::Noise(id, s) => {
+                out.push(74);
+                for v in [*id, s.set, s.name, s.on, s.source, s.more] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(s.ways);
+                floats(out, &s.place);
+            }
+            Event::NoNoise(id) => {
+                out.push(75);
+                out.extend(id.to_le_bytes());
+            }
+            Event::Fires(places) => {
+                let places = &places[..places.len().min(crate::noise::MOST_FIRES)];
+                out.extend([76, places.len() as u8]);
+                places.iter().for_each(|p| floats(out, p));
             }
             Event::Map(change) => {
                 let [f, g] = change.flags;
@@ -693,7 +736,7 @@ impl Event {
                 (u32::from(kind) < crate::voices::KINDS)
                     .then_some(Event::Groan(who, crate::voices::Pain { kind, hurt }))
             }
-            what @ 46..=48 => crate::riding::Told::read(what, r).map(Event::Ride),
+            what @ (46..=48 | 70..=71) => crate::riding::Told::read(what, r).map(Event::Ride),
             7 => {
                 let [id, style, label, sprite] = [number(r)?, number(r)?, number(r)?, number(r)?];
                 let [scale, round] = [r.float(100.0)?, r.float(30_000.0)?];
@@ -715,6 +758,42 @@ impl Event {
                 ))
             }
             8 => Some(Event::NoMark(number(r)?)),
+            72 => {
+                let id = number(r)?;
+                let model = u64::from_le_bytes(r.take()?);
+                let place = spot(r)?;
+                let turn = [r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?];
+                let piece = crate::stage::Piece {
+                    model,
+                    place,
+                    turn: crate::car::normal(turn)?,
+                    tint: r.byte()?,
+                    on: number(r)?,
+                };
+                (model != 0).then_some(Event::Piece(id, piece))
+            }
+            73 => Some(Event::NoPiece(number(r)?)),
+            74 => {
+                let [id, set, name] = [number(r)?, number(r)?, number(r)?];
+                let [on, source, more] = [number(r)?, number(r)?, number(r)?];
+                let sound = crate::noise::Sound {
+                    set,
+                    name,
+                    on,
+                    source,
+                    more,
+                    ways: r.take()?,
+                    place: spot(r)?,
+                };
+                (set != 0 && name != 0).then_some(Event::Noise(id, sound))
+            }
+            75 => Some(Event::NoNoise(number(r)?)),
+            76 => {
+                let count = r.byte().map(usize::from);
+                let count = count.filter(|c| *c <= crate::noise::MOST_FIRES)?;
+                let places = (0..count).map(|_| spot(r)).collect::<Option<_>>()?;
+                Some(Event::Fires(places))
+            }
             9 => {
                 let id = number(r)?;
                 let order = Order {
@@ -1073,17 +1152,35 @@ const MOST_MONEY: i64 = crate::cash::MOST;
 #[derive(Default)]
 pub struct Outbox {
     next: u32,
-    waiting: VecDeque<(u32, Vec<u8>, Instant)>,
-    /// The first that never went out.
-    fresh: u32,
+    waiting: VecDeque<Waiting>,
+    /// How many events went out more than once, for the log.
+    pub again: u32,
+}
+
+struct Waiting {
+    number: u32,
+    bytes: Vec<u8>,
+    since: Instant,
     sent: Option<Instant>,
 }
 
+/// Events in one message: nothing before `oldest` comes any more, and the
+/// first one here is `first`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parcel {
+    pub oldest: u32,
+    pub first: u32,
+    pub count: u8,
+    pub data: Vec<u8>,
+}
+
 /// More than this can't be waiting: nobody is listening.
-const MOST_WAITING: usize = 1024;
-const RESEND: Duration = Duration::from_millis(100);
+const MOST_WAITING: usize = 4096;
+/// So far apart the numbers on the way may be. The other side keeps what comes
+/// before its turn.
+const SPAN: u32 = 1024;
 /// Events in one message, so that their number fits.
-const MOST_TOGETHER: usize = 64;
+const MOST_TOGETHER: u8 = 64;
 
 /// Before each event stands how long it is.
 const LENGTH: usize = 2;
@@ -1130,27 +1227,35 @@ impl Outbox {
         }
         let mut bytes = (one.len() as u16).to_le_bytes().to_vec();
         bytes.extend(one);
-        self.waiting.push_back((self.next, bytes, Instant::now()));
+        self.waiting.push_back(Waiting {
+            number: self.next,
+            bytes,
+            since: Instant::now(),
+            sent: None,
+        });
         self.next = self.next.wrapping_add(1);
         true
     }
 
-    /// The other side has all before `next`. Gives back the kind of each, and
-    /// since when it was waiting.
-    pub fn got(&mut self, next: u32) -> Vec<(u8, Instant)> {
-        let first = self.next.wrapping_sub(self.waiting.len() as u32);
-        let done = next.wrapping_sub(first) as usize;
-        if done > self.waiting.len() {
-            return Vec::new();
-        }
-        let done = self.waiting.drain(..done);
-        done.map(|(_, bytes, since)| (bytes[LENGTH], since))
-            .collect()
+    /// The other side has all before `next`, and those after it whose bit is
+    /// set. Gives back the kind of each, and since when it was waiting.
+    pub fn got(&mut self, next: u32, more: u64) -> Vec<(u8, Instant)> {
+        let mut done = Vec::new();
+        self.waiting.retain(|w| {
+            // Below 0 when it is one of those before.
+            let past = w.number.wrapping_sub(next) as i32;
+            let here = past < 0 || (1..=64).contains(&past) && more >> (past - 1) & 1 == 1;
+            if here {
+                done.push((w.bytes[LENGTH], w.since));
+            }
+            !here
+        });
+        done
     }
 
     /// How many are on the way, and since when the oldest is.
     pub fn waits(&self) -> Option<(usize, Instant)> {
-        let oldest = self.waiting.front()?.2;
+        let oldest = self.waiting.front()?.since;
         Some((self.waiting.len(), oldest))
     }
 
@@ -1158,43 +1263,54 @@ impl Outbox {
     /// events from new ones when they are back.
     pub fn clear(&mut self) {
         self.waiting.clear();
-        self.fresh = self.next;
     }
 
-    /// What is to be sent now: the number of the first event, how many, and
-    /// their bytes.
-    pub fn send(&mut self, now: Instant) -> Option<(u32, u8, Vec<u8>)> {
-        let first = self.waiting.front()?.0;
-        let news = self.fresh != self.next;
-        let late = self.sent.is_none_or(|t| now - t >= RESEND);
-        if !news && !late {
+    /// The next message: events that never went out, or had no answer for
+    /// `patience`. `None` when nothing is due; until then there may be more.
+    pub fn send(&mut self, now: Instant, patience: Duration) -> Option<Parcel> {
+        let oldest = self.waiting.front()?.number;
+        let is_due = |w: &Waiting| w.sent.is_none_or(|t| now - t >= patience);
+        let first = self.waiting.iter().position(is_due)?;
+        let mut out = Parcel {
+            oldest,
+            first: self.waiting[first].number,
+            count: 0,
+            data: Vec::new(),
+        };
+        if out.first.wrapping_sub(oldest) >= SPAN {
             return None;
         }
-        self.sent = Some(now);
-        self.fresh = self.next;
-        let (mut out, mut count) = (Vec::new(), 0);
-        for (_, bytes, _) in self.waiting.iter().take(MOST_TOGETHER) {
-            if out.len() + bytes.len() > crate::wire::PART {
+        for (one, number) in self.waiting.iter_mut().skip(first).zip(out.first..) {
+            // Their numbers go up by one each: the message has only the first.
+            let fits = out.data.len() + one.bytes.len() <= crate::wire::PART - LENGTH;
+            let goes = one.number == number && is_due(one) && out.count < MOST_TOGETHER;
+            if !goes || !fits && out.count > 0 {
                 break;
             }
-            out.extend(bytes);
-            count += 1;
+            self.again += u32::from(one.sent.replace(now).is_some());
+            out.data.extend(&one.bytes);
+            out.count += 1;
         }
-        Some((first, count, out))
+        Some(out)
     }
 }
 
 /// The other end of an `Outbox`.
 #[derive(Default)]
 pub struct Inbox {
+    /// All before this one are in the list, or the sender gave them up.
     next: u32,
+    /// Those that came before their turn.
+    early: HashMap<u32, Vec<u8>>,
     list: Vec<Event>,
 }
 
 impl Inbox {
-    /// The number to answer with. What can't be read is left out: nothing may
-    /// hold up what comes behind it.
-    pub fn add(&mut self, first: u32, count: u8, bytes: &[u8]) -> Option<u32> {
+    /// What to answer with: all before the number are here, and those behind it
+    /// whose bit is set. What can't be read is left out: nothing may hold up
+    /// what comes behind it.
+    pub fn add(&mut self, oldest: u32, first: u32, count: u8, bytes: &[u8]) -> (u32, u64) {
+        self.give_up(oldest);
         let mut rest = Reader(bytes);
         let mut one = || {
             let long = usize::from(u16::from_le_bytes(rest.take()?));
@@ -1202,25 +1318,58 @@ impl Inbox {
             rest.0 = after;
             Some(one)
         };
-        let events: Vec<Option<&[u8]>> = (0..count).map(|_| one()).collect();
-        // Behind the first: those between were given up by the sender.
-        let ahead = first.wrapping_sub(self.next) < 1 << 31;
-        let known = if ahead {
-            0
-        } else {
-            self.next.wrapping_sub(first)
-        };
-        if known <= u32::from(count) {
-            for one in &events[known as usize..] {
-                let one = one.unwrap_or_default();
-                match read_whole(one) {
-                    Some(event) => self.list.push(event),
-                    None => unreadable("left out", one),
+        for n in 0..u32::from(count) {
+            let number = first.wrapping_add(n);
+            let one = one().unwrap_or_default();
+            // Below 0 when it was here before.
+            match number.wrapping_sub(self.next) as i32 {
+                0 => {
+                    self.read(one);
+                    self.go_on();
                 }
+                past if (1..2 * SPAN as i32).contains(&past) => {
+                    self.early.entry(number).or_insert_with(|| one.to_vec());
+                }
+                _ => {}
             }
-            self.next = first.wrapping_add(count.into());
         }
-        Some(self.next)
+        let next = self.next;
+        let here = |n: &u32| self.early.contains_key(&next.wrapping_add(n + 1));
+        let more = (0..64).filter(here).fold(0, |all, n| all | 1 << n);
+        (next, more)
+    }
+
+    fn read(&mut self, one: &[u8]) {
+        match read_whole(one) {
+            Some(event) => self.list.push(event),
+            None => unreadable("left out", one),
+        }
+    }
+
+    /// `next` itself has been read: on to the first one that is not here.
+    fn go_on(&mut self) {
+        self.next = self.next.wrapping_add(1);
+        while let Some(one) = self.early.remove(&self.next) {
+            self.read(&one);
+            self.next = self.next.wrapping_add(1);
+        }
+    }
+
+    /// The sender does not wait for anything before `oldest` any more.
+    fn give_up(&mut self, oldest: u32) {
+        let by = oldest.wrapping_sub(self.next);
+        if by == 0 || by >= 1 << 31 {
+            return;
+        }
+        let from = self.next;
+        let mut here: Vec<_> = self
+            .early
+            .extract_if(|n, _| n.wrapping_sub(from) < by)
+            .collect();
+        here.sort_by_key(|e| e.0.wrapping_sub(from));
+        here.iter().for_each(|e| self.read(&e.1));
+        self.next = oldest.wrapping_sub(1);
+        self.go_on();
     }
 
     pub fn take(&mut self) -> Vec<Event> {

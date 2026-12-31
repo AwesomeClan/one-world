@@ -118,7 +118,12 @@ impl Sample {
     }
 }
 
-const LOOK: Duration = Duration::from_millis(250);
+/// One turn at a time: all of it in one frame could be seen as a jerk. In the
+/// first it is found out who is near, then come two of them each.
+const LOOK: Duration = Duration::from_millis(45);
+const TURNS: usize = MOST / 2;
+/// Somebody calm whom nobody aims at is asked what they see this often.
+const CALM: Duration = Duration::from_millis(1500);
 const NEAR: f32 = 20.0;
 /// People looked at each time, the nearest first.
 const MOST: usize = 10;
@@ -134,6 +139,8 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 struct Known {
     senses: Sample,
+    /// When they were asked what they see and hear of the two.
+    probed: Option<Instant>,
     said: String,
     seen: Option<Instant>,
     /// What they did at the last look.
@@ -145,8 +152,24 @@ struct Known {
     asked: Option<(String, Instant, Vec<u16>)>,
 }
 
+/// Somebody whose turn comes.
+#[derive(Clone, Copy)]
+struct Next {
+    number: u32,
+    /// The number both games know them by, and whose they are.
+    id: u32,
+    whose: &'static str,
+    asks: bool,
+}
+
 #[derive(Default)]
 pub struct Notices {
+    /// Those of this round, and how many turns of it are over.
+    round: Vec<Next>,
+    turn: usize,
+    /// Whom we aimed at when it began, and on whom the prompt was.
+    aimed: Option<u32>,
+    focused: Option<u32>,
     actors: Sample,
     last_counts: Option<([u32; 8], Instant)>,
     cycle: usize,
@@ -155,6 +178,19 @@ pub struct Notices {
     known: HashMap<u32, Known>,
     /// What was held down at the last look.
     keys: String,
+    /// So many in this round.
+    lines: usize,
+}
+
+/// What does not change between two of them.
+struct Around {
+    now: Instant,
+    clock: u64,
+    role: &'static str,
+    me: Someone,
+    body: Option<Handle>,
+    /// Whom the friend aims at.
+    aim: Option<u32>,
 }
 
 /// The other side of it.
@@ -181,10 +217,6 @@ impl Notices {
         }
         let now = Instant::now();
         self.looked = Some(now);
-        self.known
-            .retain(|_, k| k.seen.is_some_and(|t| now - t < GONE));
-        let keys = unsafe { hook::keys() };
-        let pressed = keys != self.keys && keys != "none";
         let place = |at: *const u8| crate::car::place_of(&unsafe { hook::matrix(at) });
         let here = place(me.person);
         let body = friend.as_ref().and_then(|f| f.body);
@@ -202,10 +234,46 @@ impl Notices {
                 "sense session t={clock} pc={role} connected={connected}"
             ));
         }
+        let far = |at: *const u8| {
+            let to_us = crate::skeleton::apart(place(at), here);
+            let to_them = friend.as_ref().map(|f| f.place);
+            let to_them = to_them.map_or(f32::MAX, |p| crate::skeleton::apart(place(at), p));
+            (to_us, to_them)
+        };
+        if self.turn > 0 {
+            let around = Around {
+                now,
+                clock,
+                role,
+                me,
+                body,
+                aim: friend.as_ref().and_then(|f| f.aim),
+            };
+            // Two of them, as far from each other in the row as it goes: the
+            // first ones are those that are asked.
+            let turn = std::mem::take(&mut self.turn) - 1;
+            self.turn = (turn + 2) % (TURNS + 1);
+            let mut asked = false;
+            for at in [turn, turn + TURNS] {
+                if let Some(next) = self.round.get(at).copied() {
+                    let who = unsafe { hook::by_number(next.number) };
+                    if !who.is_null() {
+                        unsafe { self.look(&around, next, who, far(who), &mut asked) };
+                    }
+                }
+            }
+            return;
+        }
+        self.turn = 1;
+        self.lines = 0;
+        self.known
+            .retain(|_, k| k.seen.is_some_and(|t| now - t < GONE));
+        let keys = unsafe { hook::keys() };
+        let pressed = keys != self.keys && keys != "none";
         let sample = connected && !hook::waits_for_loading();
         let (aimed, focused) = unsafe { (hook::aimed_person(), hook::focused_person()) };
         // Whose they are and the number both games know them by.
-        let mut whose: HashMap<*const u8, (u32, &str)> = HashMap::new();
+        let mut whose: HashMap<*const u8, (u32, &'static str)> = HashMap::new();
         crate::with_street(|s| {
             let copies = s.copies().into_iter().map(|(at, id)| (at, (id, "a copy")));
             let ours = s
@@ -214,12 +282,6 @@ impl Notices {
                 .map(|(at, id)| (at, (id, "given to us")));
             whose.extend(copies.chain(ours));
         });
-        let far = |at: *const u8| {
-            let to_us = crate::skeleton::apart(place(at), here);
-            let to_them = friend.as_ref().map(|f| f.place);
-            let to_them = to_them.map_or(f32::MAX, |p| crate::skeleton::apart(place(at), p));
-            (to_us, to_them)
-        };
         const PEOPLE: usize = 3;
         let mut near: Vec<_> = unsafe { hook::everyone(PEOPLE) }
             .into_iter()
@@ -230,8 +292,6 @@ impl Notices {
             .filter(|p| p.2.0.min(p.2.1) < NEAR)
             .collect();
         near.sort_by(|a, b| a.2.0.min(a.2.1).total_cmp(&b.2.0.min(b.2.1)));
-        let mut lines = 0;
-        let mut probes = 0;
         let mut priority = Vec::with_capacity(4);
         if let Some(f) = friend.as_ref().filter(|_| sample) {
             let local_aim = near
@@ -306,152 +366,190 @@ impl Notices {
             }
             self.cycle = self.cycle.wrapping_add(1);
         }
-        let started = Instant::now();
-        for (number, at, (to_us, to_them)) in near.into_iter().take(MOST) {
-            let (id, whose) = match (whose.get(&at), host) {
-                (Some((id, whose)), _) => (*id, *whose),
-                (None, true) if crate::with_street(|s| s.is_lent(number)) => {
-                    (number, "given to the friend")
-                }
-                (None, true) => (number, "ours"),
-                (None, false) => (number, "only here"),
-            };
-            let lives_here = !matches!(whose, "a copy" | "given to the friend");
-            let mut what: Vec<String> = Vec::new();
-            if at == aimed {
-                what.push("we aim at them".into());
+        let whose_is = |number: u32, at: *const u8| match (whose.get(&at), host) {
+            (Some(known), _) => *known,
+            (None, true) if crate::with_street(|s| s.is_lent(number)) => {
+                (number, "given to the friend")
             }
-            if at == focused {
-                what.push("our prompt is on them".into());
+            (None, true) => (number, "ours"),
+            (None, false) => (number, "only here"),
+        };
+        let row = near.iter().take(MOST).map(|(number, at, _)| {
+            let (id, whose) = whose_is(*number, *at);
+            Next {
+                number: *number,
+                id,
+                whose,
+                asks: priority.contains(number),
             }
-            if friend.as_ref().is_some_and(|f| f.aim == Some(id)) {
-                what.push("the friend aims at them".into());
-            }
-            let theirs_aim = friend.as_ref().is_some_and(|f| f.aim == Some(id));
-            let watched = at == aimed || at == focused || theirs_aim;
-            let observer = unsafe { hook::spare_handle(at) };
-            let mood = match observer {
-                Some(who) => unsafe { hook::mood(who, me.handle, body) },
-                None => vec!["no handle".into()],
-            };
-            // Hands up because we told them to is no mood of the game.
-            let up = unsafe { hook::hook_world::hands_up(at) };
-            let calm = mood.is_empty() && !up;
-            what.extend(mood);
-            if up {
-                what.push("hands up for us or the friend".into());
-            }
-            if !unsafe { hook::visible(at) } {
-                what.push("NOT SHOWN".into());
-            }
-            let doing = unsafe { hook::doing(at) };
-            let list = |all: &[u16]| {
-                let all: Vec<_> = all.iter().map(|k| format!("{k:x}")).collect();
-                all.join(" ")
-            };
-            let known = self.known.entry(number).or_default();
-            known.seen = Some(now);
-            let model = unsafe { hook::entity_model(at) } as u32;
-            let to_them = match to_them < f32::MAX {
-                true => format!(", {to_them:.0} m from the friend"),
-                false => String::new(),
-            };
-            let name = format!("npc {id:x} ({model:08x}, {whose}, {to_us:.0} m from us{to_them})");
-            // Aimed at and nothing came of it.
-            let aims = [(at == aimed, "us"), (theirs_aim, "the friend")];
-            for (i, (aims, who)) in aims.into_iter().enumerate() {
-                if !aims {
-                    known.aimed[i] = None;
-                    continue;
-                }
-                let (since, judged) = known.aimed[i].get_or_insert((now, false));
-                if !*judged && now - *since >= PATIENCE {
-                    *judged = true;
-                    // A copy shows nothing of what they think: the game they
-                    // live in judges it.
-                    if calm && lives_here {
-                        let doing = list(&doing);
-                        crate::say(&format!("{name}: IGNORES the aim of {who}, does {doing}"));
-                    }
-                }
-            }
+        });
+        self.round = row.collect();
+        // One of those that are asked in each turn.
+        self.round.sort_by_key(|n| !n.asks);
+        let number = |who: *const u8| near.iter().find(|p| p.1 == who).map(|p| p.0);
+        (self.aimed, self.focused) = (number(aimed), number(focused));
+        if pressed {
             // Spoken to, or whatever the key is for right now.
-            if at == focused && pressed {
+            if let Some(known) = self.focused.and_then(|n| self.known.get_mut(&n)) {
                 known.asked = Some((keys.clone(), now, known.doing.clone()));
+            } else if focused.is_null() && !self.known.is_empty() {
+                // While the game offers nobody: a prompt that is missing.
+                crate::say(&format!("npc: keys {keys} with the prompt on nobody"));
             }
-            if let Some((what, _, before)) = known.asked.take_if(|a| now - a.1 >= PATIENCE) {
-                let answer = match calm && before == doing {
-                    true if !lives_here => "nothing to see on a copy".to_owned(),
-                    true => "IGNORES it".to_owned(),
-                    false => format!("did {}, now does {}", list(&before), list(&doing)),
-                };
-                crate::say(&format!("{name}: we pressed {what}, {answer}"));
-            }
-            let what = if what.is_empty() {
-                "calm".to_owned()
-            } else {
-                what.join(", ")
-            };
-            if priority.contains(&number)
-                && (probes == 0 || started.elapsed() < Duration::from_millis(3))
-            {
-                probes += 1;
-                let flags = format!(
-                    "npc={id:x} instance={number:x} model={model:x} owner={whose:?} ai_here={lives_here}"
-                );
-                let (base, local, remote) = match observer {
-                    Some(who) if lives_here => match unsafe { hook::sense_observer(who) } {
-                        Some(obs) => (
-                            obs,
-                            unsafe { hook::sense_pair(who, me.handle) },
-                            body.map_or_else(
-                                || "missing".into(),
-                                |b| unsafe { hook::sense_pair(who, b) },
-                            ),
-                        ),
-                        None => ("dead-or-no-mind".into(), String::new(), String::new()),
-                    },
-                    _ => (
-                        (if lives_here { "no-handle" } else { "mirrored" }).into(),
-                        String::new(),
-                        String::new(),
-                    ),
-                };
-                // Changing distances alone must not produce four log lines a second.
-                let signal = |v: &str| v.split(" dist=").next().unwrap_or_default().to_owned();
-                if known.senses.changed(
-                    format!(
-                        "{flags} {base} {} {} {what}",
-                        signal(&local),
-                        signal(&remote)
-                    ),
-                    now,
-                ) {
-                    crate::say(&format!(
-                        "sense witness t={clock} pc={role} {flags} {base} local({local}) peer({remote}) reaction=[{what}]"
-                    ));
-                }
-            }
-            let before = match known.said.as_str() {
-                "" => "calm",
-                said => said,
-            };
-            // Those who are calm from the start are not worth a line. What
-            // exactly they do is, as soon as somebody has to do with them.
-            let other = known.doing != doing && (watched || !calm);
-            if before != what || other {
-                if lines >= LINES {
-                    continue;
-                }
-                lines += 1;
-                crate::say(&format!("{name}: {what}; does {}", list(&doing)));
-            }
-            (known.said, known.doing) = (what, doing);
-        }
-        // What is pressed while the game offers nobody: a prompt that is missing.
-        if pressed && focused.is_null() && !self.known.is_empty() {
-            crate::say(&format!("npc: keys {keys} with the prompt on nobody"));
         }
         self.keys = keys;
+    }
+
+    /// What one of them does.
+    ///
+    /// # Safety
+    /// `at` is a living person of this frame. See `step`.
+    unsafe fn look(
+        &mut self,
+        around: &Around,
+        next: Next,
+        at: *const u8,
+        (to_us, to_them): (f32, f32),
+        asked: &mut bool,
+    ) {
+        let Next {
+            number, id, whose, ..
+        } = next;
+        let Around {
+            now,
+            clock,
+            role,
+            me,
+            body,
+            aim,
+        } = *around;
+        let lives_here = !matches!(whose, "a copy" | "given to the friend");
+        let mut what: Vec<String> = Vec::new();
+        if self.aimed == Some(number) {
+            what.push("we aim at them".into());
+        }
+        if self.focused == Some(number) {
+            what.push("our prompt is on them".into());
+        }
+        let theirs_aim = aim == Some(id);
+        if theirs_aim {
+            what.push("the friend aims at them".into());
+        }
+        let ours_aim = self.aimed == Some(number);
+        let watched = ours_aim || theirs_aim || self.focused == Some(number);
+        let observer = unsafe { hook::spare_handle(at) };
+        let mood = match observer {
+            Some(who) => unsafe { hook::mood(who, me.handle, body) },
+            None => vec!["no handle".into()],
+        };
+        // Hands up because we told them to is no mood of the game.
+        let up = unsafe { hook::hook_world::hands_up(at) };
+        let calm = mood.is_empty() && !up;
+        what.extend(mood);
+        if up {
+            what.push("hands up for us or the friend".into());
+        }
+        if !unsafe { hook::visible(at) } {
+            what.push("NOT SHOWN".into());
+        }
+        let doing = unsafe { hook::doing(at) };
+        let list = |all: &[u16]| {
+            let all: Vec<_> = all.iter().map(|k| format!("{k:x}")).collect();
+            all.join(" ")
+        };
+        let known = self.known.entry(number).or_default();
+        known.seen = Some(now);
+        let model = unsafe { hook::entity_model(at) } as u32;
+        let to_them = match to_them < f32::MAX {
+            true => format!(", {to_them:.0} m from the friend"),
+            false => String::new(),
+        };
+        let name = format!("npc {id:x} ({model:08x}, {whose}, {to_us:.0} m from us{to_them})");
+        // Aimed at and nothing came of it.
+        let aims = [(ours_aim, "us"), (theirs_aim, "the friend")];
+        for (i, (aims, who)) in aims.into_iter().enumerate() {
+            if !aims {
+                known.aimed[i] = None;
+                continue;
+            }
+            let (since, judged) = known.aimed[i].get_or_insert((now, false));
+            if !*judged && now - *since >= PATIENCE {
+                *judged = true;
+                // A copy shows nothing of what they think: the game they
+                // live in judges it.
+                if calm && lives_here {
+                    let doing = list(&doing);
+                    crate::say(&format!("{name}: IGNORES the aim of {who}, does {doing}"));
+                }
+            }
+        }
+        if let Some((what, _, before)) = known.asked.take_if(|a| now - a.1 >= PATIENCE) {
+            let answer = match calm && before == doing {
+                true if !lives_here => "nothing to see on a copy".to_owned(),
+                true => "IGNORES it".to_owned(),
+                false => format!("did {}, now does {}", list(&before), list(&doing)),
+            };
+            crate::say(&format!("{name}: we pressed {what}, {answer}"));
+        }
+        let what = if what.is_empty() {
+            "calm".to_owned()
+        } else {
+            what.join(", ")
+        };
+        let waits = |t: Instant| !watched && calm && now - t < CALM;
+        if next.asks && !*asked && !known.probed.is_some_and(waits) {
+            *asked = true;
+            known.probed = Some(now);
+            let flags = format!(
+                "npc={id:x} instance={number:x} model={model:x} owner={whose:?} ai_here={lives_here}"
+            );
+            let (base, local, remote) = match observer {
+                Some(who) if lives_here => match unsafe { hook::sense_observer(who) } {
+                    Some(obs) => (
+                        obs,
+                        unsafe { hook::sense_pair(who, me.handle) },
+                        body.map_or_else(
+                            || "missing".into(),
+                            |b| unsafe { hook::sense_pair(who, b) },
+                        ),
+                    ),
+                    None => ("dead-or-no-mind".into(), String::new(), String::new()),
+                },
+                _ => (
+                    (if lives_here { "no-handle" } else { "mirrored" }).into(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            // Changing distances alone must not produce four log lines a second.
+            let signal = |v: &str| v.split(" dist=").next().unwrap_or_default().to_owned();
+            if known.senses.changed(
+                format!(
+                    "{flags} {base} {} {} {what}",
+                    signal(&local),
+                    signal(&remote)
+                ),
+                now,
+            ) {
+                crate::say(&format!(
+                    "sense witness t={clock} pc={role} {flags} {base} local({local}) peer({remote}) reaction=[{what}]"
+                ));
+            }
+        }
+        let before = match known.said.as_str() {
+            "" => "calm",
+            said => said,
+        };
+        // Those who are calm from the start are not worth a line. What
+        // exactly they do is, as soon as somebody has to do with them.
+        let other = known.doing != doing && (watched || !calm);
+        if before != what || other {
+            if self.lines >= LINES {
+                return;
+            }
+            self.lines += 1;
+            crate::say(&format!("{name}: {what}; does {}", list(&doing)));
+        }
+        (known.said, known.doing) = (what, doing);
     }
 }

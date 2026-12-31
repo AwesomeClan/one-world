@@ -117,17 +117,17 @@ fn it_goes_over_whole() {
     let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
     let said = [Event::Say(longest), Event::Say("ça va?".into())];
     said.iter().for_each(|e| assert!(out.add(e)));
-    let (first, count, bytes) = out.send(Instant::now()).unwrap();
-    assert_eq!(count, 2);
-    inbox.add(first, count, &bytes).unwrap();
+    let sent = out.send(Instant::now(), Duration::ZERO).unwrap();
+    assert_eq!(sent.count, 2);
+    inbox.add(sent.oldest, sent.first, sent.count, &sent.data);
     assert_eq!(inbox.take(), said);
     // Not what this mod would send.
     let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
     out.add(&Event::Say("two\nlines".into()));
     // It does not even go out, and holds nothing up.
-    assert!(out.send(Instant::now()).is_none());
+    assert!(out.send(Instant::now(), Duration::ZERO).is_none());
     out.add(&Event::Burn);
-    let (first, count, bytes) = out.send(Instant::now()).unwrap();
-    inbox.add(first, count, &bytes);
+    let sent = out.send(Instant::now(), Duration::ZERO).unwrap();
+    inbox.add(sent.oldest, sent.first, sent.count, &sent.data);
     assert_eq!(inbox.take(), [Event::Burn]);
 }

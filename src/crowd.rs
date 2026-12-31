@@ -4,6 +4,7 @@
 
 use crate::car::{self, Car, Lamps, Look, Seat, turn_between};
 use crate::fight::Hurt;
+use crate::pace::{self, Pace};
 use crate::skeleton::{Body, Joint, Source, joints, reach};
 use crate::wire::{Clothes, MOST_MARKS, MOST_WORN, Reader, unpack_lean};
 use std::collections::{HashMap, VecDeque};
@@ -20,15 +21,21 @@ const LOOKS: usize = 6_000;
 const TIMES: u8 = 3;
 /// Between two times that everything about somebody is told, in messages.
 const AGAIN: u32 = 32;
-/// Bytes of those for joints that did not move, in case a message got lost.
-const REFRESH: usize = 5_000;
+/// Bytes of those for joints that did not move: while all messages come in, and
+/// after one got lost.
+const REFRESH: [usize; 2] = [500, 5_000];
 /// The same two for the parts of cars: wheels, doors, steering wheel.
 const CAR_BUDGET: usize = 2_500;
-const CAR_REFRESH: usize = 800;
+const CAR_REFRESH: [usize; 2] = [100, 800];
+/// In so many messages all joints were told again after one got lost.
+const REPAIR: u32 = 30;
 /// Metres per step of a joint's place.
 const STEP: f32 = 0.0002;
-/// How much later than the friend the crowd is shown, in millionths of a second.
+/// How much later than the friend the crowd is shown, in millionths of a second,
+/// until it is known how late their messages come.
 const LATER: f64 = 80_000.0;
+/// How much slower or faster than life that may change.
+const CHANGES: f64 = 0.04;
 /// Without news for this long nobody is there any more.
 const SILENT: f64 = 2_000_000.0;
 /// Farther than this between two messages is a jump.
@@ -107,6 +114,23 @@ pub struct Held {
     pub turn: [f32; 4],
 }
 
+/// So many other things of one person are told.
+pub const MOST_HOLDS: usize = 3;
+/// How far from the person a thing may be, metres.
+pub const HOLDS_REACH: f32 = 4.0;
+
+impl Held {
+    /// From how it was to how it is.
+    fn between(was: &Held, now: &Held, part: f32) -> Held {
+        let part = part.min(1.0);
+        Held {
+            model: now.model,
+            place: [0, 1, 2].map(|i| was.place[i] + (now.place[i] - was.place[i]) * part),
+            turn: turn_between(was.turn, now.turn, part),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PersonNews {
     pub id: u32,
@@ -118,6 +142,8 @@ pub struct PersonNews {
     pub seat: Option<Seat>,
     pub what: Option<(u64, Clothes)>,
     pub held: Option<Held>,
+    /// Anything else on them, like a phone.
+    pub holds: Vec<Held>,
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
@@ -181,6 +207,8 @@ pub fn pack(news: &News) -> Vec<u8> {
         pack_moves(&mut out, &c.pose);
     }
     for p in people {
+        let holds = &p.holds[..p.holds.len().min(MOST_HOLDS)];
+        let more = p.with as u8 | (holds.len() as u8) << 4;
         out.extend(p.id.to_le_bytes());
         out.push(
             u8::from(p.what.is_some())
@@ -190,10 +218,10 @@ pub fn pack(news: &News) -> Vec<u8> {
                 | u8::from(p.held.is_some()) << 4
                 | u8::from(p.burning) << 5
                 | u8::from(p.carried) << 6
-                | u8::from(p.with != With::Nothing) << 7,
+                | u8::from(more != 0) << 7,
         );
-        if p.with != With::Nothing {
-            out.push(p.with as u8);
+        if more != 0 {
+            out.push(more);
         }
         floats(&mut out, &p.place);
         floats(&mut out, &[p.heading]);
@@ -216,9 +244,49 @@ pub fn pack(news: &News) -> Vec<u8> {
             floats(&mut out, &held.place);
             out.extend(small_turn(held.turn).to_le_bytes());
         }
+        for held in holds {
+            out.extend(held.model.to_le_bytes());
+            for v in held.place {
+                let v = (v / HOLDS_REACH).clamp(-1.0, 1.0) * f32::from(i16::MAX);
+                out.extend((v.round() as i16).to_le_bytes());
+            }
+            out.extend(small_turn(held.turn).to_le_bytes());
+        }
         pack_moves(&mut out, &p.pose);
     }
     out
+}
+
+/// The same, but read back first: one wrong number would have the other side
+/// throw all of the street away. Who can't be read stays here.
+pub fn sure_pack(mut news: News) -> Vec<u8> {
+    let whole = pack(&news);
+    if unpack(&whole).is_some() {
+        return whole;
+    }
+    let car = |c: &CarNews| {
+        let one = News {
+            cars: vec![c.clone()],
+            people: Vec::new(),
+        };
+        unpack(&pack(&one)).is_some()
+    };
+    let person = |p: &PersonNews| {
+        let one = News {
+            cars: Vec::new(),
+            people: vec![p.clone()],
+        };
+        unpack(&pack(&one)).is_some()
+    };
+    let bad: Vec<u32> = (news.cars.iter().filter(|c| !car(c)).map(|c| c.id))
+        .chain(news.people.iter().filter(|p| !person(p)).map(|p| p.id))
+        .collect();
+    crate::wire::unsure(&format!(
+        "TROUBLE: of our street {bad:x?} can't be read, left out"
+    ));
+    news.cars.retain(car);
+    news.people.retain(person);
+    pack(&news)
 }
 
 fn pack_moves(out: &mut Vec<u8>, pose: &Moves) {
@@ -315,10 +383,10 @@ fn unpack_car(r: &mut Reader) -> Option<CarNews> {
 fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
     let id = u32::from_le_bytes(r.take()?);
     let has = r.byte()?;
-    let with = match has & 128 {
-        0 => With::Nothing,
-        _ => With::read(r.byte()?)?,
-    };
+    let more = if has & 128 != 0 { r.byte()? } else { 0 };
+    let with = With::read(more & 15)?;
+    let many = usize::from(more >> 4);
+    (many <= MOST_HOLDS).then_some(())?;
     let place = spot(r)?;
     let heading = r.float(10.0)?;
     let lean = if has & 4 != 0 {
@@ -355,6 +423,18 @@ fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
     } else {
         None
     };
+    let mut holds = Vec::with_capacity(many);
+    for _ in 0..many {
+        let model = u64::from_le_bytes(r.take()?);
+        let mut place = [0.0; 3];
+        for v in &mut place {
+            let step = f32::from(i16::from_le_bytes(r.take()?));
+            *v = step / f32::from(i16::MAX) * HOLDS_REACH;
+        }
+        let turn = from_small(u32::from_le_bytes(r.take()?));
+        (model != 0).then_some(())?;
+        holds.push(Held { model, place, turn });
+    }
     let pose = unpack_moves(r)?;
     is_person(id).then_some(PersonNews {
         id,
@@ -365,6 +445,7 @@ fn unpack_person(r: &mut Reader) -> Option<PersonNews> {
         seat,
         what,
         held,
+        holds,
         burning: has & 32 != 0,
         carried: has & 64 != 0,
         with,
@@ -383,6 +464,7 @@ pub struct Seen {
     pub model: u64,
     pub clothes: Clothes,
     pub held: Option<Held>,
+    pub holds: Vec<Held>,
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
@@ -509,6 +591,8 @@ pub struct Teller {
     cars: HashMap<u32, Owed<(u64, Look)>>,
     looks: HashMap<u32, Owed<(u64, Clothes)>>,
     number: u32,
+    /// Messages left in which much is told again.
+    repair: u32,
 }
 
 fn degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -627,9 +711,16 @@ fn moves(
 }
 
 impl Teller {
+    /// A message did not get there: what it told has to be told again.
+    pub fn lost(&mut self) {
+        self.repair = REPAIR;
+    }
+
     pub fn tell(&mut self, cars: Vec<SeenCar>, people: Vec<Seen>) -> News {
         self.number = self.number.wrapping_add(1);
         let number = self.number;
+        let much = usize::from(self.repair > 0);
+        self.repair = self.repair.saturating_sub(1);
         self.cars
             .retain(|id, _| cars.iter().any(|c| c.car.id == *id));
         self.looks
@@ -638,12 +729,18 @@ impl Teller {
             .iter()
             .map(|c| (c.car.id, c.away, &c.joints, &[][..]))
             .collect();
-        let parts = moves(&mut self.parts, &limbs, number, CAR_BUDGET, CAR_REFRESH);
+        let parts = moves(
+            &mut self.parts,
+            &limbs,
+            number,
+            CAR_BUDGET,
+            CAR_REFRESH[much],
+        );
         let limbs: Vec<Limbs> = people
             .iter()
             .map(|p| (p.id, p.away, &p.joints, &p.reach[..]))
             .collect();
-        let poses = moves(&mut self.people, &limbs, number, BUDGET, REFRESH);
+        let poses = moves(&mut self.people, &limbs, number, BUDGET, REFRESH[much]);
         let cars = cars
             .into_iter()
             .zip(parts)
@@ -682,6 +779,7 @@ impl Teller {
                     seat: p.seat,
                     what: owed.next(&(p.model, p.clothes), p.id, number, size, &mut room),
                     held: p.held,
+                    holds: p.holds,
                     burning: p.burning,
                     carried: p.carried,
                     with: p.with,
@@ -705,6 +803,7 @@ pub struct Shown {
     pub model: u64,
     pub clothes: Arc<Clothes>,
     pub held: Option<Held>,
+    pub holds: Vec<Held>,
     pub burning: bool,
     /// A dead body that the player of that game carries, or has just let go.
     pub carried: bool,
@@ -782,6 +881,8 @@ impl Pose {
 struct Figure {
     news: PersonNews,
     before: ([f32; 3], f32, Option<[f32; 4]>),
+    /// What they had in the hands then.
+    had: (Option<Held>, Vec<Held>),
     /// How far they are still shown from where the news have them, and how
     /// much further turned.
     off: ([f32; 3], f32),
@@ -834,6 +935,18 @@ impl Figure {
         Some(turn_between(from, to, part.min(1.0)))
     }
 
+    /// What they have in the hands moves along with them, not a message ahead.
+    fn held(&self, part: f32) -> (Option<Held>, Vec<Held>) {
+        let (gun, had) = &self.had;
+        let one = |now: &Held, was: Option<&Held>| {
+            was.filter(|w| w.model == now.model)
+                .map_or(*now, |w| Held::between(w, now, part))
+        };
+        let gun = self.news.held.map(|now| one(&now, gun.as_ref()));
+        let rest = self.news.holds.iter().enumerate();
+        (gun, rest.map(|(i, now)| one(now, had.get(i))).collect())
+    }
+
     /// New news: they go on from where they were shown.
     fn ease(&mut self, from: ([f32; 3], f32), part: f32, sums: &mut Sums) {
         let (place, heading) = self.told(part);
@@ -882,6 +995,11 @@ pub struct Stage {
     from: f64,
     to: f64,
     time: f64,
+    /// How late the messages come, how much later than the friend they are to
+    /// be shown because of that, and how much later they are now.
+    pace: Pace,
+    wanted: Option<f64>,
+    later: Option<f64>,
 }
 
 fn far(a: [f32; 3], b: [f32; 3]) -> bool {
@@ -889,10 +1007,22 @@ fn far(a: [f32; 3], b: [f32; 3]) -> bool {
 }
 
 impl Stage {
-    pub fn add(&mut self, sent: u64, news: News) {
+    /// One came in, by our clock at `now`.
+    pub fn came(&mut self, now: u64, sent: u64) {
+        self.pace.add(now as f64, sent as f64);
+    }
+
+    /// The friend is shown so much later than now.
+    pub fn keep_up(&mut self, behind: f64) {
+        let wanted = self.pace.wanted();
+        self.wanted = wanted.map(|w| (w - behind).clamp(0.0, pace::MOST));
+    }
+
+    /// False when it comes too late to be shown.
+    pub fn add(&mut self, sent: u64, news: News) -> bool {
         let sent = sent as f64;
         if sent <= self.to {
-            return;
+            return false;
         }
         let at = self.coming.partition_point(|c| c.0 < sent);
         if self.coming.get(at).is_none_or(|c| c.0 != sent) {
@@ -901,13 +1031,19 @@ impl Stage {
         while self.coming.len() > 32 {
             self.take_next();
         }
+        true
     }
 
     /// `time` is the moment of the friend that is shown now.
     pub fn go(&mut self, time: f64) {
-        let passed = (time - LATER - self.time).max(0.0) / 1_000_000.0;
-        self.time = time - LATER;
-        let left = (-passed as f32 / EASE).exp();
+        let mut later = self.later.unwrap_or(LATER);
+        let passed = (time - later - self.time).max(0.0);
+        if let Some(wanted) = self.wanted {
+            later += (wanted - later).clamp(-CHANGES * passed, CHANGES * passed);
+            self.later = Some(later);
+        }
+        self.time = time - later;
+        let left = (-passed as f32 / 1_000_000.0 / EASE).exp();
         self.people.values_mut().for_each(|f| f.fade(left));
         if self.time > self.to && !self.coming.is_empty() {
             // Where everybody would be now if nothing had come.
@@ -931,9 +1067,10 @@ impl Stage {
             self.sums.frames += 1;
             self.sums.guessed += u32::from(self.time > self.to);
         }
-        if self.time - self.to > SILENT {
+        if self.time - self.to > SILENT && !crate::bars::friend_waits() {
             *self = Stage {
                 sums: self.sums,
+                pace: std::mem::take(&mut self.pace),
                 ..Stage::default()
             };
         }
@@ -973,9 +1110,12 @@ impl Stage {
                 .map(|(model, clothes)| (model, Arc::new(clothes)))
                 .or_else(|| old.as_ref().and_then(|o| o.what.clone()));
             let pose = std::mem::take(&mut p.pose);
+            let had = old.as_ref();
+            let had = had.map(|o| (o.news.held, o.news.holds.clone()));
             let figure = Figure {
                 news: p,
                 before,
+                had: had.unwrap_or_default(),
                 off: Default::default(),
                 what,
                 pose: Pose::next(old.as_ref().map(|o| &o.pose), pose),
@@ -991,6 +1131,11 @@ impl Stage {
         }
         // A little further when the next message is late.
         ((self.time - self.from) / long).clamp(0.0, 1.5) as f32
+    }
+
+    /// How much later than the friend they are shown, in milliseconds.
+    pub fn later(&self) -> f64 {
+        self.later.unwrap_or(LATER) / 1000.0
     }
 
     /// The host tells about the street now.
@@ -1032,6 +1177,7 @@ impl Stage {
         let shown = |f: &Figure| {
             let (model, clothes) = f.what.clone()?;
             let (place, heading) = f.shown(part);
+            let (held, holds) = f.held(part);
             Some(Shown {
                 id: f.news.id,
                 place,
@@ -1041,7 +1187,8 @@ impl Stage {
                 seat: f.news.seat,
                 model,
                 clothes,
-                held: f.news.held,
+                held,
+                holds,
                 burning: f.news.burning,
                 carried: f.news.carried,
                 with: f.news.with,

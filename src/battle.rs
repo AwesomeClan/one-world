@@ -17,9 +17,11 @@ use crate::lights::Lights;
 use crate::link::Link;
 use crate::map;
 use crate::marks;
+use crate::noise;
 use crate::riding::{Inside, Riding};
 use crate::shed::Sheds;
 use crate::skeleton::apart;
+use crate::stage;
 use crate::store::Seen;
 use crate::story::Obey;
 use crate::talk;
@@ -63,6 +65,8 @@ const PEOPLE: usize = 3;
 const MUSIC_AGAIN: Duration = Duration::from_secs(1);
 /// A lamp that did not do as asked is asked again.
 const LAMPS_AGAIN: Duration = Duration::from_millis(500);
+/// Until the other side has it open as well.
+const UNLOCKED: Duration = Duration::from_secs(3);
 /// Between two looks at the friend's body for fire and guns, and how long the
 /// friend may take to burn as well.
 const SKIN: Duration = Duration::from_millis(300);
@@ -104,11 +108,35 @@ pub struct Scene {
 pub struct Counts {
     pub hits: [u32; 2],
     pub shots: [u32; 2],
+    /// Silent ones among them, and those shown that had a gun to flash at.
+    pub quiet: [u32; 2],
+    pub flashes: u32,
     pub blasts: [u32; 2],
     pub losses: [u32; 2],
     pub bled: [u32; 2],
     /// Hits by hand, also those on people we have ourselves for now.
     pub blows: [u32; 3],
+    /// Cars whose lock was made the same as over there.
+    pub locks: u32,
+    /// Alarms of cars: told, and set off for the other side.
+    pub alarms: [u32; 2],
+}
+
+/// The gun in this game that a shot shown again comes from: what we show in the
+/// hand, or for somebody with a real one that. Null for none.
+///
+/// # Safety
+/// In place of the game's scripts step, with a living shooter.
+unsafe fn muzzle(shooter: Handle, from: [f32; 3]) -> *const u8 {
+    let shown = crate::with_props(|p| unsafe { p.gun_at(from) });
+    if !shown.is_null() {
+        return shown;
+    }
+    let own = unsafe { hook::object(hook::gun(shooter, 0)) };
+    if !own.is_null() && unsafe { hook::visible(own) } {
+        return own;
+    }
+    std::ptr::null()
 }
 
 const OUT: usize = 0;
@@ -136,6 +164,8 @@ pub struct Battle {
     blows: HashMap<u32, Hit>,
     /// Whom of the host's we punched last, for when they come over just then.
     punched: Option<(Instant, Hit)>,
+    /// What hit those who are on their way to us.
+    early: Vec<Hit>,
     /// Whom of those we have we punched, and when: they hit back.
     riled: HashMap<u32, Instant>,
     /// The friend's body, and whose side it was on.
@@ -161,6 +191,13 @@ pub struct Battle {
     shown: Vec<(Instant, [f32; 3])>,
     /// What was last asked of the lamps of a car, and when.
     lit_up: HashMap<u32, (Lamps, Instant)>,
+    /// Locked cars of the other side that were opened here, and when.
+    unlocked: HashMap<u32, Instant>,
+    /// Cars of the other side whose alarm wails here: since when, and whether
+    /// they have it from us.
+    wailing: HashMap<u32, (Instant, bool)>,
+    /// Cars whose brake lamps the game leaves to us.
+    braked: Vec<u32>,
     /// Cars whose radio is asked for a station: which, how often, and when it
     /// was asked for the first and the last time.
     tuning: HashMap<u32, (u32, u32, [Instant; 2])>,
@@ -169,6 +206,9 @@ pub struct Battle {
     voices: Voices,
     marks: marks::Told,
     copies: marks::Copies,
+    stage: stage::Told,
+    their_stage: stage::Copies,
+    noise: noise::Noise,
     doors: doors::Told,
     their_doors: doors::Doors,
     swings: doors::Swings,
@@ -228,6 +268,19 @@ fn own_car(scene: &Scene, id: u32) -> Option<(Handle, *const u8)> {
     car.filter(|_| !theirs).map(|c| (c.1, c.2))
 }
 
+/// The host's street is not among the cars of a scene: the one that a lock was
+/// opened of, or whose alarm went off.
+unsafe fn street_car(scene: &Scene, told: crate::riding::Told) -> Option<(Handle, *const u8)> {
+    let (crate::riding::Told::Opened(id) | crate::riding::Told::Alarm(id)) = told else {
+        return None;
+    };
+    let theirs = scene.told.iter().any(|t| t.0 == id);
+    let car = (scene.host && !theirs && crate::crowd::is_car(id))
+        .then(|| unsafe { hook::by_number(id) })
+        .filter(|v| !v.is_null())?;
+    Some((unsafe { hook::handle(car) }, car))
+}
+
 fn differs(one: [u8; 5], other: [u8; 5]) -> bool {
     let mut both = one.iter().zip(other);
     both.any(|(a, b)| a.abs_diff(b) >= MARKED_MORE)
@@ -272,6 +325,9 @@ impl Battle {
         unsafe {
             self.common.stop();
             self.copies.clear();
+            self.their_stage.clear();
+            self.stage = stage::Told::default();
+            self.noise.clear();
             self.their_doors.clear();
             self.their_trains.clear();
             self.obey.let_go();
@@ -426,6 +482,22 @@ impl Battle {
                 self.shove.step(me, &cars, their_car);
             }
             self.copies.step();
+            let cars = [&scene.cars, &scene.car_copies];
+            let cars = || cars.into_iter().flatten();
+            let number = |c: *const u8| {
+                let known = cars().find(|k| k.2 == c).map(|k| k.0);
+                known.or_else(|| hook::number(c).filter(|n| crate::crowd::is_car(*n)))
+            };
+            let find = |id: u32| cars().find(|k| k.0 == id).map(|k| k.2);
+            if scene.host {
+                let mut spots = vec![friend];
+                spots.extend(scene.me.map(|_| place_of(&hook::matrix(me))));
+                self.stage.tell(link, &spots, &scene.things, number);
+            } else {
+                self.their_stage.step(&scene.things, find);
+            }
+            self.noise
+                .step(link, scene.host, friend, number, find, &[me, their]);
             self.their_doors.step();
             let copies = scene.copies.iter();
             // Whom the guest's game has, feels our hits there.
@@ -1008,10 +1080,12 @@ impl Battle {
                     from: s.from,
                     to: s.to,
                     weapon: s.weapon,
+                    quiet: s.quiet,
                 })
             })
             .collect();
         self.counts.shots[OUT] += shots.len() as u32;
+        self.counts.quiet[OUT] += shots.iter().filter(|s| s.quiet != 0).count() as u32;
         link.tell_shots(shots);
         for caught in blasts {
             let place = caught.blast.place;
@@ -1038,6 +1112,31 @@ impl Battle {
         }
     }
 
+    /// The guest's side: whoever the host gave us and who is ready is ours.
+    unsafe fn arrive(&mut self, link: &Link, scene: &Scene, me: *const u8) {
+        let us = scene.me.filter(|_| !me.is_null()).map(|m| m.handle);
+        for (lent, here) in crate::with_street(|s| unsafe { s.who_came(us) }) {
+            let id = lent.id;
+            if !here {
+                link.tell(&Event::Back(id, u8::MAX));
+                continue;
+            }
+            crate::say(&format!("street: {id} is ours now, {:?}", lent.about));
+            // The punch they came over for: they have to feel it.
+            let blow = self
+                .punched
+                .take_if(|(when, hit)| hit.victim == id && when.elapsed() < PUNCH_LASTS);
+            let who = scene.copies.iter().find(|c| c.1 == id).map(|c| c.0);
+            if let (Some((_, hit)), Some(who)) = (blow, who)
+                && !me.is_null()
+                && !unsafe { hook::dead(who) }
+            {
+                unsafe { hook::hurt(who, me, &hit) };
+                self.riled.entry(id).or_insert_with(Instant::now);
+            }
+        }
+    }
+
     /// What the other side told.
     unsafe fn obey(
         &mut self,
@@ -1057,29 +1156,20 @@ impl Battle {
             talk::HOST | talk::FRIEND if (who == talk::HOST) != scene.host => their,
             who => copy(who).unwrap_or(std::ptr::null()),
         };
-        for event in link.events() {
+        let early = std::mem::take(&mut self.early);
+        for event in early.into_iter().map(Event::Hit).chain(link.events()) {
             match event {
                 Event::Lend(id, group, health, about, arms) if !scene.host => {
-                    let us = scene.me.filter(|_| !me.is_null()).map(|m| m.handle);
-                    let taken = crate::with_street(|s| unsafe {
-                        s.lent(id, group, health, about, arms, us)
-                    });
-                    if taken {
-                        crate::say(&format!("street: {id} is ours now, {about:?}"));
-                        // The punch they came over for: they have to feel it.
-                        let blow = self.punched.take_if(|(when, hit)| {
-                            hit.victim == id && when.elapsed() < PUNCH_LASTS
+                    crate::with_street(|s| {
+                        s.comes(crate::street::Lent {
+                            id,
+                            group,
+                            health,
+                            about,
+                            arms,
                         });
-                        if let (Some((_, hit)), Some(who)) = (blow, copy(id))
-                            && !me.is_null()
-                            && !unsafe { hook::dead(who) }
-                        {
-                            unsafe { hook::hurt(who, me, &hit) };
-                            self.riled.entry(id).or_insert_with(Instant::now);
-                        }
-                    } else {
-                        link.tell(&Event::Back(id, u8::MAX));
-                    }
+                    });
+                    unsafe { self.arrive(link, scene, me) };
                 }
                 Event::Back(id, health) => {
                     crate::with_street(|s| {
@@ -1185,6 +1275,12 @@ impl Battle {
                         unsafe { self.feel(us, me, their, hit) };
                     }
                 }
+                // It waits for them, as they are not ready here yet.
+                Event::Hit(hit)
+                    if !scene.host && crate::with_street(|s| s.is_coming(hit.victim)) =>
+                {
+                    self.early.push(hit);
+                }
                 // On the way when they went over: the guest's game does it there.
                 Event::Hit(hit)
                     if scene.host
@@ -1216,6 +1312,12 @@ impl Battle {
                         let by = if hit.attacker == YOURS { me } else { their };
                         (Some(one.0).filter(|p| !unsafe { hook::dead(*p) }), Some(by))
                     } else {
+                        if hit.attacker == YOURS && is_person(hit.victim) {
+                            // Ours, sent on to somebody who did not come: theirs
+                            // to count after all.
+                            let attacker = MINE;
+                            link.tell(&Event::Hit(Hit { attacker, ..hit }));
+                        }
                         let who = (hit.victim == YOURS).then_some(me);
                         (who, copy(hit.attacker))
                     };
@@ -1264,6 +1366,13 @@ impl Battle {
                 }
                 Event::Mark(id, mark) if !scene.host => unsafe { self.copies.show(id, mark) },
                 Event::NoMark(id) if !scene.host => unsafe { self.copies.hide(id) },
+                Event::Piece(id, piece) if !scene.host => unsafe {
+                    self.their_stage.show(id, piece)
+                },
+                Event::NoPiece(id) if !scene.host => unsafe { self.their_stage.hide(id) },
+                Event::Noise(id, sound) if !scene.host => unsafe { self.noise.heard(id, sound) },
+                Event::NoNoise(id) if !scene.host => unsafe { self.noise.ended(id) },
+                Event::Fires(places) => self.noise.heard_fires(places),
                 Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
                 // What each carries is their own, in their own game.
                 Event::Cash(true, _) => {}
@@ -1278,7 +1387,10 @@ impl Battle {
                 Event::Say(text) => crate::talk_heard(&text),
                 Event::Take(car) => crate::robbed(car),
                 Event::Boot(boot) => crate::boot_heard(boot, link),
-                Event::Ride(told) => unsafe { self.riding.heard(told, own_car(scene, told.car())) },
+                Event::Ride(told) => unsafe {
+                    let own = own_car(scene, told.car()).or_else(|| street_car(scene, told));
+                    self.riding.heard(told, own)
+                },
                 Event::Picked(id) => crate::picked(id),
                 Event::Gone(id) => crate::item_gone(id),
                 Event::Became(old, new) => crate::with_props(|p| p.became(old, new)),
@@ -1351,6 +1463,10 @@ impl Battle {
                 // Only the host tells those.
                 Event::Mark(..)
                 | Event::NoMark(_)
+                | Event::Piece(..)
+                | Event::NoPiece(_)
+                | Event::Noise(..)
+                | Event::NoNoise(_)
                 | Event::Door(..)
                 | Event::Music(_)
                 | Event::Song(..)
@@ -1407,8 +1523,15 @@ impl Battle {
                 if let Some(age) = crate::shots::age(one.at, now) {
                     crate::meter::meters().shown.add(age);
                 }
-                unsafe { hook::fire(shooter, &shot) };
+                self.counts.quiet[IN] += u32::from(shot.quiet != 0);
+                let gun = unsafe { muzzle(shooter, shot.from) };
+                self.counts.flashes += u32::from(!gun.is_null());
+                unsafe { hook::fire(shooter, &shot, gun) };
             }
+        }
+        // After what hit them: that waits until they are among ours.
+        if !scene.host {
+            unsafe { self.arrive(link, scene, me) };
         }
     }
 
@@ -1497,14 +1620,69 @@ impl Battle {
     }
 
     /// The lamps and sirens of cars that the other side moves.
+    /// Whether the alarm of a car of the other side is to wail here. One that
+    /// went off by itself, because somebody here broke in or hit it, is told,
+    /// and wails on until the other game had the time to do it too.
+    unsafe fn alarm(&mut self, link: &Link, id: u32, car: *const u8, there: bool) -> bool {
+        const TAKES: Duration = Duration::from_secs(3);
+        if there {
+            if self.wailing.insert(id, (Instant::now(), false)).is_none() {
+                self.counts.alarms[IN] += 1;
+                crate::say(&format!("alarm: car {id:x} wails over there, here too now"));
+            }
+            return true;
+        }
+        let here = unsafe { hook::hook_locks::wails(car) };
+        match self.wailing.get(&id) {
+            None if here => {
+                self.wailing.insert(id, (Instant::now(), true));
+                self.counts.alarms[OUT] += 1;
+                crate::say(&format!("alarm: car {id:x} of theirs went off here: told"));
+                link.tell(&crate::riding::Told::Alarm(id).into());
+                true
+            }
+            Some((since, true)) if here && since.elapsed() < TAKES => true,
+            Some(_) => {
+                self.wailing.remove(&id);
+                false
+            }
+            None => false,
+        }
+    }
+
     unsafe fn lamps(&mut self, link: &Link, scene: &Scene, me: *const u8) {
         let cars = || scene.cars.iter().chain(&scene.car_copies);
         let mine = unsafe { ridden(me) };
         let mut along = false;
         let told = scene.told.iter().filter(|t| Some(t.0) != scene.ours);
+        let opened = crate::with_street(|s| s.opened());
+        self.unlocked.retain(|_, t| t.elapsed() < UNLOCKED);
+        let mut braked = Vec::with_capacity(self.braked.len());
         for (id, _, lamps) in told {
             let car = cars().find(|c| c.0 == *id && !c.2.is_null());
             let mut lamps = *lamps;
+            // Somebody gets into it: the window they broke and the lock they
+            // opened stay so, and the other side is told.
+            if lamps.locks != 0
+                && opened.contains(id)
+                && let Some((_, _, vehicle)) = car
+            {
+                let here = unsafe { hook::hook_locks::locks(*vehicle) };
+                if here == 0 && self.unlocked.insert(*id, Instant::now()).is_none() {
+                    crate::say(&format!(
+                        "lock: car {id:x} is open here, over there it is locked {}: told",
+                        lamps.locks
+                    ));
+                    link.tell(&crate::riding::Told::Opened(*id).into());
+                }
+                lamps.locks = here;
+            }
+            if self.unlocked.contains_key(id) {
+                lamps.locks = 0;
+            }
+            if let Some((_, _, vehicle)) = car {
+                lamps.alarm = unsafe { self.alarm(link, *id, *vehicle, lamps.alarm) };
+            }
             // What we do in it ourselves stays, until they did it too.
             if let Some((_, _, vehicle)) = car.filter(|c| c.2 == mine) {
                 along = true;
@@ -1517,6 +1695,10 @@ impl Battle {
                 if inside {
                     lamps.on = lamps.on & !mask | here.on & mask;
                 }
+            }
+            if let Some((_, _, vehicle)) = car {
+                unsafe { hook::hook_locks::brake_lamps_by_us(*vehicle, true) };
+                braked.push(*id);
             }
             let lamps = &lamps;
             // What this game doesn't do at once is not asked in every frame.
@@ -1531,8 +1713,20 @@ impl Battle {
             unsafe { self.tune(*id, *handle, *vehicle, [now.radio, lamps.radio]) };
             let radio = lamps.radio;
             if (Lamps { radio, ..now }) != *lamps {
+                self.counts.locks += u32::from(now.locks != lamps.locks);
                 unsafe { hook::set_lamps(*handle, *vehicle, lamps) };
                 self.lit_up.insert(*id, (*lamps, Instant::now()));
+            }
+        }
+        // The ones that are ours again brake by their own pedal.
+        for id in std::mem::replace(&mut self.braked, braked) {
+            if self.braked.contains(&id) {
+                continue;
+            }
+            let known = cars().find(|c| c.0 == id).map(|c| c.2);
+            let real = || (scene.host && is_car(id)).then(|| unsafe { hook::by_number(id) });
+            if let Some(car) = known.or_else(real).filter(|c| !c.is_null()) {
+                unsafe { hook::hook_locks::brake_lamps_by_us(car, false) };
             }
         }
         if !along {
@@ -1551,6 +1745,8 @@ impl Battle {
             }
         }
         self.lit_up
+            .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
+        self.wailing
             .retain(|id, _| scene.told.iter().any(|t| t.0 == *id));
         self.tuning.retain(|id, _| {
             scene.told.iter().any(|t| t.0 == *id) || wanted.iter().any(|w| w.0 == *id)

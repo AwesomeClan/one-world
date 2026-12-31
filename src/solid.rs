@@ -14,8 +14,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Metres around our player where the ground is there for sure.
-const NEAR: f32 = 90.0;
-const LEAVES: f32 = 110.0;
+const NEAR: f32 = 70.0;
+const LEAVES: f32 = 85.0;
 /// Next to the mod this file turns it off: cars are put in place as before.
 const NOT: &str = "one-world-placed-cars.txt";
 
@@ -48,6 +48,15 @@ const PUT_WITHIN: Duration = Duration::from_secs(20);
 const RESTS: Duration = Duration::from_secs(30);
 /// Another car this close is what it hit.
 const BESIDE: f32 = 9.0;
+/// What keeps it from its way for so long is somewhere else in the other game.
+/// If that is a car it goes through it, for so long after they are apart, but not
+/// for ever. Before, it was put back into the middle of that car, which threw it
+/// out again.
+const STUCK: Duration = Duration::from_millis(500);
+const THROUGH: Duration = Duration::from_millis(600);
+const THROUGH_MOST: Duration = Duration::from_secs(5);
+/// Closer than this they may be in each other.
+const TOUCHES: f32 = 4.5;
 /// Tyres that hardly hold: what the real ones do is in its speed already.
 const GLIDES: f32 = 0.05;
 /// Of a car on the hook: whoever sits in it may stand on the brake there.
@@ -70,6 +79,7 @@ struct Counts {
     hits: u32,
     hardest: f32,
     put: u32,
+    through: u32,
 }
 
 impl Counts {
@@ -81,20 +91,23 @@ impl Counts {
         self.hits += c.hits;
         self.hardest = self.hardest.max(c.hardest);
         self.put += c.put;
+        self.through += c.through;
     }
 
     fn say(&self, who: &str) {
         if self.fastest > 1.0 || self.hits > 0 {
             crate::say(&format!(
                 "solid: {who}: {} frames, {:.0} m/s at most, {:.3} m off on average, {:.2} at \
-                 most, {} hits, the hardest {:.1} m/s, put back {} times",
+                 most, {} hits, the hardest {:.1} m/s, put back {} times, {} frames through \
+                 other cars",
                 self.frames,
                 self.fastest,
                 self.off / self.frames.max(1) as f32,
                 self.most,
                 self.hits,
                 self.hardest,
-                self.put
+                self.put,
+                self.through
             ));
         }
     }
@@ -120,6 +133,10 @@ struct Solid {
     off: Option<Instant>,
     put: Vec<Instant>,
     placed: Option<Instant>,
+    /// Since when it is not where it belongs, however hard it is held.
+    behind: Option<Instant>,
+    /// It goes through the cars around it: since when, and when one was in it.
+    through: Option<(Instant, Instant)>,
     /// The game was asked to let it move.
     freed: Instant,
     counts: Counts,
@@ -254,6 +271,8 @@ pub unsafe fn drive(
             off: None,
             put: Vec::new(),
             placed: None,
+            behind: None,
+            through: None,
             freed: now,
             counts: Counts::default(),
             said: now,
@@ -313,7 +332,7 @@ pub unsafe fn drive(
                 c.1 != vehicle
                     && apart(place_of(&unsafe { hook::matrix(c.1) }), place_of(&is)) < BESIDE
             });
-            if beside && solid.hit.is_none_or(|t| now - t > GIVES) {
+            if beside && solid.through.is_none() && solid.hit.is_none_or(|t| now - t > GIVES) {
                 solid.hit = Some(now);
             }
             solid.counts.hits += 1;
@@ -371,6 +390,30 @@ pub unsafe fn drive(
         }
     }
     let placed = solid.placed.is_some_and(|t| now - t < RESTS);
+    if far <= OFF {
+        solid.behind = None;
+    } else if now - *solid.behind.get_or_insert(now) > STUCK || lost && !jumps {
+        solid.through.get_or_insert((now, now));
+    }
+    if let Some((begun, last)) = &mut solid.through {
+        counts.through += 1;
+        solid.hit = None;
+        for (_, other) in unsafe { hook::everyone(hook::CARS) } {
+            if other == vehicle {
+                continue;
+            }
+            let away = apart(place_of(&unsafe { hook::matrix(other) }), place_of(&is));
+            if away < BESIDE {
+                unsafe { hook::pass_through(handle, hook::handle(other)) };
+            }
+            if away < TOUCHES && now - *begun < THROUGH_MOST {
+                *last = now;
+            }
+        }
+        if now - *last > THROUGH {
+            solid.through = None;
+        }
+    }
     if jumps || lost || placed {
         // The rest of the way it goes by itself in this step.
         let from: [f32; 3] = std::array::from_fn(|i| to.place[i] - speed[i] * step);

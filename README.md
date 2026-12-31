@@ -44,6 +44,55 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.23. **Both players have to update: it does not connect to any older version.** It
+holds everything since 0.17.20. None of it has been tried in the real game yet. Make a manual
+save first, and don't let your friend drive a car you paid upgrades for until you have seen that
+it keeps them on another one.
+
+Cars:
+
+- Getting into a car shows on the other screen, with the door. Taking one from its driver no
+  longer jumps.
+- A car is locked, or needs its wires, in both games or in neither. Driving each other's car is
+  no theft.
+- You hear the engine of your friend's car as they drive it, also as a passenger.
+- Engine damage counted five times too much in the other game. Brake lights stay on, and lights
+  outside are not taken for the one inside.
+- New paint and parts from a shop show on the other screen. Car alarms wail in both games.
+
+Guns:
+
+- Silenced shots are silent for both. Shots flash at the gun. Attachments and the light on a gun
+  show on the other screen.
+
+Missions and cutscenes:
+
+- The guest gets the camera of the host's cutscenes. The scene itself does not run in the
+  guest's game.
+- Crates, barriers and other things a mission puts into the world are there for the guest. The
+  guest can't pick them up.
+- Alarms and machines that the host's scripts let sound, such as in a bank, sound for the guest.
+
+People and the world:
+
+- Phones, cups and bags in people's hands, and the parachute of your friend.
+- Fire on the ground burns in both games.
+- Rain, wind, waves, wet ground and the date are the host's.
+- Next to your friend's name it says when they are paused, in the map, taking a photo or loading.
+- Your friend's own marker shows on your map.
+
+Network:
+
+- Less is sent and it arrives sooner. A lost message holds up only itself, and cars are shown
+  where they are now. If that looks wrong, an empty file `one-world-late-cars.txt` in the `mods`
+  folder of that PC turns it off.
+- What is sent is read back first: one wrong number no longer costs the whole message.
+- The counting of the game's functions is off. An empty file `one-world-code-log.txt` turns it
+  on; `one-world-no-code-log.txt` means nothing any more.
+
+Not there yet: the sound and magazine of reloading, taser, gas, extinguisher, petrol, sticky
+charges and weapons on cars.
+
 New in 0.17.20. Both players have to update: it does not connect to 0.17.18 or older. None of it
 has been tried in the real game yet:
 
@@ -432,7 +481,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.20`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.23`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

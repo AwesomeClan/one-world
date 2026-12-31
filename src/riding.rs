@@ -37,12 +37,20 @@ pub enum Told {
     Inside(u32, u64, u64),
     /// Which windows this is about, and which of them are down.
     Windows(u32, u8, u8),
+    /// It was locked, and somebody got it open.
+    Opened(u32),
+    /// Somebody set its alarm off.
+    Alarm(u32),
 }
 
 impl Told {
     pub fn car(&self) -> u32 {
         match self {
-            Told::Dial(car, _) | Told::Inside(car, ..) | Told::Windows(car, ..) => *car,
+            Told::Dial(car, _)
+            | Told::Inside(car, ..)
+            | Told::Windows(car, ..)
+            | Told::Opened(car)
+            | Told::Alarm(car) => *car,
         }
     }
 
@@ -64,6 +72,14 @@ impl Told {
                 out.extend(car.to_le_bytes());
                 out.extend([*which, *down]);
             }
+            Told::Opened(car) => {
+                out.push(70);
+                out.extend(car.to_le_bytes());
+            }
+            Told::Alarm(car) => {
+                out.push(71);
+                out.extend(car.to_le_bytes());
+            }
         }
     }
 
@@ -82,6 +98,8 @@ impl Told {
                 let [which, down] = r.take()?;
                 Some(Told::Windows(car, which, down & which))
             }
+            70 => Some(Told::Opened(car)),
+            71 => Some(Told::Alarm(car)),
             _ => None,
         }
     }
@@ -196,6 +214,48 @@ struct Ride {
     car: u32,
     dial: Shared<u32>,
     lamps: Shared<u64>,
+    switched: Switched,
+}
+
+/// The lamps we told of in one ride. The game switches some of them itself, and
+/// not alike where one drives and where one rides along: no hand did that, and
+/// telling it made them go on and off for as long as the ride went.
+struct Switched {
+    often: [u8; 64],
+    on: u64,
+    /// Those the game switches: the driver's counts.
+    game: u64,
+}
+
+impl Default for Switched {
+    fn default() -> Self {
+        Switched {
+            often: [0; 64],
+            on: 0,
+            game: 0,
+        }
+    }
+}
+
+impl Switched {
+    /// Nobody switches the same lamp so often in one ride.
+    const MOST: u8 = 4;
+
+    /// `which` are to be `on`: what is left of that, and is worth telling.
+    pub fn by_hand(&mut self, which: u64, on: u64) -> u64 {
+        for lamp in (0..64).filter(|l| which >> l & 1 != 0) {
+            let bit = 1u64 << lamp;
+            let often = &mut self.often[lamp];
+            // The same as the last time: it went back by itself.
+            let same = *often > 0 && (self.on ^ on) & bit == 0;
+            *often = often.saturating_add(1);
+            if same || *often > Self::MOST {
+                self.game |= bit;
+            }
+        }
+        self.on = self.on & !which | on & which;
+        which & !self.game
+    }
 }
 
 #[derive(Default)]
@@ -235,6 +295,7 @@ impl Riding {
                 car,
                 dial: Shared::new(here.radio, now),
                 lamps: Shared::new(here.on & mask, now),
+                switched: Switched::default(),
             });
             note(&format!("we ride along in car {car:x}"));
         }
@@ -256,9 +317,19 @@ impl Riding {
             )),
             _ => {}
         }
+        let mask = mask & !ride.switched.game;
         let (on, their_on) = (here.on & mask, theirs.on & mask);
         let lamps = ride.lamps.step(on, their_on, now);
         match lamps {
+            Do::Tell if ride.switched.by_hand(on ^ their_on, on) != on ^ their_on => {
+                let game = ride.switched.game;
+                note(&format!(
+                    "lamps {game:x} inside car {car:x} are switched by the game, not by us: the \
+                     friend's count from now on"
+                ));
+                ride.lamps = Shared::new(on & !game, now);
+                return [matches!(dial, Do::Ours | Do::Tell), false];
+            }
             Do::Tell => {
                 note(&format!(
                     "we switch lamps inside car {car:x}: {:x} of {mask:x} are on now; told",
@@ -317,6 +388,23 @@ impl Riding {
                 ));
                 unsafe { roll(handle, which, down) };
             }
+            (Told::Opened(car), Some((handle, vehicle))) => {
+                let was = unsafe { hook::hook_locks::locks(vehicle) };
+                note(&format!(
+                    "lock: the friend got car {car:x} open, here it was locked {was}: open now"
+                ));
+                unsafe { hook::hook_locks::set_locks(handle, vehicle, 0) };
+            }
+            (Told::Opened(car), None) => missing(car, "opened the lock"),
+            (Told::Alarm(car), Some((handle, vehicle))) => {
+                note(&format!("alarm: the friend set the one of car {car:x} off"));
+                unsafe {
+                    if !hook::hook_locks::wails(vehicle) {
+                        hook::hook_locks::wail(handle, vehicle, true);
+                    }
+                }
+            }
+            (Told::Alarm(car), None) => missing(car, "set off the alarm"),
             (Told::Windows(car, which, down), None) => {
                 note(&format!(
                     "windows of car {car:x} that are down there: {down:x} of {which:x}"

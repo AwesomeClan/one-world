@@ -52,6 +52,7 @@ pub struct Host {
     pub mission: bool,
     /// The friend is close enough for a scene neither of the two is in.
     pub near: bool,
+    pub picture: crate::hook::hook_scenes::Picture,
     pub chosen: bool,
     /// What the camera says can be one.
     pub good: bool,
@@ -83,8 +84,9 @@ pub fn host(is: Host, away: Option<f32>, shot: Option<(Place, Place, f32)>) {
         format!("; from {}, turned {}, {wide:.0} wide", at(place), at(turn))
     });
     crate::say(&format!(
-        "camera: {what}; we have a part: {}, the friend: {}, others: {}, mission: {}, the friend is {} away, \
-         near enough: {}{seen}; at {}",
+        "camera: {what}; it is {}; we have a part: {}, the friend: {}, others: {}, mission: {}, the friend is \
+         {} away, near enough: {}{seen}; at {}",
+        is.picture.name(),
         is.we_act,
         is.friend_acts,
         is.others,
@@ -115,6 +117,32 @@ pub fn sent(with: bool) {
         ));
         *sent = 0;
     }
+}
+
+/// The scenes of the story that play in this game: said when one begins and
+/// when it is over, on both PCs, to see whether the two are the same.
+pub fn plays(now: &[crate::hook::hook_scenes::Plays]) {
+    use crate::hook::hook_scenes::Plays;
+    static WAS: Mutex<Vec<Plays>> = Mutex::new(Vec::new());
+    const MOST: usize = 12;
+    let mut was = WAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let has = |all: &[Plays], one: &Plays| all.iter().any(|p| p.own == one.own);
+    let say = |what: &str, one: &Plays| {
+        crate::say(&format!(
+            "scene: {:08x} {what} at {:.1} s of it (number {} here); at {}",
+            one.name,
+            one.seconds,
+            one.own,
+            clock()
+        ));
+    };
+    for one in now.iter().filter(|p| !has(&was, p)).take(MOST) {
+        say("plays", one);
+    }
+    for one in was.iter().filter(|p| !has(now, p)).take(MOST) {
+        say("is over", one);
+    }
+    *was = now.to_vec();
 }
 
 /// The guest: what is in the friend's moment that this frame plays back, which

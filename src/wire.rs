@@ -1,10 +1,12 @@
 //! What goes over the network. Everything that comes in is checked here: the
 //! rest of the mod only sees numbers in a sane range.
 
-use crate::car::{self, Car, Lamps, MOST_WHEELS, Seat, Slip};
+use crate::car::{self, Car, Lamps, MOST_WHEELS, Motor, Seat, Slip};
 use crate::fight::Hurt;
+use crate::fits::Fit;
 use crate::skeleton::{Bone, MOST_PIECES, Piece, SIZE, Source};
-use crate::world::{MOST_GOAL, MOST_STARS, Weather, World};
+use crate::squeeze::{Moment, Run};
+use crate::world::{MOST_GOAL, MOST_STARS, Sky, Weather, World};
 
 /// Data per packet, so that no router has to split one.
 pub const PART: usize = 1120;
@@ -27,6 +29,8 @@ const CAR_STEP: f32 = 0.0005;
 pub const MOST_WORN: usize = 255;
 pub const MOST_MARKS: usize = 64;
 pub const MOST_THINGS: usize = 24;
+/// Of parts on one car.
+pub const MOST_FITTED: usize = 128;
 
 #[derive(Debug, PartialEq)]
 pub enum Packet<'a> {
@@ -67,14 +71,24 @@ pub enum Packet<'a> {
         index: u32,
         data: &'a [u8],
     },
-    /// What must arrive, sent again until the other side says it did.
+    /// What must arrive, sent again until the other side says it did: nothing
+    /// before `oldest` comes any more.
     Events {
+        oldest: u32,
         first: u32,
         count: u8,
         data: &'a [u8],
     },
-    /// All events before this one are here.
-    Got(u32),
+    /// All events before `next` are here, and those after it whose bit is set.
+    Got {
+        next: u32,
+        more: u64,
+    },
+    /// A moment came in whole and is of use.
+    Took {
+        street: bool,
+        number: u32,
+    },
     /// Shots to be seen and heard, see `shots`: nothing before `oldest` comes
     /// any more.
     Shots {
@@ -132,6 +146,8 @@ pub struct Player {
     pub parts: Option<Source>,
     /// The wheels of their car that slide or spin over the ground.
     pub slips: Vec<Slip>,
+    /// What the engine of the car they drive does, for its sound.
+    pub motor: Option<Motor>,
     pub clothes: Clothes,
     /// What they hold, carry or have dropped.
     pub things: Vec<Thing>,
@@ -143,6 +159,10 @@ pub struct Player {
     pub shot: Option<Film>,
     /// The host's story has the screen black.
     pub dark: bool,
+    /// Where they put their own marker on the map.
+    pub marker: Option<[f32; 3]>,
+    /// What a shop fitted to one of the cars, one car after the other.
+    pub fitted: Option<Fit>,
 }
 
 /// Where somebody stands or sits on a train, seen from the carriage: the
@@ -195,6 +215,11 @@ pub struct Thing {
     pub away: bool,
     /// What it is as a weapon, once it lies there for whoever takes it.
     pub gun: Option<Gun>,
+    /// The same for one that somebody carries, without the bullets in it: only
+    /// for what it looks like.
+    pub arm: Option<Gun>,
+    /// The light on it is on.
+    pub lit: bool,
 }
 
 /// Everything the game needs to make the same weapon once more.
@@ -207,7 +232,7 @@ pub struct Gun {
     pub parts: [u32; GUN_PARTS],
 }
 
-pub const GUN_PARTS: usize = 8;
+pub const GUN_PARTS: usize = 12;
 
 /// What someone wears, in the game's own numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -297,15 +322,27 @@ pub fn write(packet: &Packet) -> Vec<u8> {
             out.extend(index.to_le_bytes());
             out.extend(*data);
         }
-        Packet::Events { first, count, data } => {
+        Packet::Events {
+            oldest,
+            first,
+            count,
+            data,
+        } => {
             out.push(8);
+            out.extend(oldest.to_le_bytes());
             out.extend(first.to_le_bytes());
             out.push(*count);
             out.extend(*data);
         }
-        Packet::Got(next) => {
+        Packet::Got { next, more } => {
             out.push(9);
             out.extend(next.to_le_bytes());
+            out.extend(more.to_le_bytes());
+        }
+        Packet::Took { street, number } => {
+            out.push(16);
+            out.push((*street).into());
+            out.extend(number.to_le_bytes());
         }
         Packet::Shots { oldest, data } => {
             out.push(10);
@@ -370,11 +407,19 @@ pub fn read(bytes: &[u8]) -> Option<Packet<'_>> {
             data: r.0,
         }),
         8 => Some(Packet::Events {
+            oldest: u32::from_le_bytes(r.take()?),
             first: u32::from_le_bytes(r.take()?),
             count: r.byte()?,
             data: r.0,
         }),
-        9 => r.take().map(|b| Packet::Got(u32::from_le_bytes(b))),
+        9 => Some(Packet::Got {
+            next: u32::from_le_bytes(r.take()?),
+            more: u64::from_le_bytes(r.take()?),
+        }),
+        16 => Some(Packet::Took {
+            street: r.byte()? != 0,
+            number: u32::from_le_bytes(r.take()?),
+        }),
         10 => Some(Packet::Shots {
             oldest: u32::from_le_bytes(r.take()?),
             data: r.0,
@@ -425,6 +470,12 @@ fn part(mut r: Reader<'_>, street: bool) -> Option<Packet<'_>> {
 
 /// A player as bytes.
 pub fn pack(p: &Player) -> Vec<u8> {
+    moment(p).bytes
+}
+
+/// The same, with where the bones are in it.
+pub fn moment(p: &Player) -> Moment {
+    let mut runs = Vec::new();
     let bones = |s: &Source| s.slots.len() * 13;
     let mut out = Vec::with_capacity(256 + bones(&p.body) + p.parts.as_ref().map_or(0, bones));
     for v in p.place.iter().chain([&p.heading]) {
@@ -477,24 +528,7 @@ pub fn pack(p: &Player) -> Vec<u8> {
     }
     let things = &p.things[..p.things.len().min(MOST_THINGS)];
     out.push(things.len() as u8);
-    for t in things {
-        out.extend(t.id.to_le_bytes());
-        out.extend(t.model.to_le_bytes());
-        for v in t.place.iter().chain(&t.turn) {
-            out.extend(v.to_le_bytes());
-        }
-        out.extend(t.carry.to_le_bytes());
-        out.extend(t.turns.to_le_bytes());
-        out.push(t.tint);
-        out.push(u8::from(t.yours) | u8::from(t.away) << 1 | u8::from(t.gun.is_some()) << 2);
-        if let Some(gun) = &t.gun {
-            out.extend(gun.kind.to_le_bytes());
-            out.extend(gun.loaded.to_le_bytes());
-            for part in gun.parts {
-                out.extend(part.to_le_bytes());
-            }
-        }
-    }
+    things.iter().for_each(|t| pack_thing(&mut out, t));
     out.push(u8::from(p.ride.is_some()));
     if let Some(ride) = &p.ride {
         out.extend(ride.train.to_le_bytes());
@@ -503,10 +537,30 @@ pub fn pack(p: &Player) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     }
+    out.push(p.marker.is_some().into());
+    for v in p.marker.iter().flatten() {
+        out.extend(v.to_le_bytes());
+    }
+    let fitted = p.fitted.as_ref();
+    let fitted = fitted.filter(|f| f.on.len() <= MOST_FITTED && f.off.len() <= MOST_FITTED);
+    out.push(fitted.map_or(0, |f| if f.all { 1 } else { 2 }));
+    if let Some(fit) = fitted {
+        out.extend(fit.car.to_le_bytes());
+        for names in [&fit.on, &fit.off] {
+            out.push(names.len() as u8);
+            for name in names {
+                out.extend(name.to_le_bytes());
+            }
+        }
+    }
     let slips = &p.slips[..p.slips.len().min(MOST_WHEELS)];
     out.push(slips.len() as u8);
     for slip in slips {
         slip.pack(&mut out);
+    }
+    out.push(p.motor.is_some().into());
+    if let Some(motor) = &p.motor {
+        motor.pack(&mut out);
     }
     if let Some(world) = &p.world {
         out.push(world.weather.is_some().into());
@@ -517,13 +571,23 @@ pub fn pack(p: &Player) -> Vec<u8> {
         }
         out.extend(world.pace.to_le_bytes());
         out.push(world.stars);
+        let sky = &world.sky;
+        for v in [sky.rain, sky.wind, sky.water, sky.waves]
+            .iter()
+            .chain(&sky.wet)
+        {
+            out.extend(v.to_le_bytes());
+        }
+        for v in sky.date {
+            out.extend((v.min(u16::MAX.into()) as u16).to_le_bytes());
+        }
         let goal = &world.goal[..world.goal.len().min(MOST_GOAL)];
         out.extend((goal.len() as u16).to_le_bytes());
         out.extend(goal);
     }
-    pack_pose(&mut out, &p.body, STEP);
+    runs.push(pack_pose(&mut out, &p.body, STEP));
     if let Some(parts) = parts {
-        pack_pose(&mut out, parts, CAR_STEP);
+        runs.push(pack_pose(&mut out, parts, CAR_STEP));
     }
     if let Some(shot) = &p.shot {
         let you = shot.you.as_ref().filter(|y| fits(&&y.body));
@@ -541,7 +605,7 @@ pub fn pack(p: &Player) -> Vec<u8> {
             {
                 out.extend(v.to_le_bytes());
             }
-            pack_pose(&mut out, &you.body, STEP);
+            runs.push(pack_pose(&mut out, &you.body, STEP));
         }
     }
     if let Some(id) = p.aim {
@@ -556,7 +620,81 @@ pub fn pack(p: &Player) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     }
-    out
+    Moment { bytes: out, runs }
+}
+
+/// What can go without the rest being wrong, with its name for the log.
+type Leave = (&'static str, fn(&mut Player));
+const LEAVES: [Leave; 11] = [
+    ("things", |p| p.things.retain(is_thing)),
+    ("marker", |p| p.marker = None),
+    ("parts fitted", |p| p.fitted = None),
+    ("trailer", |p| p.trailer = None),
+    ("aim", |p| p.aim = None),
+    ("ride", |p| p.ride = None),
+    ("wheels", |p| p.slips.clear()),
+    ("engine", |p| p.motor = None),
+    ("world", |p| p.world = None),
+    ("picture", |p| p.shot = None),
+    ("car", |p| {
+        (p.car, p.seat, p.parts, p.trailer) = (None, None, None, None);
+        p.slips.clear();
+        p.motor = None;
+    }),
+];
+
+fn is_thing(thing: &Thing) -> bool {
+    let mut one = Vec::new();
+    pack_thing(&mut one, thing);
+    unpack_thing(&mut Reader(&one)).is_some()
+}
+
+/// The same as `moment`, but read back first, by the rules of the other side:
+/// one wrong number would have them throw all of it away. What is wrong stays
+/// here, the rest goes. `false` when nothing helps.
+pub fn sure_moment(mut p: Player) -> (Moment, bool) {
+    let good = |m: &Moment| unpack(&m.bytes).is_some();
+    let whole = moment(&p);
+    if good(&whole) {
+        return (whole, true);
+    }
+    // One alone, if that is enough, or else one after the other.
+    let mut left: Vec<&str> = Vec::new();
+    let mut out = LEAVES.iter().find_map(|(name, leave)| {
+        let mut less = p.clone();
+        leave(&mut less);
+        let less = moment(&less);
+        good(&less).then(|| {
+            left.push(name);
+            less
+        })
+    });
+    if out.is_none() {
+        for (name, leave) in &LEAVES {
+            leave(&mut p);
+            left.push(name);
+            let less = moment(&p);
+            if good(&less) {
+                out = Some(less);
+                break;
+            }
+        }
+    }
+    let told = out.is_some();
+    unsure(&match told {
+        true => format!("TROUBLE: ours can't be read as it is, left out: {left:?}"),
+        false => "TROUBLE: ours can't be read at all".into(),
+    });
+    (out.unwrap_or(whole), told)
+}
+
+/// For the log, but not all of a flood.
+pub(crate) fn unsure(what: &str) {
+    const MOST: u32 = 40;
+    static MANY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if MANY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MOST {
+        crate::say(what);
+    }
 }
 
 /// How many bones of it go out: those of clothes and hair only all together.
@@ -568,7 +706,7 @@ fn sent(from: &Source) -> usize {
     }
 }
 
-fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
+fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) -> Run {
     let bones = sent(from);
     out.extend((bones as u16).to_le_bytes());
     out.extend((from.base_bones.min(bones) as u16).to_le_bytes());
@@ -593,6 +731,11 @@ fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
                 .fold(0, |m, b| m | 1 << (b - eight)),
         );
     }
+    let mut run = Run {
+        at: out.len(),
+        body: 0,
+        worn: 0,
+    };
     for (at, bone) in (0..bones).filter_map(|b| Some((b, known(b)?))) {
         out.extend(&pack_turn([bone[0], bone[1], bone[2], bone[3]]).to_le_bytes()[..6]);
         for v in &bone[4..7] {
@@ -603,8 +746,12 @@ fn pack_pose(out: &mut Vec<u8>, from: &Source, step: f32) {
             for v in &bone[SIZE] {
                 out.extend(((v * SIZES).round() as u16).to_le_bytes());
             }
+            run.worn += 1;
+        } else {
+            run.body += 1;
         }
     }
+    run
 }
 
 pub fn unpack(bytes: &[u8]) -> Option<Player> {
@@ -653,10 +800,40 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         1 => Some(unpack_ride(&mut r)?),
         _ => return None,
     };
+    let marker = match r.byte()? {
+        0 => None,
+        1 => Some([r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?]),
+        _ => return None,
+    };
+    let fitted = match r.byte()? {
+        0 => None,
+        what @ (1 | 2) => {
+            let car = u32::from_le_bytes(r.take()?);
+            let mut names = || {
+                let many = r.byte().filter(|n| usize::from(*n) <= MOST_FITTED)?;
+                (0..many)
+                    .map(|_| Some(u32::from_le_bytes(r.take()?)))
+                    .collect::<Option<Vec<u32>>>()
+            };
+            let (on, off) = (names()?, names()?);
+            Some(Fit {
+                car,
+                all: what == 1,
+                on,
+                off,
+            })
+        }
+        _ => return None,
+    };
     let slips = r.byte().filter(|n| usize::from(*n) <= MOST_WHEELS)?;
     let slips = (0..slips)
         .map(|_| Slip::read(&mut r))
         .collect::<Option<_>>()?;
+    let motor = match r.byte()? {
+        0 => None,
+        1 => Some(Motor::read(&mut r)?),
+        _ => return None,
+    };
     let world = if has & 8 != 0 {
         Some(unpack_world(&mut r)?)
     } else {
@@ -715,12 +892,15 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         body,
         parts,
         slips,
+        motor,
         clothes,
         things,
         world,
         shot,
         dark: has & 128 != 0,
         ride,
+        marker,
+        fitted,
     })
 }
 
@@ -767,6 +947,7 @@ fn unpack_world(r: &mut Reader) -> Option<World> {
     };
     let pace = part(r)?;
     let stars = r.byte().filter(|s| *s <= MOST_STARS)?;
+    let sky = unpack_sky(r)?;
     let long = usize::from(u16::from_le_bytes(r.take()?));
     let (goal, rest) = r.0.split_at_checked(long)?;
     r.0 = rest;
@@ -775,7 +956,31 @@ fn unpack_world(r: &mut Reader) -> Option<World> {
         pace,
         goal: goal.to_vec(),
         stars,
+        sky,
     })
+}
+
+fn unpack_sky(r: &mut Reader) -> Option<Sky> {
+    let [rain, wind, water, waves] = [
+        r.float(100.0)?,
+        r.float(100.0)?,
+        r.float(100.0)?,
+        r.float(100.0)?,
+    ];
+    let wet = [r.float(100.0)?, r.float(100.0)?];
+    let mut date = [0; 3];
+    for v in &mut date {
+        *v = u16::from_le_bytes(r.take()?).into();
+    }
+    let sky = Sky {
+        rain,
+        wind,
+        water,
+        waves,
+        wet,
+        date,
+    };
+    Some(sky.sane())
 }
 
 fn unpack_ride(r: &mut Reader) -> Option<Ride> {
@@ -786,6 +991,50 @@ fn unpack_ride(r: &mut Reader) -> Option<Ride> {
         place: [r.float(60.0)?, r.float(60.0)?, r.float(60.0)?],
         turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
     })
+}
+
+fn pack_thing(out: &mut Vec<u8>, t: &Thing) {
+    out.extend(t.id.to_le_bytes());
+    out.extend(t.model.to_le_bytes());
+    for v in t.place.iter().chain(&t.turn) {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(t.carry.to_le_bytes());
+    out.extend(t.turns.to_le_bytes());
+    out.push(t.tint);
+    out.push(
+        u8::from(t.yours)
+            | u8::from(t.away) << 1
+            | u8::from(t.gun.is_some()) << 2
+            | u8::from(t.arm.is_some()) << 3
+            | u8::from(t.lit) << 4,
+    );
+    for gun in [&t.gun, &t.arm].into_iter().flatten() {
+        pack_gun(out, gun);
+    }
+}
+
+fn pack_gun(out: &mut Vec<u8>, gun: &Gun) {
+    out.extend(gun.kind.to_le_bytes());
+    out.extend(gun.loaded.to_le_bytes());
+    let count = gun.parts.iter().rposition(|p| *p != 0).map_or(0, |i| i + 1);
+    out.push(count as u8);
+    for part in &gun.parts[..count] {
+        out.extend(part.to_le_bytes());
+    }
+}
+
+fn unpack_gun(r: &mut Reader) -> Option<Gun> {
+    let mut gun = Gun {
+        kind: u32::from_le_bytes(r.take()?),
+        loaded: u16::from_le_bytes(r.take()?),
+        ..Gun::default()
+    };
+    let count = r.byte().filter(|n| usize::from(*n) <= GUN_PARTS)?;
+    for part in &mut gun.parts[..count.into()] {
+        *part = u32::from_le_bytes(r.take()?);
+    }
+    Some(gun)
 }
 
 fn unpack_thing(r: &mut Reader) -> Option<Thing> {
@@ -800,19 +1049,16 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
         yours: false,
         away: false,
         gun: None,
+        arm: None,
+        lit: false,
     };
     let what = r.byte()?;
-    (thing.yours, thing.away) = (what & 1 != 0, what & 2 != 0);
+    (thing.yours, thing.away, thing.lit) = (what & 1 != 0, what & 2 != 0, what & 16 != 0);
     if what & 4 != 0 {
-        let mut gun = Gun {
-            kind: u32::from_le_bytes(r.take()?),
-            loaded: u16::from_le_bytes(r.take()?),
-            ..Gun::default()
-        };
-        for part in &mut gun.parts {
-            *part = u32::from_le_bytes(r.take()?);
-        }
-        thing.gun = Some(gun).filter(|g| g.kind != 0);
+        thing.gun = Some(unpack_gun(r)?).filter(|g| g.kind != 0);
+    }
+    if what & 8 != 0 {
+        thing.arm = Some(unpack_gun(r)?).filter(|g| g.kind != 0);
     }
     (thing.id != 0 && thing.model != 0).then_some(thing)
 }

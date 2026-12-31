@@ -7,7 +7,7 @@ use crate::wire::Reader;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const BYTES: usize = 40;
+const BYTES: usize = 44;
 /// Shots in one message, behind the number of the oldest.
 pub const MOST: usize = (crate::wire::PART - 4) / BYTES;
 /// How far the numbers on the way lie apart at most: the answer has a bit for
@@ -19,8 +19,13 @@ const MOST_WAITING: usize = 256;
 const MOST_HERE: usize = 256;
 /// Later than this a shot is no shot any more: nobody sends or shows it.
 pub const LIFE: Duration = Duration::from_millis(1500);
-/// Without an answer for this long one goes out again.
+/// Without an answer for this long something goes out again.
 const AGAIN: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(250)];
+
+/// The same, by how long it takes there and back.
+pub fn patience(round_trip: Duration) -> Duration {
+    (round_trip + round_trip / 2).clamp(AGAIN[0], AGAIN[1])
+}
 
 /// A shot with its number and when it was fired, in thousandths of a second by
 /// the clock both games share, 0 when that is not known.
@@ -50,8 +55,9 @@ fn pack(out: &mut Vec<u8>, one: &Numbered) {
         from,
         to,
         weapon,
+        quiet,
     } = one.shot;
-    for word in [one.id, one.at, shooter, weapon] {
+    for word in [one.id, one.at, shooter, weapon, quiet] {
         out.extend(word.to_le_bytes());
     }
     for v in from.into_iter().chain(to) {
@@ -105,7 +111,7 @@ impl ShotsOut {
         self.waiting.retain(|w| now - w.since < LIFE);
         self.sent.given_up += (before - self.waiting.len()) as u32;
         let oldest = self.waiting.front()?.one.id;
-        let again = (round_trip + round_trip / 2).clamp(AGAIN[0], AGAIN[1]);
+        let again = patience(round_trip);
         let due = self
             .waiting
             .iter_mut()
@@ -185,7 +191,7 @@ impl ShotsIn {
         let mut come = Come::default();
         let mut r = Reader(bytes);
         while !r.0.is_empty() {
-            let [id, at, shooter, weapon] = r.words()?;
+            let [id, at, shooter, weapon, quiet] = r.words()?;
             let [a, b, c, x, y, z] = r.words()?.map(f32::from_bits);
             let one = Numbered {
                 id,
@@ -195,6 +201,7 @@ impl ShotsIn {
                     from: [a, b, c],
                     to: [x, y, z],
                     weapon,
+                    quiet,
                 },
             };
             match self.note(id) {

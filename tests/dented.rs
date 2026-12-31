@@ -49,9 +49,9 @@ fn share(from: &mut Car, to: &mut Car, ours: bool) -> usize {
         assert!(dent.is_good() && dent.moves.len() <= MOST_MOVES);
         let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
         out.add(&Event::Dent(7, dent));
-        let (first, count, bytes) = out.send(Instant::now()).unwrap();
-        assert!(count == 1 && bytes.len() < 850, "{}", bytes.len());
-        inbox.add(first, count, &bytes).unwrap();
+        let sent = out.send(Instant::now(), Duration::ZERO).unwrap();
+        assert!(sent.count == 1 && sent.data.len() < 850, "{sent:?}");
+        inbox.add(sent.oldest, sent.first, sent.count, &sent.data);
         let [Event::Dent(7, dent)] = &inbox.take()[..] else {
             panic!("not what was sent");
         };
@@ -293,8 +293,8 @@ fn send(told: (bool, Off), to: &mut Wreck, now: Instant) {
     let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
     let event = Event::Shed(7, told.0, told.1);
     out.add(&event);
-    let (first, count, bytes) = out.send(now).unwrap();
-    inbox.add(first, count, &bytes).unwrap();
+    let sent = out.send(now, Duration::ZERO).unwrap();
+    inbox.add(sent.oldest, sent.first, sent.count, &sent.data);
     assert_eq!(inbox.take(), std::slice::from_ref(&event));
     if let Event::Shed(_, anew, off) = event {
         to.shed.heard(anew, &off, now);
@@ -418,8 +418,8 @@ fn news_of_parts_that_make_no_sense_are_refused() {
     let good = |event: Event| {
         let (mut out, mut inbox) = (Outbox::default(), Inbox::default());
         out.add(&event);
-        let (first, count, bytes) = out.send(Instant::now()).unwrap();
-        inbox.add(first, count, &bytes);
+        let sent = out.send(Instant::now(), Duration::ZERO).unwrap();
+        inbox.add(sent.oldest, sent.first, sent.count, &sent.data);
         inbox.take() == [event]
     };
     assert!(good(Event::Shed(7, false, (0..MOST_GROUPS).collect())));

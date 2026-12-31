@@ -46,6 +46,8 @@ fn walker(seconds: f64) -> Player {
     Player {
         trailer: None,
         aim: None,
+        marker: None,
+        fitted: None,
         place: [
             (-1300.0 + 5.0 * round.cos()) as f32,
             (1500.0 + 5.0 * round.sin()) as f32,
@@ -75,6 +77,7 @@ fn walker(seconds: f64) -> Player {
         dark: false,
         ride: None,
         slips: Vec::new(),
+        motor: None,
     }
 }
 
@@ -102,6 +105,8 @@ fn everything_arrives_as_it_was() {
         on: 1 << 63 | 5,
         siren: 5,
         engine: true,
+        locks: 0,
+        alarm: false,
     };
     c.hurt = Hurt {
         parts: [200, 3, 0],
@@ -132,6 +137,8 @@ fn everything_arrives_as_it_was() {
             yours: true,
             away: false,
             gun: None,
+            arm: None,
+            lit: false,
         })
         .collect();
     p.slips = (0..4).map(slip).collect();
@@ -146,6 +153,7 @@ fn everything_arrives_as_it_was() {
         pace: 0.5,
         goal: vec![b'x'; 511],
         stars: 6,
+        sky: Default::default(),
     });
     let bytes = wire::pack(&p);
     println!("the most there is: {} bytes", bytes.len());
@@ -240,6 +248,7 @@ fn the_world_follows_the_host() {
                 Act::NoGoal => here.goal.clear(),
                 Act::FreeWeather => {}
                 Act::Stars(s) => here.stars = *s,
+                Act::Sky(_) => {}
             }
         }
         (acts.len(), follow.is_idle())
@@ -250,6 +259,7 @@ fn the_world_follows_the_host() {
         pace: 0.4,
         goal: b"Get in the car".to_vec(),
         stars: 3,
+        sky: Default::default(),
     };
     assert_eq!(run(Some(&host), &mut here), (4, false));
     assert_eq!(here, host);
@@ -346,6 +356,8 @@ fn things_go_along() {
             yours: true,
             away: false,
             gun: None,
+            arm: None,
+            lit: false,
         }];
         p
     };
@@ -1085,6 +1097,7 @@ fn passer(id: u32, seconds: f64, away: f32) -> Raw {
                 marks: vec![[1, 2, 3]; 4],
             },
             held: (id == 2).then_some(GUN),
+            holds: Vec::new(),
             burning: id == 4,
             carried: false,
             with: Default::default(),
@@ -1211,6 +1224,7 @@ fn people_and_cars_move_smoothly() {
             seat: None,
             what: Some((6, Clothes::default())),
             held: None,
+            holds: Vec::new(),
             burning: false,
             carried: false,
             with: Default::default(),
@@ -1347,6 +1361,7 @@ fn hits_arrive_once_and_in_order() {
         from: [1.0, 2.0, 3.0],
         to: [50.0, 2.0, 3.0],
         weapon: 5,
+        quiet: 0,
     };
     host.tell_shots([shot; 3]);
     let mut shots = Vec::new();

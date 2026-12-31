@@ -17,6 +17,8 @@ fn friend(x: f32) -> Player {
     Player {
         trailer: None,
         aim: None,
+        marker: None,
+        fitted: None,
         place: [x, 0.0, 10.0],
         health: 255,
         burning: false,
@@ -40,6 +42,7 @@ fn friend(x: f32) -> Player {
         dark: false,
         ride: None,
         slips: Vec::new(),
+        motor: None,
     }
 }
 

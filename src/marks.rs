@@ -123,7 +123,9 @@ impl Copies {
     /// # Safety
     /// See `hook::set_clock`.
     pub unsafe fn step(&mut self) {
-        unsafe { self.keep(|c| c.3.elapsed() < OLD) };
+        if !crate::bars::friend_waits() {
+            unsafe { self.keep(|c| c.3.elapsed() < OLD) };
+        }
     }
 
     /// # Safety
@@ -143,13 +145,16 @@ impl Copies {
     }
 }
 
-/// What is written at the friend's dot.
-const FRIEND: &CStr = c"Friend";
+/// How the friend's dot looks and what is written at it; and the same for the
+/// marker they put on the map.
+const DOT: (&str, &CStr) = ("blip_style_friendly", c"Friend");
+const MARKER: (&str, &CStr) = ("blip_style_waypoint", c"Friend's marker");
 /// Before the game is asked for a dot once more.
 const ASKS: Duration = Duration::from_secs(2);
 
-/// The friend's dot on both maps.
+/// The friend's dot on both maps, or their marker.
 pub struct Dot {
+    looks: (&'static str, &'static CStr),
     own: Option<u32>,
     asked: Option<Instant>,
 }
@@ -157,6 +162,15 @@ pub struct Dot {
 impl Dot {
     pub const fn new() -> Self {
         Self {
+            looks: DOT,
+            own: None,
+            asked: None,
+        }
+    }
+
+    pub const fn marker() -> Self {
+        Self {
+            looks: MARKER,
             own: None,
             asked: None,
         }
@@ -175,7 +189,7 @@ impl Dot {
         let Some(place) = place else {
             if let Some(id) = self.own.take() {
                 unsafe { hook::drop_mark(id) };
-                crate::say("map: the friend's dot is gone");
+                crate::say(&format!("map: {:?} is gone", self.looks.1));
             }
             return;
         };
@@ -187,21 +201,24 @@ impl Dot {
             return;
         }
         self.asked = Some(Instant::now());
-        let mark = Mark {
-            style: crate::props::name("blip_style_friendly"),
-            place,
-            ..Mark::default()
-        };
-        self.own = unsafe { hook::make_mark(&mark) };
+        // The look of a dot is there in any case.
+        self.own = [self.looks.0, DOT.0].iter().find_map(|style| {
+            let mark = Mark {
+                style: crate::props::name(style),
+                place,
+                ..Mark::default()
+            };
+            unsafe { hook::make_mark(&mark) }
+        });
         if let Some(id) = self.own {
-            unsafe { hook::name_mark(id, FRIEND) };
+            unsafe { hook::name_mark(id, self.looks.1) };
         }
         let how = if self.own.is_some() {
             "here"
         } else {
             "not made"
         };
-        crate::say(&format!("map: the friend's dot is {how}"));
+        crate::say(&format!("map: {:?} is {how}", self.looks.1));
     }
 }
 
