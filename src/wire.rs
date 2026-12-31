@@ -30,7 +30,7 @@ pub const MOST_WORN: usize = 255;
 pub const MOST_MARKS: usize = 64;
 pub const MOST_THINGS: usize = 24;
 /// Of parts on one car.
-pub const MOST_FITTED: usize = 128;
+pub const MOST_FITTED: usize = 512;
 
 #[derive(Debug, PartialEq)]
 pub enum Packet<'a> {
@@ -186,6 +186,9 @@ pub struct Film {
     pub wide: f32,
     /// The friend, if they have a part in it.
     pub you: Option<Actor>,
+    /// The host's number of the scene, and how far it is, in seconds. Only for
+    /// one the guest's game was told to play too, see `scenes.rs`.
+    pub plays: Option<(u32, f32)>,
 }
 
 #[derive(Clone)]
@@ -220,6 +223,16 @@ pub struct Thing {
     pub arm: Option<Gun>,
     /// The light on it is on.
     pub lit: bool,
+    /// What it sticks to.
+    pub on: Option<On>,
+}
+
+/// The car something sticks to, by its number, and where on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct On {
+    pub car: u32,
+    pub place: [f32; 3],
+    pub turn: [f32; 4],
 }
 
 /// Everything the game needs to make the same weapon once more.
@@ -547,7 +560,7 @@ pub fn moment(p: &Player) -> Moment {
     if let Some(fit) = fitted {
         out.extend(fit.car.to_le_bytes());
         for names in [&fit.on, &fit.off] {
-            out.push(names.len() as u8);
+            out.extend((names.len() as u16).to_le_bytes());
             for name in names {
                 out.extend(name.to_le_bytes());
             }
@@ -595,7 +608,16 @@ pub fn moment(p: &Player) -> Moment {
         for v in shot.place.iter().chain(&shot.turn).chain([&shot.wide]) {
             out.extend(v.to_le_bytes());
         }
-        out.push(u8::from(you.is_some()) | u8::from(lean.is_some()) << 1);
+        let plays = shot.plays;
+        out.push(
+            u8::from(you.is_some())
+                | u8::from(lean.is_some()) << 1
+                | u8::from(plays.is_some()) << 2,
+        );
+        if let Some((own, seconds)) = plays {
+            out.extend(own.to_le_bytes());
+            out.extend(seconds.to_le_bytes());
+        }
         if let Some(you) = you {
             for v in you
                 .place
@@ -810,7 +832,8 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         what @ (1 | 2) => {
             let car = u32::from_le_bytes(r.take()?);
             let mut names = || {
-                let many = r.byte().filter(|n| usize::from(*n) <= MOST_FITTED)?;
+                let many = r.take().map(u16::from_le_bytes);
+                let many = many.filter(|n| usize::from(*n) <= MOST_FITTED)?;
                 (0..many)
                     .map(|_| Some(u32::from_le_bytes(r.take()?)))
                     .collect::<Option<Vec<u32>>>()
@@ -908,7 +931,15 @@ fn unpack_film(r: &mut Reader) -> Option<Film> {
     let place = [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?];
     let turn = [r.float(10.0)?, r.float(10.0)?, r.float(10.0)?];
     let wide = r.float(180.0).filter(|w| *w > 0.0)?;
-    let you = match r.byte()? {
+    let how = r.byte()?;
+    let plays = match how & 4 {
+        0 => None,
+        _ => Some((
+            u32::from_le_bytes(r.take()?),
+            r.float(crate::scenes::MOST_SECONDS).filter(|s| *s >= 0.0)?,
+        )),
+    };
+    let you = match how & !4 {
         0 => None,
         how @ (1 | 3) => Some(Actor {
             place: [r.float(30_000.0)?, r.float(30_000.0)?, r.float(30_000.0)?],
@@ -927,6 +958,7 @@ fn unpack_film(r: &mut Reader) -> Option<Film> {
         turn,
         wide,
         you,
+        plays,
     })
 }
 
@@ -1007,10 +1039,17 @@ fn pack_thing(out: &mut Vec<u8>, t: &Thing) {
             | u8::from(t.away) << 1
             | u8::from(t.gun.is_some()) << 2
             | u8::from(t.arm.is_some()) << 3
-            | u8::from(t.lit) << 4,
+            | u8::from(t.lit) << 4
+            | u8::from(t.on.is_some()) << 5,
     );
     for gun in [&t.gun, &t.arm].into_iter().flatten() {
         pack_gun(out, gun);
+    }
+    if let Some(on) = &t.on {
+        out.extend(on.car.to_le_bytes());
+        for v in on.place.iter().chain(&on.turn) {
+            out.extend(v.to_le_bytes());
+        }
     }
 }
 
@@ -1051,6 +1090,7 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
         gun: None,
         arm: None,
         lit: false,
+        on: None,
     };
     let what = r.byte()?;
     (thing.yours, thing.away, thing.lit) = (what & 1 != 0, what & 2 != 0, what & 16 != 0);
@@ -1059,6 +1099,14 @@ fn unpack_thing(r: &mut Reader) -> Option<Thing> {
     }
     if what & 8 != 0 {
         thing.arm = Some(unpack_gun(r)?).filter(|g| g.kind != 0);
+    }
+    if what & 32 != 0 {
+        thing.on = Some(On {
+            car: u32::from_le_bytes(r.take()?),
+            // No car is longer.
+            place: [r.float(60.0)?, r.float(60.0)?, r.float(60.0)?],
+            turn: car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?,
+        });
     }
     (thing.id != 0 && thing.model != 0).then_some(thing)
 }

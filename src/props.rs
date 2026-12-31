@@ -5,7 +5,8 @@
 use crate::car::{place_of, turn_of};
 use crate::garage::Someone;
 use crate::hook::{self, Handle, Take};
-use crate::wire::{Gun, MOST_THINGS, Thing};
+use crate::wire::{Gun, MOST_THINGS, On, Thing};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// A thing that was ordered and did not come.
@@ -109,6 +110,21 @@ struct Passing {
     hand: Option<u32>,
 }
 
+/// What a mission of our game waits for, and the friend has: our own player
+/// gets it too, for only that counts here.
+struct Collect {
+    /// Our number of it.
+    id: u32,
+    handle: Handle,
+    since: Instant,
+    /// When the game was last asked, and whether it said yes.
+    asked: Option<(Instant, bool)>,
+    /// The log has why it does not work yet.
+    said: bool,
+    /// Not tried any more. It is not offered again: the friend has theirs.
+    over: bool,
+}
+
 /// What our player has just taken.
 struct Grab {
     /// The friend's number of it.
@@ -143,6 +159,8 @@ struct Mine {
     /// that the friend could.
     says: Option<(Instant, Take, Option<Gun>)>,
     right: Right,
+    /// A mission of our game waits for it.
+    goal: bool,
 }
 
 impl Mine {
@@ -342,6 +360,42 @@ impl Lying {
     }
 }
 
+/// Models this game would not make, and when it was last asked. A model comes
+/// with a part of the map, so it is asked again after a while.
+#[derive(Default)]
+pub struct Refused(HashMap<u64, Instant>);
+
+impl Refused {
+    const AGAIN: Duration = Duration::from_secs(4);
+
+    /// Not to be asked for just now.
+    pub fn has(&self, model: u64) -> bool {
+        self.0
+            .get(&model)
+            .is_some_and(|at| at.elapsed() < Refused::AGAIN)
+    }
+
+    pub fn knows(&self, model: u64) -> bool {
+        self.0.contains_key(&model)
+    }
+
+    /// The log has it only the first time.
+    pub fn add(&mut self, whose: &str, model: u64, why: hook::NotMade) {
+        if self.0.insert(model, Instant::now()).is_none() {
+            crate::say(&format!(
+                "{whose}: the game can't make {model:x} now ({why:?}), asked again every {} s",
+                Refused::AGAIN.as_secs()
+            ));
+        }
+    }
+
+    pub fn made(&mut self, whose: &str, model: u64) {
+        if self.0.remove(&model).is_some() {
+            crate::say(&format!("{whose}: the game can make {model:x} now"));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Props {
     last_scene: Option<Instant>,
@@ -351,8 +405,7 @@ pub struct Props {
     ordered: Vec<(u32, Instant)>,
     /// The gun in our hand, since when, and whether the log has its parts.
     gun: Option<(Handle, Instant, bool)>,
-    /// Models this game would not make.
-    refused: Vec<u64>,
+    refused: Refused,
     /// Those of things in the hands of the street that the log has.
     said: Vec<u64>,
     /// Items of the friend's that this game has too, at the same place.
@@ -363,6 +416,8 @@ pub struct Props {
     here: [f32; 3],
     /// Ours that the friend has just taken: on their way to that hand.
     passing: Vec<Passing>,
+    collects: Vec<Collect>,
+    me: Handle,
     /// What our player has just taken, and where: it may be put back.
     grabbed: Vec<Grab>,
     leases: Vec<Lease>,
@@ -439,6 +494,7 @@ impl Props {
         friend: Option<Handle>,
         scene: Vec<Handle>,
         friend_at: Option<[f32; 3]>,
+        charges: &[(Handle, On)],
     ) -> Vec<Thing> {
         let Some(me) = me else {
             return Vec::new();
@@ -459,6 +515,8 @@ impl Props {
         let worn = hook::HOLSTERS.map(|at| unsafe { hook::gun(me.handle, at) });
         let here = place_of(&unsafe { hook::matrix(me.person) });
         self.here = here;
+        self.me = me.handle;
+        unsafe { self.collect(me.person) };
         // Large things are carried without being in a hand; people are not things.
         let carried = Some(unsafe { hook::carried(me.handle) })
             .filter(|c| c[0] != 0 && unsafe { !hook::object(*c).is_null() });
@@ -548,6 +606,7 @@ impl Props {
                     offered: None,
                     says: None,
                     right: Right::Ours,
+                    goal: false,
                 });
                 if i < many {
                     unsafe { self.link(held, &was, in_use) };
@@ -588,7 +647,10 @@ impl Props {
             let matrix = unsafe { hook::matrix(object) };
             let place = place_of(&matrix);
             thing.last = Some(place);
-            let gone = |t: Instant| t.elapsed() >= LEFT || apart(place, here) >= FAR;
+            // What lies beside the friend is for them, however far we are.
+            let near = |to: [f32; 3]| apart(place, to) < FAR;
+            let gone =
+                |t: Instant| t.elapsed() >= LEFT || !near(here) && !friend_at.is_some_and(near);
             let over = match thing.offered {
                 Some(t) => t.elapsed() >= OFFERED,
                 None => thing.left.is_some_and(gone),
@@ -636,6 +698,7 @@ impl Props {
                         gun: item,
                         arm,
                         lit,
+                        on: charges.iter().find(|s| s.0 == thing.handle).map(|s| s.1),
                     });
                 }
             }
@@ -660,6 +723,7 @@ impl Props {
                 gun: None,
                 arm: None,
                 lit: false,
+                on: None,
             });
         }
         // The oldest go first, those in hand are the newest or still used.
@@ -696,9 +760,11 @@ impl Props {
 
     /// This lies around and can be taken: the friend gets it too, for as long
     /// as this is said again. False when there are too many, or it is theirs.
-    pub fn offer(&mut self, handle: Handle) -> bool {
+    /// `goal`: a mission of our game waits for it.
+    pub fn offer(&mut self, handle: Handle, goal: bool) -> bool {
         if let Some(known) = self.mine.iter_mut().find(|m| m.handle == handle) {
             known.offered = Some(Instant::now());
+            known.goal = goal;
             return true;
         }
         if self.mine.len() >= MOST_THINGS || !self.fell(handle) {
@@ -706,6 +772,7 @@ impl Props {
         }
         if let Some(new) = self.mine.last_mut() {
             new.offered = Some(Instant::now());
+            new.goal = goal;
         }
         true
     }
@@ -715,7 +782,8 @@ impl Props {
         let known = self.mine.iter().any(|m| m.handle == handle)
             || self.copies.iter().any(|c| c.handle == handle)
             || self.same.iter().any(|s| s.1 == handle)
-            || self.passing.iter().any(|p| p.handle == handle);
+            || self.passing.iter().any(|p| p.handle == handle)
+            || self.collects.iter().any(|c| c.handle == handle);
         if known {
             return false;
         }
@@ -733,6 +801,7 @@ impl Props {
             offered: None,
             says: None,
             right: Right::Ours,
+            goal: false,
         });
         true
     }
@@ -1020,8 +1089,23 @@ impl Props {
             ));
         }
         if let Some(at) = at {
-            let handle = self.mine.swap_remove(at).handle;
+            let Mine { handle, goal, .. } = self.mine.swap_remove(at);
             let model = unsafe { hook::model(handle) };
+            if goal {
+                crate::say(&format!(
+                    "items: the friend took our {id}, {model:x}, which a mission waits for: \
+                     our player gets it"
+                ));
+                self.collects.push(Collect {
+                    id,
+                    handle,
+                    since: Instant::now(),
+                    asked: None,
+                    said: false,
+                    over: false,
+                });
+                return;
+            }
             crate::say(&format!(
                 "items: the friend took our {id}, {model:x}: it goes to their hand"
             ));
@@ -1034,6 +1118,54 @@ impl Props {
                 hand: None,
             });
         }
+    }
+
+    /// Has our player take what the friend took of what a mission waits for.
+    /// The game says when it can not be, as in the middle of something else:
+    /// tried again for a while, and then it lies there for our player.
+    ///
+    /// # Safety
+    /// In place of the game's scripts step, `me` of this frame.
+    unsafe fn collect(&mut self, me: *const u8) {
+        const TRIES: Duration = Duration::from_millis(500);
+        const LONG: Duration = Duration::from_secs(90);
+        self.collects.retain_mut(|one| {
+            let id = one.id;
+            let object = unsafe { hook::object(one.handle) };
+            if object.is_null() {
+                crate::say(&format!("items: our player has {id} now, as the friend"));
+                return false;
+            }
+            if one.over || one.asked.is_some_and(|a| a.0.elapsed() < TRIES) {
+                return true;
+            }
+            // Taken by hand it may stay a thing, in our hand or unseen.
+            if one.asked.is_some_and(|a| a.1)
+                && (!unsafe { hook::visible(object) } || unsafe { hook::is_held_or_door(object) })
+            {
+                crate::say(&format!("items: our player has {id} now, on them"));
+                return false;
+            }
+            if one.since.elapsed() >= LONG {
+                crate::say(&format!(
+                    "items: our player did not get {id}: it lies there for them to take"
+                ));
+                one.over = true;
+                return true;
+            }
+            let took = unsafe {
+                hook::keep_from_us(one.handle, false);
+                hook::take_it(object, me)
+            };
+            one.asked = Some((Instant::now(), took));
+            if !took && !std::mem::replace(&mut one.said, true) {
+                crate::say(&format!(
+                    "items: our player can't get {id} now: {:?}, tried again",
+                    unsafe { hook::may_take(object, me) }
+                ));
+            }
+            true
+        });
     }
 
     /// Writes down once what our gun is made of: which of its parts are
@@ -1160,7 +1292,10 @@ impl Props {
             (copy.handle, copy.real) = (handle, Some(thing.place));
             // Until we hear that it is our turn.
             unsafe { hook::keep_from_us(handle, true) };
-            crate::say(&format!("things: the friend's weapon {id} can be taken"));
+            crate::say(&format!(
+                "things: the friend's weapon {id} is a real one here, can be picked up: {}",
+                unsafe { hook::may_take(object, hook::person(self.me)) } != Take::Never
+            ));
         }
         let mut gone = Vec::new();
         let mut inhand = Vec::new();
@@ -1245,7 +1380,7 @@ impl Props {
                     // It looks different now, a full one is an empty one.
                     let looks = unsafe { hook::model(copy.handle) };
                     let other = looks != thing.model && copy.arm.is_none();
-                    if looks != 0 && other && !self.refused.contains(&thing.model) {
+                    if looks != 0 && other && !self.refused.has(thing.model) {
                         unsafe { hook::delete_object(copy.handle) };
                         return false;
                     }
@@ -1260,7 +1395,8 @@ impl Props {
                             && copy.id & (ARMS | crate::GUNS) == 0
                         {
                             copy.wants = Some((arm, Instant::now()));
-                            if !unsafe { hook::order_gun(copy.id | ARMS, thing.place, &arm) } {
+                            if !unsafe { hook::order_gun(copy.id | ARMS, thing.place, &arm, false) }
+                            {
                                 crate::say(&format!("things: no weapon {:x} to show", arm.kind));
                             }
                         }
@@ -1324,7 +1460,7 @@ impl Props {
                 || self.same.iter().any(|s| s.0 == thing.id)
                 || self.copies.iter().any(|c| c.id == thing.id)
                 || self.ordered.iter().any(|o| o.0 == thing.id)
-                || self.refused.contains(&thing.model)
+                || self.refused.has(thing.model)
             {
                 continue;
             }
@@ -1342,7 +1478,8 @@ impl Props {
             // Before it is made: if the game stops there, the log tells. Of what
             // people of the street have on them only once for each model.
             let street = thing.id & (crate::GUNS | crate::HOLDS) == crate::GUNS | crate::HOLDS;
-            if !street || !self.said.contains(&thing.model) {
+            let again = self.refused.knows(thing.model);
+            if !again && (!street || !self.said.contains(&thing.model)) {
                 if street {
                     self.said.push(thing.model);
                 }
@@ -1352,11 +1489,12 @@ impl Props {
                     thing.id, thing.model
                 ));
             }
-            if unsafe { hook::order_object(thing) } {
-                self.ordered.push((thing.id, Instant::now()));
-            } else {
-                crate::say(&format!("things: the game can't make {:x}", thing.model));
-                self.refused.push(thing.model);
+            match unsafe { hook::order_object(thing) } {
+                Ok(()) => {
+                    self.refused.made("things", thing.model);
+                    self.ordered.push((thing.id, Instant::now()));
+                }
+                Err(why) => self.refused.add("things", thing.model, why),
             }
         }
     }

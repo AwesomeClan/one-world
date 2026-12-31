@@ -1195,7 +1195,7 @@ fn receive(shared: &Shared) {
                 let now = shared.now();
                 let used = {
                     let mut stage = locked(&shared.stage);
-                    stage.came(now, sent);
+                    stage.came(now, sent, number);
                     stage.add(sent, news)
                 };
                 // One that is not used has to be told again.
@@ -1238,7 +1238,7 @@ fn receive(shared: &Shared) {
                     }
                 }
                 let now = shared.now();
-                locked(&shared.playback).add(now, sent, player);
+                locked(&shared.playback).add(now, sent, number, player);
             }
         }
     }

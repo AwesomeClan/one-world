@@ -46,8 +46,9 @@ pub unsafe fn fitted(vehicle: *const u8) -> Option<Vec<u32>> {
             return None;
         }
         if count > crate::wire::MOST_FITTED {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
+            // Once for each car, not every time it is looked at.
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.swap(id, Ordering::Relaxed) != id {
                 crate::say(&format!("cars: {id:x} has {count} parts, too many to tell"));
             }
             return None;

@@ -65,6 +65,7 @@ pub fn damage(there: &Hurt, here: &Hurt) -> Option<String> {
     for (what, a, b) in [
         ("tyres", there.tyres, here.tyres),
         ("windows", there.windows, here.windows),
+        ("windows rolled down", there.down, here.down),
     ] {
         if a != b {
             out.push(format!("{what} {a:08b} there, {b:08b} here"));

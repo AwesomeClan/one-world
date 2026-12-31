@@ -60,6 +60,8 @@ const FIRE_LOOK: Duration = Duration::from_millis(500);
 /// Before one that went out is lit once more, and how often at most.
 const LIGHTS: Duration = Duration::from_secs(4);
 const TRIES: u8 = 5;
+/// What goes out this soon after a jet was put out by it.
+const SPRAYS: Duration = Duration::from_secs(2);
 
 /// A sound of ours, by its place in the game's list.
 struct Mine {
@@ -97,6 +99,8 @@ struct Fire {
     ours: bool,
     lit: Instant,
     tries: u8,
+    /// It burnt here at the last look.
+    burnt: bool,
 }
 
 #[derive(Default)]
@@ -111,6 +115,8 @@ pub struct Noise {
     their_fires: Vec<[f32; 3]>,
     fires_heard: Option<Instant>,
     fires: Vec<Fire>,
+    /// When our player last used what fires a jet.
+    pub jet: Option<Instant>,
 }
 
 fn due(last: &mut Option<Instant>, every: Duration, now: Instant) -> bool {
@@ -393,6 +399,7 @@ impl Noise {
             self.their_fires.clear();
             self.fires_heard = None;
         }
+        let sprays = self.jet.is_some_and(|t| now - t < SPRAYS);
         let theirs = &self.their_fires;
         self.fires.retain(|f| {
             let stays = theirs.iter().any(|p| apart(*p, f.place) < ONE / 2.0);
@@ -418,16 +425,32 @@ impl Noise {
                         ours,
                         lit: now,
                         tries: 0,
+                        burnt: burns || ours,
                     });
+                }
+                // Out here as our player sprays about: it was them.
+                Some(f) if !burns && f.burnt && sprays => {
+                    (f.burnt, f.tries) = (false, TRIES);
+                    crate::say("fire: we put one of the friend's out, told");
+                    link.tell(&Event::Doused(*place));
                 }
                 // Out here, but not there.
                 Some(f) if !burns && now - f.lit >= LIGHTS && f.tries < TRIES => {
                     (f.lit, f.tries) = (now, f.tries + 1);
                     f.ours |= unsafe { game::light(*place) };
                 }
-                Some(_) => {}
+                Some(f) => f.burnt = burns,
             }
         }
+    }
+
+    /// The friend put this one out.
+    ///
+    /// # Safety
+    /// See `hook::set_clock`.
+    pub unsafe fn doused(&mut self, place: [f32; 3]) {
+        crate::say("fire: the friend put one of ours out");
+        unsafe { game::put_out(place, ONE) };
     }
 }
 

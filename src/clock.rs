@@ -3,13 +3,17 @@
 //! by the clock of the PC a fast car is half a metre too far or not far enough,
 //! and shown with those times it jerks. The slower one goes, the less it is
 //! seen: on foot it is centimetres.
+//!
+//! But the game never takes a frame for longer than 66.7 ms (`0x2226040`), and
+//! its clock stands while it waits: what is lost then is made up for at once.
+//! Told with an older time, everything would look late to the other game.
 
 use crate::skeleton::apart;
 
-/// Farther from the PC's clock than this the game stood still, in millionths of
-/// a second.
-const LOST: f64 = 250_000.0;
-/// How fast the game's clock is brought back to the PC's.
+/// The game's clock is never farther from the PC's than this, in millionths of a
+/// second: more than how early or late in a frame we look, so it was lost.
+const LOST: f64 = 10_000.0;
+/// How fast the rest of it is brought back.
 const BACK: f64 = 0.05;
 /// Metres a frame from which on a car tells something about the clocks.
 const GOES: f32 = 0.2;
@@ -38,8 +42,7 @@ pub struct Moment {
 #[derive(Clone, Copy)]
 struct Way {
     raw: f64,
-    /// What to add to be near the PC's clock.
-    ahead: f64,
+    /// Near the PC's clock.
     at: f64,
     /// Metres a second in the frame before, by this clock.
     pace: Option<f32>,
@@ -50,6 +53,10 @@ struct Way {
 pub struct Clock {
     ways: Option<[Way; 3]>,
     timer: f64,
+    /// What to add to the game's clock to be near the PC's.
+    ahead: f64,
+    /// How long a frame takes by the game's clock, on average.
+    frame: f64,
     best: usize,
     car: Option<(u32, [f32; 3])>,
     frames: u32,
@@ -60,7 +67,10 @@ impl Default for Clock {
         Clock {
             ways: None,
             timer: 0.0,
-            best: BEFORE,
+            ahead: 0.0,
+            frame: 0.0,
+            // So it was each time somebody drove.
+            best: GAME,
             car: None,
             frames: 0,
         }
@@ -74,9 +84,9 @@ impl Clock {
         let (pc, game) = (pc as f64, f64::from(game) * 1000.0);
         let before = std::mem::replace(&mut self.timer, game);
         let Some(ways) = &mut self.ways else {
+            self.ahead = pc - game;
             self.ways = Some([pc, game, game].map(|raw| Way {
                 raw,
-                ahead: pc - raw,
                 at: pc,
                 pace: None,
                 uneven: 0.0,
@@ -88,13 +98,21 @@ impl Clock {
         let went = went.map(|(a, b)| apart(a.1, b.1));
         let went = went.filter(|m| (GOES..JUMPS).contains(m));
         self.car = car;
+        // It starts anew with another save.
+        let goes = (0.0..1e6).contains(&(game - before));
+        let before = if goes { before } else { game };
+        let late = pc - (game + self.ahead);
+        let near = late.clamp(-LOST, LOST);
+        self.ahead += late - near + near * BACK;
+        self.frame += (game - before - self.frame) * BACK;
+        // It is told as even as the game went, also a frame later.
+        let frame = if game == before { 0.0 } else { self.frame };
         let mut known = 0;
-        for (way, raw) in ways.iter_mut().zip([pc, game, before]) {
+        let now = [(pc, 0.0), (game, self.ahead), (before, self.ahead + frame)];
+        for (way, (raw, ahead)) in ways.iter_mut().zip(now) {
             let took = (raw - std::mem::replace(&mut way.raw, raw)) as f32 / 1e6;
-            let late = pc - (raw + way.ahead);
-            way.ahead += if late.abs() > LOST { late } else { late * BACK };
             // Never backwards.
-            way.at = (raw + way.ahead).max(way.at + 1.0);
+            way.at = (raw + ahead).max(way.at + 1.0);
             let pace = went.filter(|_| took > 0.001).map(|m| m / took);
             if let Some((now, was)) = pace.zip(way.pace) {
                 let off = (now - was).abs() * took;

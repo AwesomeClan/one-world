@@ -3559,6 +3559,7 @@ fn the_friend_goes_along() {
                 gun: None,
                 arm: None,
                 lit: false,
+                on: None,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -3595,6 +3596,7 @@ fn the_friend_goes_along() {
                 gun: None,
                 arm: None,
                 lit: false,
+                on: None,
             }],
             ..host(near_me, JASON, 0.2)
         };
@@ -4458,6 +4460,7 @@ fn the_friend_goes_along() {
                     lean: None,
                     body: pose(0.9),
                 }),
+                plays: None,
             }),
             ..host(near_me, JASON, 0.2)
         };
@@ -4706,6 +4709,7 @@ fn the_friend_goes_along() {
             vec![RawCar {
                 car,
                 away: 5.0,
+                motor: None,
                 parts: Some((pose(0.8), vec![-1, 0, 1])),
             }],
             vec![one],
@@ -5069,6 +5073,7 @@ fn the_friend_goes_along() {
         parts: [255, 100, 255],
         tyres: 2,
         windows: 4,
+        down: 0,
         wrecked: false,
         burning: false,
     };

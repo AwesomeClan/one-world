@@ -22,6 +22,8 @@ pub struct Found {
     pub turn: [f32; 4],
     /// The car it is fastened to, null for none.
     pub on: *const u8,
+    /// Somebody can lift it, and carry it this way. 0 for no.
+    pub carry: u32,
 }
 
 unsafe fn owner(entity: *const u8) -> usize {
@@ -39,6 +41,56 @@ unsafe fn owner(entity: *const u8) -> usize {
     }
 }
 
+/// What the missions that run are known by, see `owner`.
+unsafe fn mission_owners() -> Vec<usize> {
+    type Thread = unsafe extern "system" fn(u32) -> *const u8;
+    let threads: Vec<u32> = missions()
+        .iter()
+        .filter(|k| k.is_mission())
+        .map(|k| k.thread)
+        .collect();
+    unsafe {
+        let _lock = ScriptLock::take();
+        threads
+            .into_iter()
+            .map(|t| game::<Thread>(hook_tiny::THREAD)(t))
+            .filter(|t| !t.is_null())
+            .map(|t| t.add(OWNER).cast::<usize>().read())
+            .filter(|o| *o != 0)
+            .collect()
+    }
+}
+
+/// Whether one of the missions that run put this there.
+///
+/// # Safety
+/// `thing` is a living thing of this frame. See `set_clock`.
+pub unsafe fn of_mission(thing: *const u8) -> bool {
+    unsafe {
+        let owners = mission_owners();
+        let _lock = ScriptLock::take();
+        !owners.is_empty() && owners.contains(&owner(thing))
+    }
+}
+
+/// The car that something sticks to, `None` when it does not.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn car_under(thing: Handle) -> Option<*const u8> {
+    type Holder = unsafe extern "system" fn(u32) -> *const u8;
+    unsafe {
+        let thing = object(thing);
+        if thing.is_null() {
+            return None;
+        }
+        let _lock = ScriptLock::take();
+        let on = game::<Holder>(FASTENED)(number_of(thing));
+        let car = !on.is_null() && crate::crowd::is_car(number_of(on));
+        car.then_some(on)
+    }
+}
+
 /// All visible ones of the missions that run, and how many near ones other
 /// scripts have. `known` are told already: they stay when a mission no longer
 /// cares for them. `None` when there is nothing to look for.
@@ -49,22 +101,10 @@ pub unsafe fn mission_things(
     near: impl Fn([f32; 3]) -> bool,
     known: &[u32],
 ) -> Option<(Vec<Found>, usize)> {
-    type Thread = unsafe extern "system" fn(u32) -> *const u8;
     type Holder = unsafe extern "system" fn(u32) -> *const u8;
-    let threads: Vec<u32> = missions()
-        .iter()
-        .filter(|k| k.is_mission())
-        .map(|k| k.thread)
-        .collect();
     unsafe {
+        let owners = mission_owners();
         let _lock = ScriptLock::take();
-        let owners: Vec<usize> = threads
-            .into_iter()
-            .map(|t| game::<Thread>(hook_tiny::THREAD)(t))
-            .filter(|t| !t.is_null())
-            .map(|t| t.add(OWNER).cast::<usize>().read())
-            .filter(|o| *o != 0)
-            .collect();
         if owners.is_empty() && known.is_empty() {
             return None;
         }
@@ -106,6 +146,10 @@ pub unsafe fn mission_things(
                 on: match crate::crowd::is_car(kind) {
                     true => on,
                     false => std::ptr::null(),
+                },
+                carry: match on.is_null() {
+                    true => carry_way(thing),
+                    false => 0,
                 },
             });
         }

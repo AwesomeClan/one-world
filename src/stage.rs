@@ -25,6 +25,15 @@ const NEAR: f32 = 130.0;
 const LEAVES: f32 = 170.0;
 /// The nearest ones, when there are more.
 const MOST: usize = 90;
+/// What can be lifted and carried is no longer only shown from this close on:
+/// both games have it as a thing that either player picks up, see `props.rs`.
+/// So many at once, and up to there.
+const LIFTS: f32 = 14.0;
+const LIFTS_ENDS: f32 = 20.0;
+const LIFTED: usize = 8;
+/// A copy stays this long after it is said to be gone: the one that can be
+/// lifted takes its place, and needs a moment to come.
+const LINGERS: Duration = Duration::from_millis(600);
 /// Told in one look: the rest comes with the next ones.
 const AT_ONCE: usize = 16;
 /// Metres, and part of a turn, that count as moved.
@@ -73,6 +82,8 @@ pub struct Told {
     looked: Option<Instant>,
     told: HashMap<u32, (Piece, Instant)>,
     others: usize,
+    /// The game's numbers of those either player can lift now.
+    lifted: Vec<u32>,
     /// For the log.
     changed: bool,
     said: Option<Instant>,
@@ -145,13 +156,37 @@ impl Told {
             let all = spots.iter().map(|s| apart(*s, p));
             all.fold(f32::INFINITY, f32::min)
         };
-        let known: Vec<u32> = self.told.keys().copied().collect();
+        let known = self.told.keys().chain(&self.lifted);
+        let known: Vec<u32> = known.copied().collect();
         let found = unsafe { hook_stage::mission_things(|p| far(p) < LEAVES, &known) };
-        if found.is_none() && self.told.is_empty() {
+        if found.is_none() && self.told.is_empty() && self.lifted.is_empty() {
             return;
         }
-        let (found, others) = found.unwrap_or_default();
+        let (mut found, others) = found.unwrap_or_default();
         let had = self.told.len();
+        let mut lifted = Vec::new();
+        found.sort_by(|a, b| far(a.place).total_cmp(&far(b.place)));
+        found.retain(|f| {
+            let ends = match self.lifted.contains(&f.number) {
+                true => LIFTS_ENDS,
+                false => LIFTS,
+            };
+            if f.carry == 0 || far(f.place) > ends || lifted.len() >= LIFTED {
+                return true;
+            }
+            if !crate::with_props(|p| p.offer(f.handle, false)) {
+                return true;
+            }
+            if !self.lifted.contains(&f.number) {
+                crate::say(&format!(
+                    "stage: {:x} of the mission can be lifted (way {:x}): either of us can take it",
+                    f.model, f.carry
+                ));
+            }
+            lifted.push(f.number);
+            false
+        });
+        self.lifted = lifted;
         let pieces = found.into_iter().filter(|f| !not.contains(&f.at));
         let pieces = pieces
             .map(|f| {
@@ -211,13 +246,15 @@ struct Copy {
     asked: Option<Instant>,
     solid: bool,
     rests: bool,
+    /// Since when it is said to be gone.
+    gone: Option<Instant>,
 }
 
 /// The guest's side.
 #[derive(Default)]
 pub struct Copies {
     all: Vec<Copy>,
-    refused: Vec<u64>,
+    refused: crate::props::Refused,
 }
 
 /// Of the last one that was asked for. It goes on through every connection: one
@@ -236,6 +273,7 @@ impl Copies {
         if let Some(copy) = self.all.iter_mut().find(|c| c.id == id)
             && !piece.is_other(&copy.piece)
         {
+            copy.gone = None;
             copy.heard = now;
             if piece == copy.piece {
                 return;
@@ -248,7 +286,7 @@ impl Copies {
             copy.rests = false;
             return;
         }
-        unsafe { self.hide(id) };
+        unsafe { self.keep(|c| c.id != id) };
         if self.all.len() < MOST * 2 {
             let number = NUMBER.fetch_add(1, Ordering::Relaxed) % (STAGE - 1) + 1;
             self.all.push(Copy {
@@ -264,14 +302,21 @@ impl Copies {
                 asked: None,
                 solid: piece.on == 0,
                 rests: false,
+                gone: None,
             });
         }
     }
 
-    /// # Safety
-    /// See `hook::set_clock`.
-    pub unsafe fn hide(&mut self, id: u32) {
-        unsafe { self.keep(|c| c.id != id) };
+    /// It goes in a moment, see `LINGERS`.
+    pub fn hide(&mut self, id: u32) {
+        if let Some(copy) = self.all.iter_mut().find(|c| c.id == id) {
+            copy.gone.get_or_insert_with(Instant::now);
+            // Nobody bumps into two of them.
+            if let Some(handle) = copy.handle.filter(|_| !copy.own) {
+                copy.solid = false;
+                unsafe { hook::bump(handle, false) };
+            }
+        }
     }
 
     /// # Safety
@@ -304,6 +349,7 @@ impl Copies {
         if !crate::bars::friend_waits() {
             unsafe { self.keep(|c| c.heard.elapsed() < OLD) };
         }
+        unsafe { self.keep(|c| c.gone.is_none_or(|t| t.elapsed() < LINGERS)) };
         for (key, handle) in made() {
             match self.all.iter_mut().find(|c| c.key == key) {
                 Some(copy) if copy.handle.is_none() => {
@@ -327,11 +373,16 @@ impl Copies {
                 let waits = copy.asked.is_some_and(|t| now - t < LATE);
                 // Without its car there is no place for it yet.
                 let nowhere = copy.piece.on != 0 && car(copy.piece.on).is_none();
-                if makes > 0 && !waits && !nowhere && !self.refused.contains(&copy.piece.model) {
+                if makes > 0 && !waits && !nowhere && !self.refused.has(copy.piece.model) {
                     makes -= 1;
                     copy.asked = Some(now);
-                    if !unsafe { copy.make(&taken, &car) } {
-                        self.refused.push(copy.piece.model);
+                    let again = self.refused.knows(copy.piece.model);
+                    match unsafe { copy.make(&taken, &car, again) } {
+                        Ok(()) => self.refused.made("stage", copy.piece.model),
+                        Err(why) => {
+                            copy.asked = None;
+                            self.refused.add("stage", copy.piece.model, why);
+                        }
                     }
                     taken.extend(copy.handle.map(|h| unsafe { hook::object(h) }));
                 }
@@ -343,7 +394,7 @@ impl Copies {
                 (copy.handle, copy.own, copy.asked) = (None, false, None);
                 continue;
             }
-            if copy.rests {
+            if copy.rests || copy.gone.is_some() {
                 continue;
             }
             let (mut place, mut turn) = copy.at(now);
@@ -390,13 +441,19 @@ impl Copy {
         (place, car::turn_between(self.from.1, to.1, part))
     }
 
-    /// Finds the one this game has, or asks for one. False when it can't.
-    unsafe fn make(&mut self, taken: &[*const u8], car: impl Fn(u32) -> Option<*const u8>) -> bool {
+    /// Finds the one this game has, or asks for one. Not the first time when
+    /// `again`.
+    unsafe fn make(
+        &mut self,
+        taken: &[*const u8],
+        car: impl Fn(u32) -> Option<*const u8>,
+        again: bool,
+    ) -> Result<(), hook::NotMade> {
         let piece = &self.piece;
         let (mut place, mut turn) = (piece.place, piece.turn);
         if piece.on != 0 {
             let Some(on) = car(piece.on) else {
-                return true;
+                return Ok(());
             };
             let its = unsafe { hook::matrix(on) };
             (place, turn) = put_to((place_of(&its), turn_of(&its)), place, turn);
@@ -406,7 +463,7 @@ impl Copy {
             // It stands where theirs does until theirs moves.
             (self.own, self.rests) = (true, true);
             crate::say(&format!("stage: {:x} is here too", piece.model));
-            return true;
+            return Ok(());
         }
         let made = unsafe {
             hook::order_object(&Thing {
@@ -422,17 +479,20 @@ impl Copy {
                 gun: None,
                 arm: None,
                 lit: false,
+                on: None,
             })
         };
-        crate::say(&format!(
-            "stage: {:x} of the friend's mission {}",
-            piece.model,
-            if made {
-                "is made here"
-            } else {
-                "can't be made"
-            }
-        ));
+        if made.is_ok() || !again {
+            crate::say(&format!(
+                "stage: {:x} of the friend's mission {}",
+                piece.model,
+                if made.is_ok() {
+                    "is made here"
+                } else {
+                    "can't be made"
+                }
+            ));
+        }
         made
     }
 }

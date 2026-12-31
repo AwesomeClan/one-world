@@ -2,7 +2,7 @@
 //! host tells about all of them some times a second, but of a body only the
 //! joints that moved; the guest plays that back a moment late.
 
-use crate::car::{self, Car, Lamps, Look, Seat, turn_between};
+use crate::car::{self, Car, Lamps, Look, Motor, Seat, turn_between};
 use crate::fight::Hurt;
 use crate::pace::{self, Pace};
 use crate::skeleton::{Body, Joint, Source, joints, reach};
@@ -91,6 +91,8 @@ pub struct CarNews {
     pub hurt: Hurt,
     pub lamps: Lamps,
     pub what: Option<(u64, Look)>,
+    /// What its engine does, of those near enough to be heard.
+    pub motor: Option<Motor>,
     pub pose: Moves,
 }
 
@@ -195,7 +197,7 @@ pub fn pack(news: &News) -> Vec<u8> {
     out.extend([cars.len() as u8, people.len() as u8]);
     for c in cars {
         out.extend(c.id.to_le_bytes());
-        out.push(c.what.is_some().into());
+        out.push(u8::from(c.what.is_some()) | u8::from(c.motor.is_some()) << 1);
         floats(&mut out, &c.place);
         floats(&mut out, &c.turn);
         out.extend(c.hurt.pack());
@@ -203,6 +205,9 @@ pub fn pack(news: &News) -> Vec<u8> {
         if let Some((model, look)) = &c.what {
             out.extend(model.to_le_bytes());
             look.iter().for_each(|v| out.extend(v.to_le_bytes()));
+        }
+        if let Some(motor) = &c.motor {
+            motor.pack(&mut out);
         }
         pack_moves(&mut out, &c.pose);
     }
@@ -356,17 +361,21 @@ fn spot(r: &mut Reader) -> Option<[f32; 3]> {
 
 fn unpack_car(r: &mut Reader) -> Option<CarNews> {
     let id = u32::from_le_bytes(r.take()?);
-    let what = r.byte().filter(|b| *b < 2)?;
+    let has = r.byte().filter(|b| *b < 4)?;
     let place = spot(r)?;
     let turn = car::normal([r.float(1.1)?, r.float(1.1)?, r.float(1.1)?, r.float(1.1)?])?;
     let hurt = Hurt::read(r)?;
     let lamps = Lamps::read(r)?;
-    let what = if what != 0 {
+    let what = if has & 1 != 0 {
         let model = u64::from_le_bytes(r.take()?);
         (model != 0).then_some(())?;
         Some((model, r.words()?))
     } else {
         None
+    };
+    let motor = match has & 2 {
+        0 => None,
+        _ => Some(Motor::read(r)?),
     };
     let pose = unpack_moves(r)?;
     (is_car(id) || is_parked(id)).then_some(CarNews {
@@ -376,6 +385,7 @@ fn unpack_car(r: &mut Reader) -> Option<CarNews> {
         hurt,
         lamps,
         what,
+        motor,
         pose,
     })
 }
@@ -508,6 +518,7 @@ impl From<Raw> for Seen {
 pub struct RawCar {
     pub car: Car,
     pub away: f32,
+    pub motor: Option<Motor>,
     pub parts: Option<(Source, Vec<i16>)>,
 }
 
@@ -516,6 +527,7 @@ impl From<Car> for RawCar {
         RawCar {
             car,
             away: 0.0,
+            motor: None,
             parts: None,
         }
     }
@@ -525,6 +537,7 @@ impl From<Car> for RawCar {
 pub struct SeenCar {
     pub car: Car,
     pub away: f32,
+    pub motor: Option<Motor>,
     /// None at all when nobody could see them move.
     pub joints: Joints,
 }
@@ -545,6 +558,7 @@ impl From<RawCar> for SeenCar {
         });
         SeenCar {
             car: raw.car,
+            motor: raw.motor,
             away: raw.away,
             joints: parts.unwrap_or_default(),
         }
@@ -744,7 +758,7 @@ impl Teller {
         let cars = cars
             .into_iter()
             .zip(parts)
-            .map(|(SeenCar { car: c, .. }, pose)| {
+            .map(|(SeenCar { car: c, motor, .. }, pose)| {
                 let owed = self.cars.entry(c.id).or_insert(Owed {
                     what: None,
                     times: 0,
@@ -756,6 +770,7 @@ impl Teller {
                     hurt: c.hurt,
                     lamps: c.lamps,
                     what: owed.next(&(c.model, c.look), c.id, number, 0, &mut 0),
+                    motor,
                     pose,
                 }
             })
@@ -816,6 +831,7 @@ pub struct Shown {
 #[derive(Clone)]
 pub struct ShownCar {
     pub car: Car,
+    pub motor: Option<Motor>,
     pub joints: Option<Arc<Joints>>,
 }
 
@@ -1007,9 +1023,9 @@ fn far(a: [f32; 3], b: [f32; 3]) -> bool {
 }
 
 impl Stage {
-    /// One came in, by our clock at `now`.
-    pub fn came(&mut self, now: u64, sent: u64) {
-        self.pace.add(now as f64, sent as f64);
+    /// Moment `number` came in, by our clock at `now`.
+    pub fn came(&mut self, now: u64, sent: u64, number: u32) {
+        self.pace.add(now as f64, sent as f64, number);
     }
 
     /// The friend is shown so much later than now.
@@ -1164,7 +1180,8 @@ impl Stage {
                 lamps: r.news.lamps,
             };
             let joints = r.pose.at(part, smooth(place));
-            Some(ShownCar { car, joints })
+            let motor = r.news.motor;
+            Some(ShownCar { car, motor, joints })
         };
         let mut cars: Vec<ShownCar> = self.cars.values().filter_map(shown).collect();
         cars.sort_by_key(|c| c.car.id);

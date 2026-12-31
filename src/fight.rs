@@ -72,6 +72,8 @@ pub struct Hurt {
     pub parts: [u8; 3],
     pub tyres: u8,
     pub windows: u8,
+    /// Rolled down: that is no damage, but it is looked at together.
+    pub down: u8,
     pub wrecked: bool,
     pub burning: bool,
 }
@@ -82,6 +84,7 @@ impl Default for Hurt {
             parts: [255; 3],
             tyres: 0,
             windows: 0,
+            down: 0,
             wrecked: false,
             burning: false,
         }
@@ -95,6 +98,7 @@ impl Hurt {
             parts: [0, 1, 2].map(|i| self.parts[i].saturating_sub(now.parts[i])),
             tyres: now.tyres & !self.tyres,
             windows: now.windows & !self.windows,
+            down: 0,
             wrecked: now.wrecked && !self.wrecked,
             burning: now.burning && !self.burning,
         };
@@ -108,23 +112,25 @@ impl Hurt {
             parts: [0, 1, 2].map(|i| self.parts[i].saturating_sub(loss.parts[i])),
             tyres: self.tyres | loss.tyres,
             windows: self.windows | loss.windows,
+            down: self.down & !loss.windows,
             wrecked: self.wrecked || loss.wrecked,
             burning: self.burning || loss.burning,
         }
     }
 
-    pub fn pack(&self) -> [u8; 6] {
+    pub fn pack(&self) -> [u8; 7] {
         let [a, b, c] = self.parts;
         let how = u8::from(self.wrecked) | u8::from(self.burning) << 1;
-        [a, b, c, self.tyres, self.windows, how]
+        [a, b, c, self.tyres, self.windows, self.down, how]
     }
 
     pub(crate) fn read(r: &mut Reader) -> Option<Hurt> {
-        let [a, b, c, tyres, windows, how] = r.take()?;
+        let [a, b, c, tyres, windows, down, how] = r.take()?;
         (how < 4).then_some(Hurt {
             parts: [a, b, c],
             tyres,
             windows,
+            down: down & !windows,
             wrecked: how & 1 != 0,
             burning: how & 2 != 0,
         })
@@ -198,8 +204,19 @@ pub enum Event {
     /// is over.
     Noise(u32, crate::noise::Sound),
     NoNoise(u32),
+    /// A sound the gun in the friend's hand made that is no shot: a magazine, a
+    /// click.
+    Click(crate::hook::hook_click::Click),
     /// All fires on the ground there.
     Fires(Vec<[f32; 3]>),
+    /// Who aims at the friend in the host's game, and where they are there.
+    Aimed([f32; 3], Vec<u32>),
+    /// A cutscene of the host's story that has its camera now, and one that is
+    /// over, by the host's number.
+    Scene(crate::scenes::Told),
+    SceneOver(u32),
+    /// The friend put one of ours out, with an extinguisher.
+    Doused([f32; 3]),
     /// The host's story did something with a door; the number counts up.
     Door(u32, Order),
     /// How far one of us has pushed a door open, in hundredths.
@@ -407,6 +424,49 @@ impl Event {
             Event::NoNoise(id) => {
                 out.push(75);
                 out.extend(id.to_le_bytes());
+            }
+            Event::Aimed(at, who) => {
+                let who = &who[..who.len().min(crate::aimed::MOST)];
+                out.extend([79, who.len() as u8]);
+                floats(out, at);
+                who.iter().for_each(|w| out.extend(w.to_le_bytes()));
+            }
+            Event::Scene(told) => {
+                use crate::scenes::Who;
+                let made = &told.made;
+                out.push(80);
+                out.extend(told.own.to_le_bytes());
+                out.extend(made.name.to_le_bytes());
+                out.extend(made.flags.to_le_bytes());
+                out.extend(made.list.to_le_bytes());
+                floats(out, &made.place);
+                floats(out, &made.turn);
+                let parts = &told.parts[..told.parts.len().min(crate::scenes::MOST_PARTS)];
+                out.push(parts.len() as u8);
+                for part in parts {
+                    let (kind, id) = match part.who {
+                        Who::Host => (0, 0),
+                        Who::Guest => (1, 0),
+                        Who::Hosts(id) => (2, id),
+                        Who::Guests(id) => (3, id),
+                    };
+                    out.extend(part.role.to_le_bytes());
+                    out.extend([kind | u8::from(part.given) << 2, part.how]);
+                    out.extend(id.to_le_bytes());
+                }
+            }
+            Event::SceneOver(own) => {
+                out.push(81);
+                out.extend(own.to_le_bytes());
+            }
+            Event::Doused(place) => {
+                out.push(78);
+                floats(out, place);
+            }
+            Event::Click(click) => {
+                out.push(77);
+                out.extend(click.at.to_le_bytes());
+                out.extend(click.size.to_le_bytes());
             }
             Event::Fires(places) => {
                 let places = &places[..places.len().min(crate::noise::MOST_FIRES)];
@@ -788,6 +848,52 @@ impl Event {
                 (set != 0 && name != 0).then_some(Event::Noise(id, sound))
             }
             75 => Some(Event::NoNoise(number(r)?)),
+            78 => Some(Event::Doused(spot(r)?)),
+            80 => {
+                use crate::scenes::{MOST_PARTS, Part, Told, Who};
+                let own = number(r)?;
+                let made = crate::hook::hook_scenes::Made {
+                    name: number(r)?,
+                    flags: u64::from_le_bytes(r.take()?),
+                    list: number(r)?,
+                    place: spot(r)?,
+                    turn: [r.float(10.0)?, r.float(10.0)?, r.float(10.0)?],
+                };
+                let count = r.byte().map(usize::from).filter(|c| *c <= MOST_PARTS)?;
+                let part = |r: &mut Reader| {
+                    let role = number(r)?;
+                    let [kind, how] = r.take()?;
+                    let id = number(r)?;
+                    let who = match kind & 3 {
+                        0 => Who::Host,
+                        1 => Who::Guest,
+                        2 => Who::Hosts(id),
+                        _ => Who::Guests(id),
+                    };
+                    let is = crate::crowd::is_person(id) || crate::crowd::is_car(id);
+                    (kind < 8 && role != 0 && (kind & 3 < 2 || is)).then_some(Part {
+                        role,
+                        who,
+                        how,
+                        given: kind & 4 != 0,
+                    })
+                };
+                let parts = (0..count).map(|_| part(r)).collect::<Option<_>>()?;
+                (own != 0 && made.name != 0).then_some(Event::Scene(Told { own, made, parts }))
+            }
+            81 => Some(Event::SceneOver(number(r)?)),
+            79 => {
+                let count = r.byte().map(usize::from);
+                let count = count.filter(|c| *c <= crate::aimed::MOST)?;
+                let at = spot(r)?;
+                let who = (0..count).map(|_| number(r)).collect::<Option<_>>()?;
+                Some(Event::Aimed(at, who))
+            }
+            77 => {
+                let (at, size) = (number(r)?, number(r)?);
+                let click = crate::hook::hook_click::Click { at, size };
+                (at != 0 && at < size).then_some(Event::Click(click))
+            }
             76 => {
                 let count = r.byte().map(usize::from);
                 let count = count.filter(|c| *c <= crate::noise::MOST_FIRES)?;

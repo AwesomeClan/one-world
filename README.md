@@ -44,6 +44,29 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.26. **Both players have to update: it does not connect to any older version.** None
+of it has been tried in the real game yet. Make a manual save first.
+
+- The guest can pick up crates and loot a mission puts into the world. The host's character then
+  gets the host's one, so that the mission counts it.
+- Reloading and the click of an empty gun are heard by both.
+- Taser, gas, fire extinguisher, petrol and sticky charges show in both games. A charge on a car
+  stays on that car.
+- Police and others who aim at the guest are seen aiming at them in the guest's game.
+- Guns and ammo of dead people can be picked up by the guest too.
+- The engines of the nearest street cars sound the same in both games, and their windows are
+  equally far down. A window that was rolled down no longer counts as broken.
+- The guest's game plays the host's cutscenes itself, in step with the host's. The first seconds
+  show the host's camera while the scene loads, and so does every scene the guest's game can't
+  play. If the game crashes in a scene, it is not played there again. An empty file
+  `one-world-camera-only.txt` in the `mods` folder of the guest turns it off.
+- A thing the guest's game could not make at first, because it was still loading, is tried again.
+- A short hang of one game no longer makes the other one show everything late.
+- Cars can have up to 512 parts from a shop, instead of 128.
+
+Not there yet: an arrest of the guest, weapons on cars, and steps of a mission where only the
+host can press the button.
+
 New in 0.17.24. The game no longer crashes when your friend takes a car off the street. 0.17.23
 did that, so both players should update. The two versions do connect to each other. The fix has
 not been tried by two players yet.
@@ -71,10 +94,10 @@ Guns:
 
 Missions and cutscenes:
 
-- The guest gets the camera of the host's cutscenes. The scene itself does not run in the
-  guest's game.
+- The guest gets the camera of the host's cutscenes. The scene itself runs in the guest's game
+  since 0.17.26.
 - Crates, barriers and other things a mission puts into the world are there for the guest. The
-  guest can't pick them up.
+  guest can pick them up since 0.17.26.
 - Alarms and machines that the host's scripts let sound, such as in a bank, sound for the guest.
 
 People and the world:
@@ -93,9 +116,6 @@ Network:
 - What is sent is read back first: one wrong number no longer costs the whole message.
 - The counting of the game's functions is off. An empty file `one-world-code-log.txt` turns it
   on; `one-world-no-code-log.txt` means nothing any more.
-
-Not there yet: the sound and magazine of reloading, taser, gas, extinguisher, petrol, sticky
-charges and weapons on cars.
 
 New in 0.17.20. Both players have to update: it does not connect to 0.17.18 or older. None of it
 has been tried in the real game yet:
@@ -485,7 +505,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.24`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.26`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

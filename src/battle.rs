@@ -120,6 +120,13 @@ pub struct Counts {
     pub locks: u32,
     /// Alarms of cars: told, and set off for the other side.
     pub alarms: [u32; 2],
+    /// Cars whose windows were rolled as over there.
+    pub panes: u32,
+    /// Sounds a gun makes that are no shots: told, played here, and those this
+    /// game did not play.
+    pub clicks: [u32; 3],
+    /// Frames in which a jet of the friend's was shown.
+    pub jets: u32,
 }
 
 /// The gun in this game that a shot shown again comes from: what we show in the
@@ -203,6 +210,10 @@ pub struct Battle {
     tuning: HashMap<u32, (u32, u32, [Instant; 2])>,
     /// What who rides along does in a car.
     riding: Riding,
+    /// The cars it looks after, and others whose windows were rolled as over
+    /// there: which are down there, and how often it was tried.
+    sat: Vec<u32>,
+    rolled: HashMap<u32, (u8, u8)>,
     voices: Voices,
     marks: marks::Told,
     copies: marks::Copies,
@@ -230,6 +241,13 @@ pub struct Battle {
     /// How marked people look: when we looked, and what was told when.
     marked: Option<Instant>,
     told_marked: HashMap<u32, ([u8; 5], Instant)>,
+    /// When we fired last, and when a jet of ours was told last.
+    shot: Option<Instant>,
+    jet: Option<Instant>,
+    /// The jets of others, as they were told last.
+    jets: Vec<(Shot, Instant)>,
+    /// Weapons the log knows, and who fired them.
+    seen: Vec<(u32, &'static str)>,
     /// What we bled in our own game just now.
     bled_here: Vec<(u32, Instant)>,
     /// Lines about hits that did not count, in this minute.
@@ -247,6 +265,7 @@ pub struct Battle {
     cash: Cash,
     store: Seen,
     pub common: Common,
+    aimed: crate::aimed::Told,
     pub counts: Counts,
 }
 
@@ -293,6 +312,16 @@ unsafe fn one(entity: *const u8) -> One {
     unsafe { hook::number(entity) }.map_or((0, 0), |n| (entity as usize, n))
 }
 
+/// A sound our gun makes this close to a shot of ours is that shot, how far from
+/// the friend others still count, in metres, and how many the log gets.
+const CLICKS: Duration = Duration::from_millis(80);
+const HANDLING: f32 = 45.0;
+const CLICKS_SAID: u32 = 12;
+/// A jet, like that of a fire extinguisher: how often it is told, for how long
+/// it goes on without news, and how many weapons the log explains.
+const JET: Duration = Duration::from_millis(60);
+const JET_LASTS: Duration = Duration::from_millis(180);
+const SORTS: usize = 40;
 /// Blood further away from the friend than this is not told, in metres.
 const BLOODY: f32 = 150.0;
 /// A hit on glass is known as the same one for this long.
@@ -318,6 +347,7 @@ impl Battle {
     pub unsafe fn stop(&mut self, link: Option<&Link>) {
         hook::set_front(None);
         hook::free_map();
+        crate::aimed::clear();
         if let Some(link) = link {
             link.events();
             link.shots(usize::MAX);
@@ -423,6 +453,7 @@ impl Battle {
             }
             self.talk(link, scene, me, their);
             self.groans(link, scene, me, their);
+            self.clicks(link, scene, me);
             self.words(link, scene.host, me, their);
             self.blood(link, scene, me);
             self.hits_on_glass(link, scene);
@@ -442,6 +473,8 @@ impl Battle {
                 players.push(friend);
                 self.trains.tell(link, &players);
                 self.lights.tell(link);
+                let theirs = Some(their).filter(|t| !t.is_null() && !hook::dead(*t));
+                self.aimed.tell(link, me, theirs.filter(|_| scene.live));
             } else if scene.live {
                 self.their_trains.step(me);
             } else {
@@ -725,6 +758,85 @@ impl Battle {
             }
         }
         unsafe { self.voices.step(now) };
+    }
+
+    /// For the log, once for each weapon: how it fires and what it does.
+    fn sorts(&mut self, weapon: u32, who: &'static str) {
+        if self.seen.len() < SORTS && !self.seen.contains(&(weapon, who)) {
+            self.seen.push((weapon, who));
+            let (fires, harms) = unsafe { hook::hook_fire::sort(weapon) };
+            crate::say(&format!(
+                "weapon: {who} {weapon:x}, it fires as {fires}, its harm is {harms}"
+            ));
+        }
+    }
+
+    /// What the gun in our hand let hear: the friend's copy of us does not
+    /// handle it by itself.
+    unsafe fn clicks(&mut self, link: &Link, scene: &Scene, me: *const u8) {
+        let us = scene.me.filter(|_| !me.is_null());
+        unsafe {
+            match us {
+                Some(us) => {
+                    hook::hook_click::listen(hook::number_of(me), hook::gun(us.handle, 0));
+                }
+                None => hook::hook_click::listen(0, [0, 0]),
+            }
+        }
+        let made = hook::hook_click::take_clicks(CLICKS);
+        let Some((friend, _)) = scene.friend.filter(|_| us.is_some()) else {
+            return;
+        };
+        if made.is_empty() || apart(place_of(&unsafe { hook::matrix(me) }), friend) > HANDLING {
+            return;
+        }
+        for one in made {
+            // The shot itself, which the friend hears from the shot we told.
+            let with = |t: &Instant| {
+                let (a, b) = (*t.min(&one.when), *t.max(&one.when));
+                b - a < CLICKS
+            };
+            if one.alone && self.shot.as_ref().is_some_and(with) {
+                continue;
+            }
+            self.counts.clicks[OUT] += 1;
+            if self.counts.clicks[OUT] <= CLICKS_SAID {
+                crate::say(&format!(
+                    "gun: ours made the sound {:x} of {:x}{}, told",
+                    one.click.at,
+                    one.click.size,
+                    if one.alone { " by itself" } else { "" }
+                ));
+            }
+            link.tell(&Event::Click(one.click));
+        }
+    }
+
+    /// One of the friend's gun, heard where they are.
+    unsafe fn click(&mut self, click: hook::hook_click::Click, their: *const u8) {
+        if their.is_null() {
+            self.counts.clicks[HERE] += 1;
+            return;
+        }
+        let plays = unsafe {
+            let place = place_of(&hook::matrix(their));
+            let gun = crate::with_props(|p| p.gun_at(place));
+            hook::hook_click::play_click(their, gun, place, click)
+        };
+        let which = if plays { IN } else { HERE };
+        self.counts.clicks[which] += 1;
+        if self.counts.clicks[which] <= CLICKS_SAID {
+            crate::say(&format!(
+                "gun: the friend's made the sound {:x} of {:x}, {}",
+                click.at,
+                click.size,
+                if plays {
+                    "played"
+                } else {
+                    "this game can't play it now"
+                }
+            ));
+        }
     }
 
     fn hits_on_glass(&mut self, link: &Link, scene: &Scene) {
@@ -1040,7 +1152,24 @@ impl Battle {
             let one = scene.ours_now.iter().find(|p| p.0 as usize == who);
             one.map(|p| p.1)
         };
+        // A jet is a shot in every frame: less often is enough to show it.
+        shots.retain(|s| {
+            if !us(s.shooter) {
+                return true;
+            }
+            self.sorts(s.weapon, "we fire");
+            if !unsafe { hook::hook_fire::is_jet(s.weapon) } {
+                return true;
+            }
+            self.noise.jet = Some(now);
+            let due = self.jet.is_none_or(|t| now - t >= JET);
+            if due {
+                self.jet = Some(now);
+            }
+            due
+        });
         for shot in shots.iter().filter(|s| us(s.shooter)) {
+            self.shot = Some(now);
             crate::notice::local_shot(shot.weapon, apart(shot.from, friend) < SHOTS);
         }
         shots.retain(|s| {
@@ -1369,10 +1498,15 @@ impl Battle {
                 Event::Piece(id, piece) if !scene.host => unsafe {
                     self.their_stage.show(id, piece)
                 },
-                Event::NoPiece(id) if !scene.host => unsafe { self.their_stage.hide(id) },
+                Event::NoPiece(id) if !scene.host => self.their_stage.hide(id),
                 Event::Noise(id, sound) if !scene.host => unsafe { self.noise.heard(id, sound) },
                 Event::NoNoise(id) if !scene.host => unsafe { self.noise.ended(id) },
                 Event::Fires(places) => self.noise.heard_fires(places),
+                Event::Click(click) => unsafe { self.click(click, their) },
+                Event::Aimed(at, who) if !scene.host => crate::aimed::heard(at, who),
+                Event::Scene(told) if !scene.host => crate::scenes::heard(told),
+                Event::SceneOver(own) if !scene.host => crate::scenes::heard_over(own),
+                Event::Doused(place) => unsafe { self.noise.doused(place) },
                 Event::Door(number, order) if !scene.host => self.their_doors.told(number, order),
                 // What each carries is their own, in their own game.
                 Event::Cash(true, _) => {}
@@ -1474,6 +1608,9 @@ impl Battle {
                 | Event::Train(_)
                 | Event::Talk(_)
                 | Event::Map(_)
+                | Event::Aimed(..)
+                | Event::Scene(_)
+                | Event::SceneOver(_)
                 | Event::NoTalk(_) => {}
                 Event::Swing(door, open) => {
                     let held = self.held(scene.host);
@@ -1503,7 +1640,12 @@ impl Battle {
             unsafe { self.obey.step(me, &cars, ours.map(|c| c.1)) };
         }
         for one in link.shots(AT_ONCE) {
-            let shot = one.shot;
+            let mut shot = one.shot;
+            if !scene.host
+                && let Some(who) = copy(shot.shooter)
+            {
+                crate::aimed::bend(&mut shot, place_of(&unsafe { hook::matrix(who) }));
+            }
             let shooter = if shot.shooter == MINE {
                 body.filter(|_| !their.is_null()).map(|b| b.handle)
             } else {
@@ -1524,9 +1666,37 @@ impl Battle {
                     crate::meter::meters().shown.add(age);
                 }
                 self.counts.quiet[IN] += u32::from(shot.quiet != 0);
+                if shot.shooter == MINE {
+                    self.sorts(shot.weapon, "the friend fires");
+                }
+                if unsafe { hook::hook_fire::is_jet(shot.weapon) } {
+                    self.jets.retain(|j| j.0.shooter != shot.shooter);
+                    self.jets.push((shot, Instant::now()));
+                    continue;
+                }
                 let gun = unsafe { muzzle(shooter, shot.from) };
                 self.counts.flashes += u32::from(!gun.is_null());
                 unsafe { hook::fire(shooter, &shot, gun) };
+            }
+        }
+        // One of those goes on until the next is here, or it is over.
+        self.jets.retain(|j| j.1.elapsed() < JET_LASTS);
+        for (jet, _) in &self.jets {
+            let shooter = if jet.shooter == MINE {
+                body.filter(|_| !their.is_null()).map(|b| b.handle)
+            } else {
+                copy(jet.shooter).map(|c| unsafe { hook::handle(c) })
+            };
+            let Some(shooter) = shooter else {
+                continue;
+            };
+            unsafe {
+                let gun = muzzle(shooter, jet.from);
+                if gun.is_null() {
+                    continue;
+                }
+                self.counts.jets += 1;
+                hook::fire(shooter, jet, gun);
             }
         }
         // After what hit them: that waits until they are among ours.
@@ -1616,6 +1786,7 @@ impl Battle {
             .collect();
         inside.sort_by_key(|c| c.id);
         inside.dedup_by_key(|c| c.id);
+        self.sat = inside.iter().map(|c| c.id).collect();
         unsafe { self.riding.windows(link, &inside) };
     }
 
@@ -1890,6 +2061,8 @@ impl Battle {
                     ));
                 }
                 unsafe { hook::set_car_hurt(handle, &now, &to) };
+            } else if !self.sat.contains(&id) {
+                unsafe { self.roll(id, handle, &told, &now) };
             }
             if let Some(loss) = mend.tell {
                 self.counts.losses[OUT] += 1;
@@ -1905,5 +2078,32 @@ impl Battle {
         let told = |id: u32| scene.told.iter().any(|t| t.0 == id);
         self.dents.keep(told);
         self.looked.retain(|id, _| told(*id));
+        self.rolled.retain(|id, _| told(*id));
+    }
+
+    /// People in the street have their windows down or not, by chance and in
+    /// each game for itself: here as in the other one.
+    unsafe fn roll(&mut self, id: u32, handle: Handle, told: &Hurt, now: &Hurt) {
+        const TRIES: u8 = 3;
+        let which = (told.down ^ now.down) & !(told.windows | now.windows);
+        if which == 0 {
+            return;
+        }
+        let tried = self.rolled.entry(id).or_insert((told.down, 0));
+        if tried.0 != told.down {
+            *tried = (told.down, 0);
+        }
+        tried.1 = tried.1.saturating_add(1);
+        match tried.1 {
+            ..=TRIES => {
+                self.counts.panes += 1;
+                unsafe { crate::riding::roll(handle, which, told.down) };
+            }
+            n if n == TRIES + 1 => crate::say(&format!(
+                "windows: car {id:x} has {:08b} down there and {:08b} here, and they don't move",
+                told.down, now.down
+            )),
+            _ => {}
+        }
     }
 }

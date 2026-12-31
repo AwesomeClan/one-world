@@ -43,9 +43,10 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn add(&mut self, now: u64, sent: u64, player: Player) {
+    /// Moment `number` came in, by our clock at `now`.
+    pub fn add(&mut self, now: u64, sent: u64, number: u32, player: Player) {
         let (now, sent) = (now as f64, sent as f64);
-        self.pace.add(now, sent);
+        self.pace.add(now, sent, number);
         let at = self.shots.partition_point(|s| s.sent < sent);
         if self.shots.get(at).is_none_or(|s| s.sent != sent) {
             self.shots.insert(at, Shot { sent, player });
@@ -241,6 +242,11 @@ fn shot_between(a: Option<&Film>, b: Option<&Film>, part: f32) -> Option<Film> {
             out.turn[i] += turn * part;
         }
         out.wide += (b.wide - out.wide) * part;
+    }
+    if let (Some((own, at)), Some((next, to))) = (&mut out.plays, b.plays)
+        && *own == next
+    {
+        *at += (to - *at) * part;
     }
     if let (Some(you), Some(to)) = (&mut out.you, &b.you)
         && flat(you.place, to.place) < CUT

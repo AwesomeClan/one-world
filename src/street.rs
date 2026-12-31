@@ -31,6 +31,8 @@ const HURT: Duration = Duration::from_millis(400);
 const LOOKS: usize = 5;
 /// Metres up to which wheels, doors and guns are told about.
 const PARTS: f32 = 60.0;
+/// The same for what an engine does.
+const HEARD: f32 = 50.0;
 /// How often the fire on a copy is looked at.
 const FIRE: Duration = Duration::from_millis(500);
 /// Something that was ordered, or clothes, and did not come.
@@ -554,6 +556,39 @@ pub fn stance(place: [f32; 3], heading: f32, lean: Option<[f32; 4]>) -> ([f32; 3
     (place, lean.unwrap_or([0.0, 0.0, sin, cos]))
 }
 
+/// Whether somebody points a gun at that body, which is at `at`: with one in the
+/// hand, turned to it, and out to hurt it or of the police.
+///
+/// # Safety
+/// Both are living people of this frame. See `hook::set_clock`.
+pub unsafe fn aims_at(
+    who: *const u8,
+    body: *const u8,
+    at: [f32; 3],
+    far: f32,
+    within: f32,
+) -> bool {
+    unsafe {
+        let own = hook::matrix(who);
+        let (from, looks) = (place_of(&own), own[1]);
+        let way = [at[0] - from[0], at[1] - from[1]];
+        let long = way[0].hypot(way[1]);
+        if long > far || (at[2] - from[2]).abs() > far {
+            return false;
+        }
+        let along = (way[0] * looks[0] + way[1] * looks[1]) / long.max(0.01);
+        if along < within.cos() || hook::dead(who) || !hook::has_handle(who) {
+            return false;
+        }
+        let handle = hook::handle(who);
+        let gun = hook::object(hook::gun(handle, 0));
+        if gun.is_null() || !hook::visible(gun) {
+            return false;
+        }
+        hook::is_after(handle, hook::handle(body)) || POLICE.contains(&hook::manner(handle).group)
+    }
+}
+
 /// The gun somebody has in the right hand, if it is to be seen.
 unsafe fn gun_of(person: *const u8) -> Option<Held> {
     unsafe {
@@ -940,6 +975,21 @@ impl Street {
         (!vehicle.is_null()).then(|| (unsafe { hook::handle(vehicle) }, vehicle))
     }
 
+    /// The copy of one of the host's people, to have a part in a scene, or the
+    /// one of this game who is them.
+    pub fn actor(&self, id: u32) -> Option<(Handle, *const u8)> {
+        let copy = self
+            .people
+            .iter()
+            .find(|p| p.id == id && p.ours.is_none() && !p.fell && !p.dead);
+        if let Some(copy) = copy {
+            return Some((copy.handle, copy.person));
+        }
+        let own = self.stands.iter().find(|s| s.id == id)?;
+        let person = unsafe { hook::person(own.handle) };
+        (!person.is_null()).then_some((own.handle, person))
+    }
+
     /// The number both games know a car of the street by.
     ///
     /// # Safety
@@ -1114,6 +1164,17 @@ impl Street {
                 hook::car_hurt(hook::spare_handle(vehicle)?)
             });
         }
+        // The nearest whose engine runs, which are those that can be heard.
+        let mut loud: Vec<usize> = Vec::new();
+        for (away, _, vehicle) in &near_cars {
+            if *away <= HEARD
+                && loud.len() < hook::hook_engine::MOST_LOUD
+                && unsafe { hook::lamps(*vehicle) }.engine
+            {
+                loud.push(*vehicle as usize);
+            }
+        }
+        let motors = hook::hook_engine::street_does(&loud);
         let cars = near_cars
             .into_iter()
             .filter_map(|(away, id, vehicle)| {
@@ -1138,7 +1199,13 @@ impl Street {
                 let seen = (away <= PARTS).then_some(vehicle);
                 let parts = seen.and_then(|v| unsafe { Skeleton::read(hook::skeleton_of(v)) });
                 let parts = parts.map(|s| unsafe { (source(&s), s.parents()) });
-                Some(RawCar { car, away, parts })
+                let motor = motors.iter().find(|m| m.0 == vehicle as usize);
+                Some(RawCar {
+                    car,
+                    away,
+                    motor: motor.map(|m| m.1),
+                    parts,
+                })
             })
             .take(crate::crowd::MOST_CARS)
             .collect();
@@ -1292,19 +1359,26 @@ impl Street {
                 self.customers_back(|_| false);
             }
             self.move_cars(&cars, scene);
+            let motors = self.cars.iter().filter_map(|c| {
+                let told = all.iter().find(|s| s.car.id == c.id)?.motor?;
+                (scene.live && !theirs(c.id)).then_some((c.vehicle as usize, told))
+            });
+            hook::hook_engine::street_sounds(motors.collect());
             self.move_people(&people, scene);
             self.dress(&people);
             let parts = self.cars.iter().map(|c| {
                 let shown = all
                     .iter()
                     .find(|s| s.car.id == c.id && !self.opened.iter().any(|o| o.0 == c.id));
-                let joints = shown.and_then(|s| s.joints.clone());
-                (part_number(c.vehicle), joints)
+                let number = part_number(c.vehicle);
+                let shown = shown.filter(|_| !crate::scenes::acts(number));
+                (number, shown.and_then(|s| s.joints.clone()))
             });
             let bodies = self
                 .people
                 .iter()
                 .filter(|p| p.ours.is_none() && (!p.fell || p.borne) && p.pulled.is_none())
+                .filter(|p| !crate::scenes::acts(p.own))
                 .map(|p| {
                     let shown = people.iter().find(|s| s.id == p.id);
                     (p.own, shown.and_then(|s| s.joints.clone()))
@@ -1368,6 +1442,7 @@ impl Street {
             .collect();
         self.people.retain(|p| {
             let stays = people.iter().any(|s| s.id == p.id && s.model == p.model)
+                || crate::scenes::acts(p.own)
                 || scene.live && p.pulled.is_some_and(|t| t.elapsed() < PULLED);
             if !stays {
                 crate::say(&format!(
@@ -1381,6 +1456,7 @@ impl Street {
         self.cars.retain(|c| {
             // Not from under anyone: their turn comes when it is empty.
             let stays = self.towed == Some(c.id)
+                || crate::scenes::acts(unsafe { part_number(c.vehicle) })
                 || scene.live && [self.reserved, self.friend_takes].contains(&Some(c.id))
                 || used.contains(&c.vehicle)
                 || cars.iter().any(|s| s.id == c.id && s.model == c.model);
@@ -1504,7 +1580,9 @@ impl Street {
             }
         }
         for copy in &mut self.cars {
-            if [self.towed, self.grabbed, self.friend_grabs].contains(&Some(copy.id)) {
+            if [self.towed, self.grabbed, self.friend_grabs].contains(&Some(copy.id))
+                || crate::scenes::acts(unsafe { part_number(copy.vehicle) })
+            {
                 if std::mem::take(&mut copy.frozen) {
                     unsafe { hook::freeze(copy.handle, false) }
                 }
@@ -1585,6 +1663,11 @@ impl Street {
                 continue;
             }
             if unsafe { copy.is_pulled(taken) } {
+                continue;
+            }
+            // A scene of this game moves them.
+            if crate::scenes::acts(copy.own) {
+                (copy.ready, copy.available, copy.put) = (false, false, None);
                 continue;
             }
             let apart = scene
@@ -2625,7 +2708,8 @@ impl Street {
     /// Takes this game's own street away: only what it made by chance and no
     /// script holds on to, and only what was here at the last look too.
     unsafe fn sweep(&mut self, scene: &Scene) {
-        if self.swept.is_some_and(|t| t.elapsed() < SWEEP) {
+        // A scene may have people of its own.
+        if self.swept.is_some_and(|t| t.elapsed() < SWEEP) || crate::scenes::wanted() {
             return;
         }
         self.swept = Some(Instant::now());

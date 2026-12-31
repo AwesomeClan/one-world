@@ -1806,7 +1806,7 @@ struct Item {
     why: Why,
 }
 
-/// What became of it. All but `Told` are tried again.
+/// What became of it. All but `Told` and `Goal` are tried again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Why {
     New,
@@ -1814,7 +1814,8 @@ enum Why {
     Told,
     /// They know it already, as something somebody had in hand.
     Known,
-    /// A mission has a mark on it: its goal, which only the host's game counts.
+    /// A mission waits for it. The friend has it too, and when they take it our
+    /// game takes it as well: only the host's game counts it.
     Goal,
     /// The game lets nobody take it now, by its reason.
     Blocked(u32),
@@ -1900,13 +1901,21 @@ impl Drops {
                 (Take::Blocked(why), ..) => Why::Blocked(why),
                 (_, None, _) => Why::NoHandle,
                 (_, _, None) => Why::NoItem,
-                (_, _, Some((handle, _))) if script && unsafe { hook::has_mark(handle) } => {
-                    Why::Goal
+                (_, _, Some((handle, gun))) => {
+                    // What a mission waits for: once the friend has theirs, our
+                    // own player gets this one, so that the mission counts it.
+                    let goal = script
+                        && (unsafe { hook::has_mark(handle) }
+                            || hook::is_pickup(&gun)
+                                && unsafe { hook::hook_stage::of_mission(at) });
+                    match crate::with_props(|p| p.offer(handle, goal)) {
+                        true if goal => Why::Goal,
+                        true => Why::Told,
+                        false => Why::Known,
+                    }
                 }
-                (_, _, Some((handle, _))) if crate::with_props(|p| p.offer(handle)) => Why::Told,
-                _ => Why::Known,
             };
-            told += usize::from(why == Why::Told);
+            told += usize::from(matches!(why, Why::Told | Why::Goal));
             // Said once for each answer, tried again every time.
             if std::mem::replace(&mut known.why, why) != why {
                 let [x, y, z] = place;

@@ -228,7 +228,7 @@ pub unsafe fn may(
     let most = if is(vehicle) { LEAVES } else { NEAR };
     !placed
         && here.is_some_and(|h| apart(h, place) < most)
-        && !hook::films()
+        && !crate::scenes::watches()
         && unsafe { hook::ground_loaded(handle) }
 }
 

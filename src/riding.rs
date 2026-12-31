@@ -503,7 +503,7 @@ impl Riding {
 
 /// # Safety
 /// See `Riding::heard`.
-unsafe fn roll(handle: Handle, which: u8, down: u8) {
+pub unsafe fn roll(handle: Handle, which: u8, down: u8) {
     for window in (0..8).filter(|w| which & 1 << w != 0) {
         unsafe { hook::roll_window(handle, window, down & 1 << window != 0) };
     }

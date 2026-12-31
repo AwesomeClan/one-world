@@ -22,9 +22,15 @@ pub(super) const FITTING: usize = 0x4B_F860;
 pub(super) const ABLE: usize = 0x505_0850;
 /// `fn(gun, on)`, for one frame.
 pub(super) const LIGHT: usize = 0x4C1_6DA0;
+/// `fn(weapon, shot)`: how a shot sounds.
+pub(super) const LOUD: usize = 0x10A_A2F0;
+pub(super) const LOUD_BEGIN: usize = 5;
+/// `fn(name) -> what the game knows of a weapon`, null for none.
+pub(super) const ABOUT: usize = 0x1A_1810;
 
 pub(super) static OWN_MAKE_WEAPON: AtomicUsize = AtomicUsize::new(0);
 pub(super) static OWN_FLASH: AtomicUsize = AtomicUsize::new(0);
+pub(super) static OWN_LOUD: AtomicUsize = AtomicUsize::new(0);
 
 /// Of a weapon: its kind, what is fitted to it, the thing it is in the world,
 /// and whether people do not hear it.
@@ -43,10 +49,21 @@ const MOST: usize = 40;
 /// In `Shot::quiet`: silent, and nothing on the gun that makes it so.
 pub const BY_ITSELF: u32 = 1;
 
+/// How a weapon fires, as the game counts it (0xE0A130): something that flies
+/// off, and a jet, like that of a fire extinguisher or a can of petrol.
+const FLIES: [u32; 2] = [1, 3];
+const JET: u32 = 4;
+/// What is burning does, as a weapon.
+const BURNING: u32 = 0xDF8E_89EB;
+
 #[derive(Clone, Copy)]
 struct Again {
     quiet: u32,
     gun: *mut u8,
+    /// The weapon that `gun` is, for a jet only: one goes on for as long as the
+    /// same weapon fires, so the one made for a single shot shows and sounds
+    /// like nothing.
+    jet: *mut u8,
 }
 
 thread_local! {
@@ -56,9 +73,13 @@ thread_local! {
 
 /// `act` with what `make_weapon` and `flash` need. `gun` is a living thing of
 /// this frame or null.
-pub(super) fn again<T>(quiet: u32, gun: *const u8, act: impl FnOnce() -> T) -> T {
+pub(super) fn again<T>(quiet: u32, gun: *const u8, jet: bool, act: impl FnOnce() -> T) -> T {
     let gun = gun.cast_mut();
-    AGAIN.set(Some(Again { quiet, gun }));
+    let jet = match jet && !gun.is_null() {
+        true => unsafe { weapon_at(gun).cast_mut() },
+        false => std::ptr::null_mut(),
+    };
+    AGAIN.set(Some(Again { quiet, gun, jet }));
     let out = act();
     AGAIN.set(None);
     out
@@ -90,8 +111,59 @@ pub(super) unsafe fn flies(weapon: *const u8) -> bool {
         if how == 0 {
             how = ptr(all, 0x10).add(0x28).cast::<u32>().read();
         }
-        matches!(how, 1 | 3)
+        FLIES.contains(&how)
     }
+}
+
+/// How a weapon of this name fires, and what sort of harm it does.
+unsafe fn about(name: u32) -> Option<(u32, u32)> {
+    unsafe {
+        let ptr = |of: *const u8, at: usize| of.add(at).cast::<*const u8>().read();
+        let about = game::<unsafe extern "system" fn(u32) -> *const u8>(ABOUT)(name);
+        let all = Some(about).filter(|a| !a.is_null());
+        let main = all.map(|a| ptr(a, 0x10)).filter(|m| !m.is_null())?;
+        let fires = main.add(0x28).cast::<u32>().read();
+        let ways = match about.add(0x118).cast::<u16>().read() {
+            0 => std::ptr::null(),
+            _ => ptr(about, 0x110),
+        };
+        let first = Some(ways).filter(|w| !w.is_null()).map(|w| ptr(w, 0));
+        let first = first.filter(|w| !w.is_null()).map(|w| ptr(w, 0x10));
+        let first = first.filter(|w| !w.is_null());
+        let harms = first.map_or(0, |w| w.add(0x1C).cast::<u32>().read());
+        Some((fires, harms))
+    }
+}
+
+/// Whether it fires a jet.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn is_jet(name: u32) -> bool {
+    unsafe { about(name) }.is_some_and(|(fires, _)| fires == JET)
+}
+
+/// For the log: how it fires and what sort of harm it does, by the game's own
+/// numbers.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn sort(name: u32) -> (u32, u32) {
+    unsafe { about(name) }.unwrap_or((u32::MAX, u32::MAX))
+}
+
+/// Harm that goes on long after the bang: gas, and what burns. For `friend` only
+/// gas counts: the same fires burn in their own game.
+pub(super) unsafe fn lasts(name: u32, friend: bool) -> bool {
+    if name == BURNING {
+        return !friend;
+    }
+    let sorts = unsafe { (about(name), about(BURNING)) };
+    let (Some((fires, harms)), burning) = sorts else {
+        return false;
+    };
+    let burns = burning.is_some_and(|b| b.1 == harms && harms != 0);
+    FLIES.contains(&fires) && !(friend && burns)
 }
 
 /// 0 for a loud one, `BY_ITSELF`, or the name of what makes it silent.
@@ -155,9 +227,13 @@ pub(super) unsafe extern "system" fn make_weapon(wish: *mut u8, other: usize) ->
 pub(super) unsafe extern "system" fn flash(weapon: *mut u8, shot: *mut u8) {
     type Own = unsafe extern "system" fn(*mut u8, *mut u8);
     let own = OWN_FLASH.load(Ordering::Acquire);
-    let gun = AGAIN.get().map_or(std::ptr::null_mut(), |a| a.gun);
+    let again = AGAIN.get();
+    let gun = again.map_or(std::ptr::null_mut(), |a| a.gun);
     unsafe {
         let own = std::mem::transmute::<usize, Own>(own);
+        if let Some(again) = again.filter(|a| !a.jet.is_null()) {
+            return own(again.jet, shot);
+        }
         let thing = weapon.add(THING).cast::<*mut u8>();
         if gun.is_null() || !thing.read().is_null() {
             return own(weapon, shot);
@@ -170,16 +246,27 @@ pub(super) unsafe extern "system" fn flash(weapon: *mut u8, shot: *mut u8) {
     }
 }
 
+/// In place of `LOUD`.
+pub(super) unsafe extern "system" fn loud(weapon: *mut u8, shot: *mut u8) {
+    type Own = unsafe extern "system" fn(*mut u8, *mut u8);
+    let own = OWN_LOUD.load(Ordering::Acquire);
+    let jet = AGAIN.get().map_or(std::ptr::null_mut(), |a| a.jet);
+    let weapon = if jet.is_null() { weapon } else { jet };
+    unsafe { std::mem::transmute::<usize, Own>(own)(weapon, shot) }
+}
+
 /// The weapon that a thing is, null for other things.
-unsafe fn weapon_of(gun: Handle) -> *const u8 {
-    unsafe {
-        let thing = object(gun);
-        if thing.is_null() {
-            return thing;
-        }
-        let number = thing.add(0x9C).cast::<u32>().read();
-        game::<unsafe extern "system" fn(u32) -> *const u8>(WEAPON)(number)
+pub(super) unsafe fn weapon_of(gun: Handle) -> *const u8 {
+    let thing = unsafe { object(gun) };
+    if thing.is_null() {
+        return thing;
     }
+    unsafe { weapon_at(thing) }
+}
+
+unsafe fn weapon_at(thing: *const u8) -> *const u8 {
+    let number = unsafe { number_of(thing) };
+    unsafe { game::<unsafe extern "system" fn(u32) -> *const u8>(WEAPON)(number) }
 }
 
 /// Whether the light on a gun is on.

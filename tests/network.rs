@@ -112,6 +112,7 @@ fn everything_arrives_as_it_was() {
         parts: [200, 3, 0],
         tyres: 0b10_0001,
         windows: 0b1000_0001,
+        down: 0b0000_0100,
         wrecked: true,
         burning: false,
     };
@@ -139,6 +140,7 @@ fn everything_arrives_as_it_was() {
             gun: None,
             arm: None,
             lit: false,
+            on: None,
         })
         .collect();
     p.slips = (0..4).map(slip).collect();
@@ -301,6 +303,7 @@ fn shot(x: f32, turn: f32) -> Film {
             lean: None,
             body: actor.body,
         }),
+        plays: Some((7, x)),
     }
 }
 
@@ -314,7 +317,7 @@ fn a_scene_is_seen_smoothly() {
             // The other end of the circle comes in the middle of a move.
             let first = shot(0.0, 3.1);
             player.shot = Some(if i < 58 { first } else { shot(x, turn) });
-            p.add(i * 33_333, i * 33_333, player);
+            p.add(i * 33_333, i * 33_333, i as u32, player);
         }
         let mut seen = Vec::new();
         for ms in 1700..2050u64 {
@@ -358,12 +361,13 @@ fn things_go_along() {
             gun: None,
             arm: None,
             lit: false,
+            on: None,
         }];
         p
     };
     let mut p = Playback::default();
     for i in 0..60u64 {
-        p.add(i * 33_333, i * 33_333, with(i as f64 / 30.0));
+        p.add(i * 33_333, i * 33_333, i as u32, with(i as f64 / 30.0));
         let Some(shown) = p.at(i * 33_333 + 11_000) else {
             continue;
         };
@@ -556,16 +560,18 @@ fn broken_packets_are_refused() {
 /// the largest and smallest step per frame and the delay behind the fastest packet.
 fn play(delay: f64, jitter: f64, loss: f64, drift: f64) -> (f32, f32, f32, f64) {
     let mut dice = Dice(4242);
-    let mut arriving: Vec<(f64, f64)> = Vec::new();
+    let mut arriving: Vec<(f64, f64, u32)> = Vec::new();
     // Their clock starts elsewhere and runs a little fast.
     let theirs = |t: f64| 500.0 + t * (1.0 + drift);
     let mut t = 0.0;
+    let mut number = 0;
     while t < 40.0 {
         // Seven packets make one moment.
         if (0..7).all(|_| dice.roll() >= loss) {
             let late = (0..7).map(|_| dice.roll() * jitter).fold(0.0, f64::max);
-            arriving.push((t + (delay + late) / 1000.0, t));
+            arriving.push((t + (delay + late) / 1000.0, t, number));
         }
+        number += 1;
         t += 0.028 + dice.roll() * 0.012;
     }
     arriving.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -575,10 +581,11 @@ fn play(delay: f64, jitter: f64, loss: f64, drift: f64) -> (f32, f32, f32, f64) 
     let mut last: Option<Player> = None;
     let mut now = 0.0;
     while now < 39.0 {
-        while let Some((_, sent)) = arriving.next_if(|a| a.0 <= now) {
+        while let Some((_, sent, number)) = arriving.next_if(|a| a.0 <= now) {
             p.add(
                 (now * 1e6) as u64,
                 (theirs(sent) * 1e6) as u64,
+                number,
                 walker(sent),
             );
         }
@@ -638,7 +645,7 @@ fn jumps_and_silence() {
     far.place[0] += 500.0;
     for i in 0..20u64 {
         let who = if i < 10 { walker(0.0) } else { far.clone() };
-        p.add(i * 33_000, i * 33_000, who);
+        p.add(i * 33_000, i * 33_000, i as u32, who);
         if let Some(shown) = p.at(i * 33_000) {
             // Either place, never on the way between them.
             assert!(apart(&shown, &walker(0.0)) < 1.0 || apart(&shown, &far) < 1.0);
@@ -650,7 +657,7 @@ fn jumps_and_silence() {
     assert!(apart(&still, &later) < 0.01);
     assert_eq!(still.body.pose, later.body.pose);
     assert!(p.at(6_500_000).is_none(), "gone after five seconds");
-    p.add(9_000_000, 9_000_000, walker(0.0));
+    p.add(9_000_000, 9_000_000, 20, walker(0.0));
     assert!(p.at(9_010_000).is_some(), "and back");
 }
 
@@ -952,6 +959,7 @@ fn costs_little() {
         p.add(
             i * 33_000,
             i * 33_000,
+            i as u32,
             if i % 2 == 0 { a.clone() } else { b.clone() },
         );
         std::hint::black_box(p.at(i * 33_000 + 7_000));
@@ -1025,12 +1033,19 @@ fn a_fast_car_drives_smoothly() {
     let mut last: Option<Player> = None;
     let (mut most, mut least, mut off) = (0.0f32, f32::INFINITY, 0.0f32);
     let mut sent = 0.0;
+    let mut number = 0;
     for frame in 0..1200 {
         let now = f64::from(frame) / 60.0;
         while sent <= now {
             if dice.roll() > 0.1 {
-                p.add((now * 1e6) as u64, (sent * 1e6) as u64, driver(sent));
+                p.add(
+                    (now * 1e6) as u64,
+                    (sent * 1e6) as u64,
+                    number,
+                    driver(sent),
+                );
             }
+            number += 1;
             sent += 1.0 / 30.0;
         }
         let Some(shown) = p.at((now * 1e6) as u64) else {
@@ -1078,7 +1093,12 @@ fn rolls(car: Car, seconds: f64, away: f32) -> RawCar {
     }
     let parents = parents()[..60].to_vec();
     let parts = (away <= 60.0).then_some((body, parents));
-    RawCar { car, away, parts }
+    RawCar {
+        car,
+        away,
+        motor: None,
+        parts,
+    }
 }
 
 fn passer(id: u32, seconds: f64, away: f32) -> Raw {
@@ -1211,6 +1231,7 @@ fn people_and_cars_move_smoothly() {
             place: [n as f32, 0.0, 0.0],
             turn: [0.0, 0.0, 0.0, 1.0],
             what: Some((5, [0; 19])),
+            motor: None,
             hurt: Hurt::default(),
             lamps: Lamps::default(),
             pose: Moves::default(),

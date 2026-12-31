@@ -160,7 +160,7 @@ impl Back {
                 self.numbers = (self.numbers + 1) % 0xFFFF;
                 let number = OURS + self.numbers;
                 let [x, y, z] = crate::car::place_of(&hook::matrix(me.person));
-                if hook::order_parts(number, [x, y, z - BELOW], arm.kind, 0, &arm.parts) {
+                if hook::order_parts(number, [x, y, z - BELOW], (arm.kind, 0), &arm.parts, false) {
                     self.waits = Some(Made {
                         number,
                         arm,

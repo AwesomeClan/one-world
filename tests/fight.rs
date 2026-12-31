@@ -8,9 +8,11 @@ use one_world::fight::{
     Verdict, YOURS,
 };
 use one_world::hook::Loose;
+use one_world::hook::hook_scenes::Made;
 use one_world::lights::{Held, Light, Lights};
 use one_world::map;
 use one_world::marks::{self, MOST_CHANGES, Mark};
+use one_world::scenes::{Part, Told, Who};
 use one_world::shots::{ShotsIn, ShotsOut};
 use one_world::talk::Talk;
 use one_world::trains::{self, Train};
@@ -187,6 +189,33 @@ fn nonsense_is_refused() {
     assert!(read(go([1.0; 3], None)) && read(go([1.0; 3], Some(-3.0))));
     assert!(!read(go([f32::NAN; 3], None)) && !read(go([1.0; 3], Some(99.0))));
     assert!(read(Event::Burn));
+    let part = |who, given| Part {
+        role: 3,
+        who,
+        how: 1,
+        given,
+    };
+    let told = |parts| {
+        Event::Scene(Told {
+            own: 9,
+            made: Made {
+                name: 5,
+                flags: 1 << 40,
+                list: 0,
+                place: [1.0, 2.0, 3.0],
+                turn: [0.0, 0.0, -3.0],
+            },
+            parts,
+        })
+    };
+    let all = [
+        part(Who::Host, true),
+        part(Who::Guest, false),
+        part(Who::Hosts(3 << 17 | 4), true),
+        part(Who::Guests(2 << 17 | 4), false),
+    ];
+    assert!(read(told(all.to_vec())) && read(told(Vec::new())) && read(Event::SceneOver(9)));
+    assert!(!read(told(vec![part(Who::Hosts(4 << 17), true)])));
     let mark = Mark {
         style: 5,
         label: 6,
