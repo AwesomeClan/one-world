@@ -44,6 +44,11 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.29. The guest's game no longer crashes when a script of the host's game plays a sound
+nearby, like an alarm. It did so every time, often seconds after the two met. The guest needs this
+version, the host should update too. 0.17.28 and 0.17.29 do connect to each other. The fix has not
+been tried by two players yet.
+
 New in 0.17.28. **Both players have to update: 0.17.26 and 0.17.27 do not work.** They turn
 themselves off about a minute after the game starts. larp changes a few of the game's
 instructions while it loads the game, and the mod took that for an unknown version of the game.
@@ -526,7 +531,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.28`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.29`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

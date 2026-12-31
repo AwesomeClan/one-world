@@ -241,12 +241,22 @@ pub unsafe fn end_set(set: u32) {
 pub unsafe fn play(set: u32, sound: &Sound, on: *const u8) -> Option<u32> {
     type New = unsafe extern "system" fn(u32, u32, *const *const u8) -> u32;
     type Play = unsafe extern "system" fn(u32, *const *const u8);
-    /// As a script's own object: what counts begins after the first word.
+    /// As a script's own object: what counts begins after the first word. The
+    /// game reads the place in it 16 bytes at once, which crashes unless that
+    /// beginning lies on a multiple of 16.
     #[repr(C, align(16))]
-    struct Object([u8; 0x60]);
-    let mut first = Object([0; 0x60]);
-    let mut how = Object([0; 0x60]);
-    let mut put = |at: usize, bytes: &[u8]| how.0[at..at + bytes.len()].copy_from_slice(bytes);
+    struct Object {
+        before: [u8; 8],
+        own: [u8; 0x60],
+    }
+    const _: () = assert!((std::mem::offset_of!(Object, own) + 8).is_multiple_of(16));
+    const EMPTY: Object = Object {
+        before: [0; 8],
+        own: [0; 0x60],
+    };
+    let mut first = EMPTY;
+    let mut how = EMPTY;
+    let mut put = |at: usize, bytes: &[u8]| how.own[at..at + bytes.len()].copy_from_slice(bytes);
     let kind = if on.is_null() { AT_PLACE } else { ON_ENTITY };
     put(0x08, &sound.source.to_le_bytes());
     if !on.is_null() {
@@ -263,14 +273,14 @@ pub unsafe fn play(set: u32, sound: &Sound, on: *const u8) -> Option<u32> {
     put(0x44, &kind.to_le_bytes());
     put(0x48, &[sound.ways[2]]);
     // One of its own, not another player's of the same name.
-    first.0[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+    first.own[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
     unsafe {
         let _lock = ScriptLock::take();
-        let made = game::<New>(NEW_SOUND)(set, sound.name, &first.0.as_ptr());
+        let made = game::<New>(NEW_SOUND)(set, sound.name, &first.own.as_ptr());
         if made as usize >= MOST_SOUNDS {
             return None;
         }
-        game::<Play>(PLAY_SOUND)(made, &how.0.as_ptr());
+        game::<Play>(PLAY_SOUND)(made, &how.own.as_ptr());
         Some(made)
     }
 }
