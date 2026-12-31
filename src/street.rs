@@ -527,12 +527,13 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// The game's birds and dogs are people to it as well, and a roof full of birds
-/// took most of the places. They get this many, and more when there are not
-/// enough people: how many of the nearest of each are told about.
+/// took most of the places. They get this many, and more, up to a limit, when
+/// there are not enough people: how many of the nearest of each are told about.
 pub fn places(people: usize, animals: usize) -> [usize; 2] {
     const ANIMALS: usize = 8;
+    const MOST_ANIMALS: usize = 24;
     const ALL: usize = crate::crowd::MOST_PEOPLE;
-    let animals = animals.min(ANIMALS.max(ALL.saturating_sub(people)));
+    let animals = animals.min(ALL.saturating_sub(people).clamp(ANIMALS, MOST_ANIMALS));
     [people.min(ALL - animals), animals]
 }
 
@@ -680,9 +681,7 @@ unsafe fn seen(
 
 /// So far somebody may be from where they are in the other game, in metres
 /// along the ground, up or down, and in radians.
-const ASIDE: f32 = 0.05;
-const HIGHER: f32 = 0.4;
-const TURNED: f32 = 0.1;
+use crate::hook::hook_keep::{ASIDE, HIGHER, TURNED};
 
 /// The short way from one heading to another.
 fn turn(from: f32, to: f32) -> f32 {
@@ -735,10 +734,20 @@ unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>, dragged: bo
     }
     let (place, turned, _) = now;
     // Also back to where they were, if something here moved them.
-    let there = flat(from, place) < ASIDE
+    let leans = to.lean.is_some();
+    let pushed = hook::hook_keep::was_pushed(person);
+    let there = !pushed
+        && flat(from, place) < ASIDE
         && (from[2] - place[2]).abs() < HIGHER
-        && (to.lean.is_some() || turn(heading, turned).abs() < TURNED);
+        && (leans || turn(heading, turned).abs() < TURNED);
+    // The dead fall as they do here.
+    let stay = || {
+        if !to.dead {
+            unsafe { hook::hook_keep::hold(person, place, turned, leans) };
+        }
+    };
     if there && was.is_some_and(|was| was.at == now) {
+        stay();
         return;
     }
     let far = flat(from, place) >= 20.0 || (from[2] - place[2]).abs() >= 20.0;
@@ -751,6 +760,7 @@ unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>, dragged: bo
             hook::lay(person, place, lean);
         }
     }
+    stay();
 }
 
 fn again(since: &mut Option<Instant>) -> bool {
@@ -1349,6 +1359,8 @@ impl Street {
             let players = [scene.me, scene.body].map(|p| p.map_or(std::ptr::null(), |p| p.person));
             self.clear(&players);
             hook::calm_streets(scene.live);
+            // A scene may have people of its own.
+            hook::hook_makers::host_fills_streets(scene.live && !crate::scenes::wanted());
             if scene.live {
                 hook::empty_streets();
                 self.order(&cars, &people, &away);

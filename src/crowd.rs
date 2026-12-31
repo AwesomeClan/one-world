@@ -10,8 +10,10 @@ use crate::wire::{Clothes, MOST_MARKS, MOST_WORN, Reader, unpack_lean};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-pub const MOST_CARS: usize = 40;
-pub const MOST_PEOPLE: usize = 40;
+/// The guest's game makes none of its own meanwhile. It counts at most 100 cars,
+/// and there are those of the two players.
+pub const MOST_CARS: usize = 60;
+pub const MOST_PEOPLE: usize = 60;
 const MOST_JOINTS: usize = 1024;
 /// Bytes for joints in one message, for all people together.
 const BUDGET: usize = 9_000;

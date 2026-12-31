@@ -37,8 +37,14 @@ pub mod hook_fit;
 pub mod hook_guns;
 #[path = "hook_hands.rs"]
 pub mod hook_hands;
+#[path = "hook_keep.rs"]
+pub mod hook_keep;
 #[path = "hook_locks.rs"]
 pub mod hook_locks;
+#[path = "hook_makers.rs"]
+pub mod hook_makers;
+#[path = "hook_menus.rs"]
+pub mod hook_menus;
 #[path = "hook_noise.rs"]
 pub mod hook_noise;
 #[path = "hook_places.rs"]
@@ -49,6 +55,8 @@ pub mod hook_player;
 pub mod hook_scenes;
 #[path = "hook_screens.rs"]
 pub mod hook_screens;
+#[path = "hook_shapes.rs"]
+pub mod hook_shapes;
 #[path = "hook_stage.rs"]
 pub mod hook_stage;
 #[path = "hook_tiny.rs"]
@@ -942,7 +950,7 @@ const EVENTS_BLOCKED: usize = 0x4BCA690;
 const DUCKING_NOW: usize = 0x4BD0260;
 const RUNNING_NOW: usize = 0x44C1430;
 const SPRINTING_NOW: usize = 0x44C14B0;
-const EXPECTED: [(usize, &[u8]); 532] = [
+const EXPECTED: [(usize, &[u8]); 540] = [
     (
         SEE_CACHED,
         &[
@@ -4580,6 +4588,62 @@ const EXPECTED: [(usize, &[u8]); 532] = [
         &[
             0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x00, 0x80, 0xb8,
             0x30, 0x14,
+        ],
+    ),
+    (
+        hook_keep::STEP,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x38,
+        ],
+    ),
+    (
+        hook_keep::WHOLE,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30, 0x44, 0x8a, 0xb4, 0x24,
+            0x80, 0x00,
+        ],
+    ),
+    (
+        hook_keep::PLACE_ONLY,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xec, 0x58,
+        ],
+    ),
+    (
+        hook_keep::HEADING_ONLY,
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x50, 0x01, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc,
+            0x24, 0x40,
+        ],
+    ),
+    (
+        hook_makers::PERSON,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xec, 0x78,
+        ],
+    ),
+    (
+        hook_makers::CAR_OF_SOME,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xcf, 0x0f, 0xb7, 0x09, 0x48, 0x89,
+            0xd6, 0x48,
+        ],
+    ),
+    (
+        hook_menus::STOPS,
+        &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0xf6, 0x41, 0x1d, 0x04, 0x75, 0x06, 0x48, 0x83, 0xc4,
+            0x20, 0x5e,
+        ],
+    ),
+    (
+        hook_shapes::SHAPES,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec,
+            0xf0, 0x00,
         ],
     ),
 ];
@@ -8340,7 +8404,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 74;
+const HOOKS: usize = 83;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -8470,6 +8534,60 @@ fn fights() -> [Fight; HOOKS] {
             hook_click::PLAY_BEGIN,
             hook_click::play as *const () as usize,
             &hook_click::OWN_PLAY,
+        ),
+        (
+            hook_keep::STEP,
+            hook_keep::STEP_BEGIN,
+            hook_keep::step as *const () as usize,
+            &hook_keep::OWN_STEP,
+        ),
+        (
+            hook_keep::WHOLE,
+            hook_keep::WHOLE_BEGIN,
+            hook_keep::whole as *const () as usize,
+            &hook_keep::OWN_WHOLE,
+        ),
+        (
+            hook_keep::PLACE_ONLY,
+            hook_keep::PLACE_BEGIN,
+            hook_keep::place_only as *const () as usize,
+            &hook_keep::OWN_PLACE,
+        ),
+        (
+            hook_keep::HEADING_ONLY,
+            hook_keep::HEADING_BEGIN,
+            hook_keep::heading_only as *const () as usize,
+            &hook_keep::OWN_HEADING,
+        ),
+        (
+            hook_makers::PERSON,
+            hook_makers::PERSON_BEGIN,
+            hook_makers::person as *const () as usize,
+            &hook_makers::OWN_PERSON,
+        ),
+        (
+            hook_makers::CAR,
+            hook_makers::CAR_BEGIN,
+            hook_makers::car as *const () as usize,
+            &hook_makers::OWN_CAR,
+        ),
+        (
+            hook_makers::CAR_OF_SOME,
+            hook_makers::CAR_OF_SOME_BEGIN,
+            hook_makers::car_of_some as *const () as usize,
+            &hook_makers::OWN_CAR_OF_SOME,
+        ),
+        (
+            hook_menus::STOPS,
+            hook_menus::STOPS_BEGIN,
+            hook_menus::stops as *const () as usize,
+            &hook_menus::OWN_STOPS,
+        ),
+        (
+            hook_shapes::SHAPES,
+            hook_shapes::SHAPES_BEGIN,
+            hook_shapes::shapes as *const () as usize,
+            &hook_shapes::OWN_SHAPES,
         ),
         (SIT, 5, story::<0> as *const () as usize, &OWN_STORY[0]),
         (ENTER, 6, enter as *const () as usize, &OWN_ENTER),
@@ -9986,7 +10104,12 @@ unsafe extern "system" fn hit(sum: *mut u8, result: *mut u8) -> u8 {
     } else {
         std::ptr::null()
     };
-    if !victim.is_null() && unsafe { judged(sum, victim) } {
+    // Also what the other game says hit us: we look at a menu.
+    let spared = !sum.is_null()
+        && !result.is_null()
+        // SAFETY: the game's own sum of a hit.
+        && hook_menus::spares(unsafe { sum.add(0x20).cast::<*const u8>().read() });
+    if spared || !victim.is_null() && unsafe { judged(sum, victim) } {
         unsafe { counts_for_nothing(sum, result) };
         return 0;
     }

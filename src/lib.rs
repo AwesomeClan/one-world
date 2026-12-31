@@ -705,9 +705,14 @@ unsafe fn pose_as(
     };
     let Some(new) = to.and_then(|to| skeleton::render_pose(&body, to)) else {
         unsafe { skel.write(&own) };
+        hook::hook_shapes::drawn_as(at, None);
         return to.map(|_| false);
     };
     unsafe { skel.write(&new.pose) };
+    // SAFETY: it is drawn right now.
+    if unsafe { person_id(entity as *const u8) }.is_some() {
+        hook::hook_shapes::drawn_as(at, Some(&new.pose));
+    }
     // Only people wear something, and what they wear moves by itself.
     if skel.bones > skel.base_bones {
         hook::posed(entity, skeleton::stance(&body, &new.pose));
@@ -813,6 +818,7 @@ unsafe extern "system" fn after_scripts() {
     }
     hook::frame_seen(since.saturating_sub(Duration::from_millis(last)));
     hold_for_saves();
+    hook::hook_keep::let_all_go();
     unsafe { hook::scripts() };
     let began = Instant::now();
     let own = || unsafe {
@@ -842,6 +848,7 @@ unsafe extern "system" fn after_scripts() {
     }
     let done = Instant::now();
     hook::busy(|| unsafe {
+        hook::hook_menus::step();
         solid::tidy();
         seen::step();
     });
@@ -1000,6 +1007,8 @@ enum Step {
         heading: f32,
         lean: Option<[f32; 4]>,
         far: bool,
+        /// Nothing of this game moves them until the next step.
+        stays: bool,
     },
     Protect(hook::Handle, bool),
     StandStill(hook::Handle),
@@ -1067,11 +1076,15 @@ impl Step {
                     heading,
                     lean,
                     far,
+                    stays,
                 } => {
-                    if hook::place(person, to, heading, far, true)
-                        && let Some(lean) = lean
-                    {
-                        hook::lay(person, to, lean);
+                    if hook::place(person, to, heading, far, true) {
+                        if let Some(lean) = lean {
+                            hook::lay(person, to, lean);
+                        }
+                        if stays {
+                            hook::hook_keep::hold(person, to, heading, lean.is_some());
+                        }
                     }
                 }
                 Step::Protect(who, true) => hook::mirror_body(who),
@@ -1842,6 +1855,7 @@ unsafe fn next_steps() -> Vec<Step> {
         unsafe { keep_time(link, me) };
     }
     let mut friend = LINK.get().and_then(Link::friend);
+    hook::hook_menus::together(friend.is_some());
     let real =
         unsafe { someone(facts.person as *const u8) }.filter(|b| !unsafe { hook::is_player(b.id) });
     let host = HOST.load(Ordering::Relaxed);
@@ -2073,6 +2087,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 heading: you.heading,
                 lean: you.lean,
                 far: flat(from, you.place) >= FAR || (from[2] - you.place[2]).abs() >= FAR,
+                stays: false,
             });
         }
     }
@@ -2421,6 +2436,7 @@ unsafe fn next_steps() -> Vec<Step> {
                     lean: friend.lean,
                     far: flat(from, friend.place) >= FAR
                         || (from[2] - friend.place[2]).abs() >= FAR,
+                    stays: still,
                 });
             }
             st.target = Some(Target {
@@ -3143,6 +3159,15 @@ fn report(link: &Link, since: Duration) {
         say(&line);
     }
     if let Some(line) = street::strays() {
+        say(&line);
+    }
+    if let Some(line) = hook::hook_keep::kept_line() {
+        say(&line);
+    }
+    if let Some(line) = hook::hook_makers::told_no() {
+        say(&line);
+    }
+    if let Some(line) = hook::hook_shapes::shapes_line() {
         say(&line);
     }
     // SAFETY: only turned on once the game runs.

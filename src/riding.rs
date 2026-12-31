@@ -26,7 +26,7 @@ const SHORT: Duration = Duration::from_secs(15);
 const RESTS: Duration = Duration::from_secs(60);
 /// Between two looks at the windows of a car.
 const LOOK: Duration = Duration::from_millis(250);
-const MOST_CARS: usize = 64;
+const MOST_CARS: usize = 128;
 
 /// What the two games tell each other about it, always with the car's number.
 #[derive(Clone, Copy, Debug, PartialEq)]

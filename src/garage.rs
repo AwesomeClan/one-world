@@ -422,7 +422,12 @@ impl Work {
                 Work::Drag(who, car, seat) => hook::get_in(who, car, seat, true),
                 Work::LetBe(who) => hook::let_be(who),
                 Work::Unlock(car, vehicle) => hook::hook_locks::for_both(car, vehicle),
-                Work::Halt(car, seconds) => hook::hook_locks::halt(car, seconds),
+                Work::Halt(car, seconds) => {
+                    /// Metres it may still roll: they come to it on foot, so
+                    /// it is slow.
+                    const ROLLS: f32 = 3.0;
+                    hook::hook_locks::halt(car, seconds.map(|s| (ROLLS, s)));
+                }
                 Work::Door(car, seat, open, at_once) => hook::swing_door(car, seat, open, at_once),
                 Work::Hurt(car, to) => {
                     if let Some(now) = hook::car_hurt(car) {

@@ -47,6 +47,18 @@ pub unsafe fn on_people(near: impl Fn([f32; 3]) -> bool) -> HashMap<usize, Vec<*
     out
 }
 
+/// Somebody has their parachute out.
+///
+/// # Safety
+/// `person` is a living one of this frame. See `set_clock`.
+pub(super) unsafe fn hangs(person: *const u8) -> bool {
+    type Asks = unsafe extern "system" fn(*const u8) -> u32;
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<Asks>(CHUTE)(person) != NO_CHUTE
+    }
+}
+
 /// The same for our own body, and the parachute we hang on.
 ///
 /// # Safety

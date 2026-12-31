@@ -18,10 +18,7 @@ const STANDS: [usize; 3] = [0xABB_E2E0, 0x744_6278, 0xABB_E2E1];
 /// # Safety
 /// See `set_clock`.
 pub unsafe fn screen() -> Screen {
-    let open = |name: &str| unsafe {
-        let _lock = ScriptLock::take();
-        game::<unsafe extern "system" fn(u32) -> u8>(IS_OPEN)(crate::props::name(name)) != 0
-    };
+    let open = |name: &str| unsafe { is_open(crate::props::name(name)) };
     if open("map") {
         Screen::Map
     } else if unsafe { hook_scenes::picture() } == hook_scenes::Picture::Photo {
@@ -30,6 +27,17 @@ pub unsafe fn screen() -> Screen {
         Screen::Paused
     } else {
         Screen::Game
+    }
+}
+
+/// One of the game's screens, by the number for its name, is open.
+///
+/// # Safety
+/// See `set_clock`.
+pub(super) unsafe fn is_open(name: u32) -> bool {
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<unsafe extern "system" fn(u32) -> u8>(IS_OPEN)(name) != 0
     }
 }
 

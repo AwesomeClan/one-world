@@ -44,6 +44,21 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.27. **Both players have to update: it does not connect to any older version.** None
+of it has been tried in the real game yet. Make a manual save first.
+
+- One street for both: while the two are together, the guest's game no longer makes people and
+  cars of its own to fill the street. Shops, missions and scripts still make theirs.
+- The guest sees up to 60 people and 60 cars of the host's, instead of 40 each.
+- People from the host's game stay where the host has them. They made small moves of their own
+  on the guest's screen before.
+- The pause menu and the map no longer stop the world while the two are together. Whoever has
+  one open stands still, or their car rolls to a stop, and nothing hurts them. The game still
+  stops while it loads, in a cutscene, while falling or on a parachute, for whoever flies a plane
+  or helicopter, and in photo mode.
+- Shots are meant to hit a body where it is seen, also when it crouches or leans out. The log
+  line `hit shapes:` says whether the game goes along.
+
 New in 0.17.26. **Both players have to update: it does not connect to any older version.** None
 of it has been tried in the real game yet. Make a manual save first.
 
@@ -505,7 +520,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.26`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.27`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

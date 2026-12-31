@@ -147,16 +147,15 @@ pub unsafe fn for_both([a, b]: Handle, vehicle: *const u8) {
     }
 }
 
-/// Its driver keeps it where it is for so many seconds, or does as they like.
+/// Its driver stops it within so many metres and keeps it there for so many
+/// seconds, or does as they like.
 ///
 /// # Safety
 /// The car is alive in this frame. See `set_clock`.
-pub unsafe fn halt([a, b]: Handle, seconds: Option<u8>) {
-    /// Metres it may still roll: they come to it on foot, so it is slow.
-    const ROLLS: f32 = 3.0;
+pub unsafe fn halt([a, b]: Handle, how: Option<(f32, u8)>) {
     unsafe {
-        match seconds {
-            Some(s) => call(HALT, &mut [a, b, ROLLS.to_bits().into(), s.into(), 0, 0]),
+        match how {
+            Some((metres, s)) => call(HALT, &mut [a, b, metres.to_bits().into(), s.into(), 0, 0]),
             None => call(NO_HALT, &mut [a, b]),
         };
     }
