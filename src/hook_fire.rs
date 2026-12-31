@@ -173,8 +173,9 @@ pub(super) unsafe fn quiet(weapon: *const u8) -> u32 {
             return 0;
         }
         let count = weapon.add(FITTED).cast::<u32>().read() as usize;
-        let list = weapon.add(FITTED + 4).cast::<*const *const u8>().read();
-        for i in (0..count.min(MOST)).filter(|_| !list.is_null()) {
+        // They lie in the weapon itself, one after the other.
+        let list = weapon.add(FITTED + 4).cast::<*const u8>();
+        for i in 0..count.min(MOST) {
             let part = list.add(i).read();
             if part.is_null() {
                 continue;

@@ -616,9 +616,10 @@ pub fn take_held() -> Vec<Held> {
     std::mem::take(&mut FRESH.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Of a thread that stands still: where it is, and more.
+/// Of a thread that stands still: where it is, and more. Which parts are told
+/// is at 0x30, its stack at 0x98 and its code at 0xF8.
 #[repr(C, align(16))]
-struct Stand([u8; 1232]);
+pub(super) struct Stand(pub(super) [u8; 1232]);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

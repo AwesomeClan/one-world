@@ -12,7 +12,8 @@ use crate::world::{MOST_GOAL, MOST_STARS, Sky, Weather, World};
 pub const PART: usize = 1120;
 /// Seconds.
 pub const DAY: u32 = 86_400;
-const MOST_PARTS: usize = 26;
+/// Of one message; more are refused. `crowd` sees to it that a street fits.
+pub const MOST_PARTS: usize = 36;
 /// A body has up to 600, and what they wear can have as many again.
 const MOST_BONES: usize = 1536;
 /// Steps of a bone's size, which is 1 as it was made and 16 at most.

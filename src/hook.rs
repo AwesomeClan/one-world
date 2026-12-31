@@ -59,6 +59,8 @@ pub mod hook_screens;
 pub mod hook_shapes;
 #[path = "hook_stage.rs"]
 pub mod hook_stage;
+#[path = "hook_stuck.rs"]
+pub mod hook_stuck;
 #[path = "hook_tiny.rs"]
 pub mod hook_tiny;
 #[path = "hook_world.rs"]
@@ -6420,6 +6422,7 @@ unsafe extern "system" fn car_made(number: *const u32, _: u32, vehicle: *const u
     if number.is_null() || vehicle.is_null() {
         return;
     }
+    unsafe { ours_is(vehicle) };
     // The same as the game's own function here does (`0x4AB8FC0`).
     let mut handle = [0u64; 2];
     unsafe {
@@ -6432,6 +6435,28 @@ unsafe extern "system" fn car_made(number: *const u32, _: u32, vehicle: *const u
             .unwrap_or_else(PoisonError::into_inner)
             .push((number.read(), handle));
     }
+}
+
+/// The numbers of the last cars the mod had made here. To the game they are a
+/// script's, like those that a script or a menu of this game made.
+static OURS: Mutex<std::collections::VecDeque<u32>> = Mutex::new(std::collections::VecDeque::new());
+
+unsafe fn ours_is(vehicle: *const u8) {
+    /// Many more than there ever are at once.
+    const MOST: usize = 2048;
+    if let Some(number) = unsafe { number(vehicle) } {
+        let mut ours = OURS.lock().unwrap_or_else(PoisonError::into_inner);
+        if ours.len() >= MOST {
+            ours.pop_front();
+        }
+        ours.push_back(number);
+    }
+}
+
+/// Whether the mod had the car with this number made here.
+pub fn is_made_by_us(number: u32) -> bool {
+    let ours = OURS.lock().unwrap_or_else(PoisonError::into_inner);
+    ours.contains(&number)
 }
 
 /// The same for the cars of the street, whose numbers are others.
@@ -6449,6 +6474,7 @@ unsafe extern "system" fn street_car_made(number: *const u32, _: u32, vehicle: *
     if number.is_null() || vehicle.is_null() {
         return;
     }
+    unsafe { ours_is(vehicle) };
     let made = unsafe { (number.read(), handle(vehicle)) };
     MADE_STREET_CARS
         .lock()

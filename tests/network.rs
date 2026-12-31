@@ -159,13 +159,13 @@ fn everything_arrives_as_it_was() {
     });
     let bytes = wire::pack(&p);
     println!("the most there is: {} bytes", bytes.len());
-    assert!(bytes.len() <= 26 * wire::PART);
+    assert!(bytes.len() <= wire::MOST_PARTS * wire::PART);
     let got = wire::unpack(&bytes).unwrap();
     // In a scene there is the friend's pose in place of the car's parts.
     let mut scene = p.clone();
     scene.shot = Some(shot(1.0, 0.2));
     let bytes = wire::pack(&scene);
-    assert!(bytes.len() <= 26 * wire::PART);
+    assert!(bytes.len() <= wire::MOST_PARTS * wire::PART);
     let seen = wire::unpack(&bytes).unwrap();
     assert!(seen.parts.is_none());
     let (seen, was) = (seen.shot.unwrap(), scene.shot.unwrap());
@@ -1157,7 +1157,11 @@ fn a_street_over_a_bad_line() {
         let bytes = street_at(&mut teller, 40, 40, seconds.min(5.5));
         most = most.max(bytes.len());
         sum += bytes.len();
-        assert!(bytes.len() <= 26 * wire::PART, "{} bytes", bytes.len());
+        assert!(
+            bytes.len() <= wire::MOST_PARTS * wire::PART,
+            "{} bytes",
+            bytes.len()
+        );
         if dice.roll() > 0.05 {
             let news = crowd::unpack(&bytes).expect("what we send is understood");
             stage.add(1_000_000 + n * 55_000, news);

@@ -11,14 +11,32 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// The guest's game makes none of its own meanwhile. It counts at most 100 cars,
-/// and there are those of the two players.
-pub const MOST_CARS: usize = 60;
+/// and there are those of the two players, trailers, and what the guest parked.
+pub const MOST_CARS: usize = 84;
 pub const MOST_PEOPLE: usize = 60;
 const MOST_JOINTS: usize = 1024;
 /// Bytes for joints in one message, for all people together.
 const BUDGET: usize = 9_000;
 /// The same for models and clothes.
 const LOOKS: usize = 6_000;
+/// The same for models and paint of cars, and what one takes: many come at once
+/// when the two meet.
+const CAR_LOOKS: usize = 4_000;
+const CAR_LOOK: usize = 8 + 19 * 4;
+/// What a car and a person take at most without those: place, turn, damage,
+/// lamps, engine; what somebody holds.
+const CAR_ALONE: usize = 74;
+const PERSON_ALONE: usize = 130;
+/// The fullest street has to fit, or the guest gets nothing of it.
+const _: () = assert!(
+    2 + MOST_CARS * CAR_ALONE
+        + MOST_PEOPLE * PERSON_ALONE
+        + BUDGET
+        + LOOKS
+        + CAR_BUDGET
+        + CAR_LOOKS
+        <= crate::wire::MOST_PARTS * crate::wire::PART
+);
 /// How often something new is told, since messages get lost.
 const TIMES: u8 = 3;
 /// Between two times that everything about somebody is told, in messages.
@@ -757,6 +775,7 @@ impl Teller {
             .map(|p| (p.id, p.away, &p.joints, &p.reach[..]))
             .collect();
         let poses = moves(&mut self.people, &limbs, number, BUDGET, REFRESH[much]);
+        let mut room = CAR_LOOKS;
         let cars = cars
             .into_iter()
             .zip(parts)
@@ -771,7 +790,7 @@ impl Teller {
                     turn: c.turn,
                     hurt: c.hurt,
                     lamps: c.lamps,
-                    what: owed.next(&(c.model, c.look), c.id, number, 0, &mut 0),
+                    what: owed.next(&(c.model, c.look), c.id, number, CAR_LOOK, &mut room),
                     motor,
                     pose,
                 }

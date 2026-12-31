@@ -215,7 +215,8 @@ impl Gaps {
             .map(|c| &c.car)
             .filter(|c| near(c.place) && theirs.is_none_or(|t| t.id != c.id))
             .collect();
-        for car in told.iter().copied().chain(theirs) {
+        // Far from us there is no copy of theirs either.
+        for car in told.iter().copied().chain(theirs.filter(|c| near(c.place))) {
             unsafe { car_gaps(car, cars, &mut found) };
         }
         let told_people: Vec<&Shown> = told_people.iter().filter(|p| near(p.place)).collect();

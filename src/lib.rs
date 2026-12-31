@@ -817,6 +817,7 @@ unsafe extern "system" fn after_scripts() {
         took.whole(whole.as_secs_f32() * 1000.0);
     }
     hook::frame_seen(since.saturating_sub(Duration::from_millis(last)));
+    hook::hook_stuck::goes_on();
     hold_for_saves();
     hook::hook_keep::let_all_go();
     unsafe { hook::scripts() };
@@ -3030,6 +3031,11 @@ fn report(link: &Link, since: Duration) {
     {
         say(&line);
     }
+    if friend.is_some()
+        && let Some(line) = with_street(|s| s.cars_ahead())
+    {
+        say(&line);
+    }
     if let Some(line) = with_street(|s| s.shares()) {
         say(&line);
     }
@@ -3798,6 +3804,15 @@ extern "system" fn run(_: *mut c_void) -> u32 {
                 "STUCK: the game has not gone on for {} s, loading a place: {loads}",
                 STUCK.as_secs()
             ));
+            // By a thread of its own: should that one hang too, all else goes on.
+            std::thread::spawn(|| {
+                for when in ["now", "2 s later"] {
+                    let stands = hook::hook_stuck::stands();
+                    let stands = stands.unwrap_or_else(|| "not known".into());
+                    say(&format!("STUCK, {when} the game stands at {stands}"));
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
         } else if still < STUCK
             && let Some(since) = stuck.take()
         {

@@ -11,10 +11,11 @@ use crate::link::Link;
 /// Told from this close to the guest, and at most so many.
 const BRINGS: f32 = 80.0;
 const MOST_PEOPLE: usize = 12;
-/// Each takes one of the few places the game has for cars made on purpose.
 const MOST_CARS: usize = 6;
-/// The most that the host's game holds of them.
-const MOST_HELD: usize = 32;
+/// The most that the host's game holds of them, and cars among those. A mission
+/// of the guest's brought 46 people at once.
+const MOST_HELD: usize = 64;
+const HELD_CARS: usize = 24;
 /// Let go when they part, from this close.
 const STAYS_NEAR: f32 = 150.0;
 const MOST_FREE: usize = 30;
@@ -481,8 +482,10 @@ impl Street {
         taken
     }
 
-    /// A car with a driver that a script of this game made drives here only: it
-    /// becomes one of this game's own, which the host is told of.
+    /// A car that a script of this game made, or a menu of the guest's, is here
+    /// only: it becomes one of this game's own, which the host is told of. One
+    /// with nobody in it only if it does not belong to a mission: the host's game
+    /// has those of its own.
     unsafe fn passing(
         &mut self,
         cars: &[(u32, *const u8)],
@@ -493,6 +496,8 @@ impl Street {
     ) {
         /// By then a copy of the host's is known as one.
         const SURE: Duration = Duration::from_secs(2);
+        /// Whoever put it there may sit down in it, then it is told another way.
+        const EMPTY: Duration = Duration::from_secs(4);
         let mut seen = HashSet::new();
         for (number, car) in cars {
             let place = place_of(&unsafe { hook::matrix(*car) });
@@ -519,11 +524,19 @@ impl Street {
                 .iter()
                 .any(|p| unsafe { hook::seat_of(p.1) } == wheel);
             let comes = self.ordered.iter().any(|o| o.car && o.model == model);
-            if !driven || comes || !riders.iter().all(street) {
+            let empty = riders.is_empty()
+                && unsafe {
+                    hook::made_for(*car).0 == hook::A_SCRIPTS
+                        && hook::visible(*car)
+                        && !hook::is_made_by_us(*number)
+                        && !hook::hook_stage::of_mission(*car)
+                };
+            if !(driven || empty) || comes || !riders.iter().all(street) {
                 continue;
             }
             seen.insert(*number);
-            if now - *self.meet.passing.entry(*number).or_insert(now) < SURE {
+            let sure = if driven { SURE } else { EMPTY };
+            if now - *self.meet.passing.entry(*number).or_insert(now) < sure {
                 continue;
             }
             for (number, entity) in riders.iter().copied().chain([&(*number, *car)]) {
@@ -987,7 +1000,7 @@ impl Street {
         let (cars, all) = there.fold((0, 0), |n, car| (n.0 + usize::from(car), n.1 + 1));
         // A car only with room for those in it.
         let full = match what.look.is_some() {
-            true => cars >= MOST_CARS || all + 8 > MOST_HELD,
+            true => cars >= HELD_CARS || all + 8 > MOST_HELD,
             false => all >= MOST_HELD,
         };
         if full {
@@ -1072,8 +1085,11 @@ impl Street {
             return;
         }
         let full = self.meet.held.len() >= MOST_HELD;
+        // Those of the guest's stand to each other as they do over there.
+        let theirs: HashSet<u32> = self.meet.held.iter().map(|h| h.id).collect();
         let cars: Vec<[f32; 3]> = unsafe { hook::everyone(hook::CARS) }
             .into_iter()
+            .filter(|c| !theirs.contains(&c.0))
             .map(|c| place_of(&unsafe { hook::matrix(c.1) }))
             .collect();
         let waits: HashSet<u32> = self

@@ -17,11 +17,18 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_millis(20);
 /// The game had no room for one of these: it is asked again after this long.
 const REFUSED: Duration = Duration::from_secs(5);
-/// Metres around either player that are told about.
+/// Metres around either player in which people and cars are told about, by
+/// `nearness`, and how many seconds ahead on their way that looks.
 const AROUND: f32 = 120.0;
-/// Copies are made up to here and kept up to there.
-const MAKE: f32 = 130.0;
-const KEEP: f32 = 160.0;
+const AHEAD: f32 = 2.0;
+const CARS_AROUND: f32 = 300.0;
+const CARS_AHEAD: f32 = 6.0;
+/// Copies are made up to here and kept up to there. How far cars are told about
+/// is up to the host's game, which knows how fast both are.
+const MAKE: f32 = 180.0;
+const KEEP: f32 = 210.0;
+const MAKE_CARS: f32 = 580.0;
+const KEEP_CARS: f32 = 620.0;
 /// How often somebody's clothes are looked at.
 const LOOK: Duration = Duration::from_secs(5);
 /// Before getting in or out is asked for once more.
@@ -38,7 +45,7 @@ const FIRE: Duration = Duration::from_millis(500);
 /// Something that was ordered, or clothes, and did not come.
 const LATE: Duration = Duration::from_secs(10);
 /// Orders on their way at the same time, and clothes.
-const ORDERS: usize = 6;
+const ORDERS: usize = 10;
 const JOBS: usize = 3;
 /// Clothes that would not go on are tried again after this.
 const REFIT: Duration = Duration::from_secs(5);
@@ -460,6 +467,15 @@ pub struct Street {
     /// Who of them that was. They keep their place unless others are clearly
     /// nearer: each change is somebody deleted and somebody made over there.
     chosen: HashSet<u32>,
+    /// The same for cars.
+    chosen_cars: HashSet<u32>,
+    /// How the friend and we go, and for the log: how many cars this game has,
+    /// how many of them were told about, and how far away one of those was.
+    ways: [Way; 2],
+    cars_told: (usize, usize, f32),
+    /// The guest's: how many cars came since the last line in the log, how long
+    /// all of them and the slowest one took, and how far away the farthest was.
+    came: (u32, Duration, Duration, f32),
     /// How often somebody's clothes could not be read.
     unread: u32,
     looks: Looks,
@@ -535,6 +551,51 @@ pub fn places(people: usize, animals: usize) -> [usize; 2] {
     const ALL: usize = crate::crowd::MOST_PEOPLE;
     let animals = animals.min(ALL.saturating_sub(people).clamp(ANIMALS, MOST_ANIMALS));
     [people.min(ALL - animals), animals]
+}
+
+/// How near something is to somebody on their way, in metres: what lies where
+/// they will be within so many seconds counts as nearer than it is.
+pub fn nearness(from: [f32; 3], speed: [f32; 2], seconds: f32, to: [f32; 3]) -> f32 {
+    /// What a metre of the way there counts.
+    const LATER: f32 = 0.3;
+    let way = speed.map(|v| v * seconds);
+    let to = [to[0] - from[0], to[1] - from[1]];
+    let long = way[0].powi(2) + way[1].powi(2);
+    let part = match long > 1.0 {
+        true => ((to[0] * way[0] + to[1] * way[1]) / long).clamp(0.0, 1.0),
+        false => 0.0,
+    };
+    let there = way.map(|w| w * part);
+    (to[0] - there[0]).hypot(to[1] - there[1]) + there[0].hypot(there[1]) * LATER
+}
+
+/// How fast a player goes, from where they were a moment ago.
+#[derive(Default)]
+pub struct Way {
+    last: Option<([f32; 3], Instant)>,
+    speed: [f32; 2],
+}
+
+impl Way {
+    pub fn goes(&mut self, place: [f32; 3], now: Instant) -> [f32; 2] {
+        /// Their place comes in steps: this many seconds are taken together.
+        const SMOOTH: f32 = 0.4;
+        /// Nobody drives or flies faster: they were put elsewhere.
+        const FASTEST: f32 = 120.0;
+        let Some((was, when)) = self.last.replace((place, now)) else {
+            return self.speed;
+        };
+        let time = now.saturating_duration_since(when).as_secs_f32().max(0.001);
+        let new = [0, 1].map(|i| (place[i] - was[i]) / time);
+        let part = 1.0 - (-time / SMOOTH).exp();
+        for (speed, new) in self.speed.iter_mut().zip(new) {
+            *speed += (new - *speed) * part;
+        }
+        if time > 1.0 || self.speed[0].hypot(self.speed[1]) > FASTEST {
+            self.speed = [0.0; 2];
+        }
+        self.speed
+    }
 }
 
 /// The number of an entity's parts: which kind it is, and its place.
@@ -1141,22 +1202,42 @@ impl Street {
             return None;
         }
         self.told = Some(Instant::now());
-        let away = |entity: *const u8| {
-            let place = place_of(&unsafe { hook::matrix(entity) });
-            let away = spots.iter().map(|s| flat(*s, place));
-            away.fold(f32::INFINITY, f32::min)
-        };
-        let near = |kind: usize, most: usize| {
-            let mut list: Vec<(f32, u32, *const u8)> = unsafe { hook::everyone(kind) }
+        let now = Instant::now();
+        let ways: Vec<([f32; 3], [f32; 2])> = spots
+            .iter()
+            .zip(&mut self.ways)
+            .map(|(s, way)| (*s, way.goes(*s, now)))
+            .collect();
+        // By how soon they matter, then the number, the entity and how far away
+        // it is.
+        let near = |kind: usize, seconds: f32, within: f32, had: &HashSet<u32>, stays: f32| {
+            let mut list: Vec<(f32, u32, *const u8, f32)> = unsafe { hook::everyone(kind) }
                 .into_iter()
-                .map(|(id, entity)| (away(entity), id, entity))
-                .filter(|e| e.0 <= AROUND && unsafe { hook::visible(e.2) })
+                .map(|(id, entity)| {
+                    let place = place_of(&unsafe { hook::matrix(entity) });
+                    let least =
+                        |all: &mut dyn Iterator<Item = f32>| all.fold(f32::INFINITY, f32::min);
+                    let soon = least(&mut ways.iter().map(|w| nearness(w.0, w.1, seconds, place)));
+                    let away = least(&mut ways.iter().map(|w| flat(w.0, place)));
+                    let stays = if had.contains(&id) { stays } else { 1.0 };
+                    (soon * stays, id, entity, away)
+                })
+                .filter(|e| e.0 <= within && unsafe { hook::visible(e.2) })
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0));
-            list.truncate(most);
             list
         };
-        let mut near_cars = near(hook::CARS, crate::crowd::MOST_CARS + 2);
+        const CAR_KEEPS: f32 = 0.85;
+        let mut near_cars = near(
+            hook::CARS,
+            CARS_AHEAD,
+            CARS_AROUND,
+            &self.chosen_cars,
+            CAR_KEEPS,
+        );
+        self.cars_told.0 = near_cars.len();
+        near_cars.truncate(crate::crowd::MOST_CARS + 2);
+        self.chosen_cars = near_cars.iter().map(|c| c.1).collect();
         near_cars.retain_mut(|c| {
             // Those the guest parked keep the number both know them by.
             let known = garage.id_of(c.2);
@@ -1176,18 +1257,18 @@ impl Street {
         }
         // The nearest whose engine runs, which are those that can be heard.
         let mut loud: Vec<usize> = Vec::new();
-        for (away, _, vehicle) in &near_cars {
-            if *away <= HEARD
-                && loud.len() < hook::hook_engine::MOST_LOUD
-                && unsafe { hook::lamps(*vehicle) }.engine
+        let mut close: Vec<_> = near_cars.iter().filter(|c| c.3 <= HEARD).collect();
+        close.sort_by(|a, b| a.3.total_cmp(&b.3));
+        for (_, _, vehicle, _) in close {
+            if loud.len() < hook::hook_engine::MOST_LOUD && unsafe { hook::lamps(*vehicle) }.engine
             {
                 loud.push(*vehicle as usize);
             }
         }
         let motors = hook::hook_engine::street_does(&loud);
-        let cars = near_cars
+        let cars: Vec<RawCar> = near_cars
             .into_iter()
-            .filter_map(|(away, id, vehicle)| {
+            .filter_map(|(_, id, vehicle, away)| {
                 let matrix = unsafe { hook::matrix(vehicle) };
                 let model = unsafe { hook::entity_model(vehicle) };
                 let car = (model != 0 && !unsafe { hook::is_train(model) }).then(|| Car {
@@ -1219,16 +1300,18 @@ impl Street {
             })
             .take(crate::crowd::MOST_CARS)
             .collect();
+        let farthest = cars.iter().map(|c| c.away).fold(0.0, f32::max);
+        (self.cars_told.1, self.cars_told.2) = (cars.len(), farthest);
         let mut fresh = 2;
         let mut people = Vec::new();
-        let mut all = near(PEOPLE, usize::MAX);
+        let mut all = near(PEOPLE, AHEAD, AROUND, &HashSet::new(), 1.0);
         all.retain(|p| !not.contains(&p.2));
         let (mut some, animals): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|p| unsafe { self.is_human(p.2) });
         let told = places(some.len(), animals.len());
         self.around = [[some.len(), animals.len()], told];
         const KEEPS: f32 = 0.7;
-        let rank = |p: &(f32, u32, *const u8)| match self.chosen.contains(&p.1) {
+        let rank = |p: &(f32, u32, *const u8, f32)| match self.chosen.contains(&p.1) {
             true => p.0 * KEEPS,
             false => p.0,
         };
@@ -1239,7 +1322,7 @@ impl Street {
         some.sort_by(|a, b| a.0.total_cmp(&b.0));
         let close = |p: [f32; 3]| spots.iter().any(|s| flat(*s, p) <= PARTS);
         let things = unsafe { hook::hook_hands::on_people(close) };
-        for (away, id, person) in some {
+        for (_, id, person, away) in some {
             let on = things.get(&(person as usize)).map_or(&[][..], |t| t);
             let inside = unsafe { hook::vehicle_of(part_number(person)) };
             if !inside.is_null() && unsafe { hook::is_train(hook::entity_model(inside)) } {
@@ -1283,8 +1366,31 @@ impl Street {
         let [[people, animals], [told, beasts]] = self.around;
         (people + animals > 0).then(|| {
             format!(
-                "  within {AROUND:.0} m of either player: {people} people, {animals} animals; \
-                 the friend is told of the nearest {told} and {beasts}"
+                "  within {AROUND:.0} m of either player and their way: {people} people, \
+                 {animals} animals; the friend is told of the nearest {told} and {beasts}"
+            )
+        })
+    }
+
+    /// For the log: how far ahead the friend's game knows of cars.
+    pub fn cars_ahead(&mut self) -> Option<String> {
+        let (known, told, away) = self.cars_told;
+        if told > 0 {
+            let fast = self.ways.iter().map(|w| w.speed[0].hypot(w.speed[1]));
+            return Some(format!(
+                "  cars: {known} near the players and their way, the friend is told of {told}, \
+                 the farthest {away:.0} m away, at {:.0} m/s",
+                fast.fold(0.0, f32::max)
+            ));
+        }
+        let (many, all, most, away) = std::mem::take(&mut self.came);
+        (many > 0).then(|| {
+            format!(
+                "  cars of the host: {many} made here, {} ms after they were ordered on average, \
+                 {} at most, the farthest {away:.0} m away; {} on their way",
+                all.as_millis() / u128::from(many),
+                most.as_millis(),
+                self.ordered.iter().filter(|o| o.car).count()
             )
         })
     }
@@ -1335,7 +1441,7 @@ impl Street {
             let cars: Vec<&Car> = all
                 .iter()
                 .map(|c| &c.car)
-                .filter(|c| scene.live && away(c.place) <= KEEP)
+                .filter(|c| scene.live && away(c.place) <= KEEP_CARS)
                 .collect();
             // Also those a player has now: they may be left at any time.
             self.wanted = cars.iter().map(|c| c.id).collect();
@@ -1354,7 +1460,7 @@ impl Street {
                 })
                 .collect();
             self.meet(&cars, &people, scene);
-            self.arrivals(&cars, &people);
+            self.arrivals(&cars, &people, &away);
             self.remove(&cars, &people, scene);
             let players = [scene.me, scene.body].map(|p| p.map_or(std::ptr::null(), |p| p.person));
             self.clear(&players);
@@ -1400,7 +1506,12 @@ impl Street {
     }
 
     /// Copies that were ordered and are here now.
-    unsafe fn arrivals(&mut self, cars: &[&Car], people: &[&Shown]) {
+    unsafe fn arrivals(
+        &mut self,
+        cars: &[&Car],
+        people: &[&Shown],
+        away: &dyn Fn([f32; 3]) -> f32,
+    ) {
         self.ordered.retain(|o| o.since.elapsed() < LATE);
         for (number, handle) in hook::made_street_cars() {
             let order = self
@@ -1412,6 +1523,13 @@ impl Street {
                 Some(o) if !self.cars.iter().any(|c| c.id == o.id) => {
                     let vehicle = unsafe { hook::vehicle(handle) };
                     if !vehicle.is_null() {
+                        let took = o.since.elapsed();
+                        let told = cars.iter().find(|c| c.id == o.id);
+                        let far = told.map_or(0.0, |c| away(c.place));
+                        self.came.0 += 1;
+                        self.came.1 += took;
+                        self.came.2 = self.came.2.max(took);
+                        self.came.3 = self.came.3.max(far);
                         self.cars.push(CarCopy {
                             id: o.id,
                             handle,
@@ -1492,8 +1610,8 @@ impl Street {
         if self.ordered.len() >= limit || !self.requests.available() {
             return;
         }
-        let missing = |id: u32, model: u64, place: [f32; 3]| {
-            away(place) <= MAKE
+        let missing = |id: u32, model: u64, place: [f32; 3], within: f32| {
+            away(place) <= within
                 && self
                     .refused
                     .get(&model)
@@ -1502,13 +1620,16 @@ impl Street {
         };
         let car = cars
             .iter()
-            .filter(|c| missing(c.id, c.model, c.place) && !self.cars.iter().any(|k| k.id == c.id))
+            .filter(|c| {
+                missing(c.id, c.model, c.place, MAKE_CARS)
+                    && !self.cars.iter().any(|k| k.id == c.id)
+            })
             .min_by(|a, b| away(a.place).total_cmp(&away(b.place)));
         let person = people
             .iter()
             .filter(|p| {
                 self.requests.due(p.model)
-                    && missing(p.id, p.model, p.place)
+                    && missing(p.id, p.model, p.place, MAKE)
                     && !self.people.iter().any(|k| k.id == p.id)
             })
             .min_by(|a, b| away(a.place).total_cmp(&away(b.place)));
