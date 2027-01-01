@@ -1079,7 +1079,7 @@ impl Step {
                     far,
                     stays,
                 } => {
-                    if hook::place(person, to, heading, far, true) {
+                    if hook::place(person, to, heading, far) {
                         if let Some(lean) = lean {
                             hook::lay(person, to, lean);
                         }
@@ -3684,6 +3684,7 @@ extern "system" fn run(_: *mut c_void) -> u32 {
     let mut foot = (Instant::now(), Vec::new());
     let mut down = [false; 4];
     let mut connected = false;
+    let mut other_version = 0;
     let mut waits: Option<Instant> = None;
     const STUCK: Duration = Duration::from_secs(5);
     let mut stuck: Option<Instant> = None;
@@ -3795,6 +3796,16 @@ extern "system" fn run(_: *mut c_void) -> u32 {
             } else {
                 "the friend is gone"
             });
+        }
+        // Also while the mod is not on yet: that is when it matters.
+        let other = link.counts().other_version.load(Ordering::Relaxed);
+        if other != other_version {
+            other_version = other;
+            say(&format!(
+                "the friend can't come in: their mod has version {other} of the messages, this is {}. \
+                 Both need the same version of the mod",
+                seal::VERSION
+            ));
         }
         let still = stands_still();
         if still >= STUCK && stuck.is_none() {

@@ -813,7 +813,7 @@ unsafe fn put(person: *const u8, to: &Shown, last: &mut Option<Put>, dragged: bo
     }
     let far = flat(from, place) >= 20.0 || (from[2] - place[2]).abs() >= 20.0;
     unsafe {
-        if !hook::place(person, place, turned, far, true) {
+        if !hook::place(person, place, turned, far) {
             *last = None;
             return;
         }

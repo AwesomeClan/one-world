@@ -392,7 +392,7 @@ impl Obey {
                 let heading = turned.unwrap_or(heading);
                 if flat(crate::car::place_of(&matrix), place) > FAR {
                     crate::travel(place);
-                } else if !unsafe { hook::place(me.person, place, heading, true, false) } {
+                } else if !unsafe { hook::place(me.person, place, heading, true) } {
                     self.go = Some(go);
                 }
             }

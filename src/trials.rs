@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::menu::{Held, Now, Visit, Visits, WEATHERS};
+use crate::skeleton::apart;
 
 struct Flight {
     id: u32,
@@ -222,7 +223,13 @@ pub unsafe fn frame(trip: bool) {
                             flight.told = now;
                             hold(flight.handle, true);
                         }
-                        hook::place(me.person, flight.place, flight.heading, false, false);
+                        // They keep doing what they do: ending that while
+                        // another thread is at it crashed the game or made
+                        // it hang. And nobody is moved who is there already.
+                        let off = (heading_of(me.person) - flight.heading).sin().abs();
+                        if apart(place_of(me.person), flight.place) > 0.005 || off > 0.005 {
+                            hook::place(me.person, flight.place, flight.heading, false);
+                        }
                         t.flight = Some(flight);
                     }
                     // Somebody else is played now, or they sit in a car.

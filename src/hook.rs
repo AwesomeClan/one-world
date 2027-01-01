@@ -5446,26 +5446,18 @@ unsafe fn pose_finished(person: *const u8) -> bool {
     false
 }
 
-/// Puts a person on foot somewhere, the way a script does it. With `goes_on`
-/// they keep doing what they do: ending that in every frame crashed the game
-/// when it was only half begun. False if they were not moved.
+/// Puts a person on foot somewhere, the way a script does it, but they keep
+/// doing what they do. Ending that is for the game's own step for
+/// such moves only: here another thread may be at it, which crashed the game
+/// or left it waiting for ever. False if they were not moved.
 ///
 /// # Safety
 /// `person` is a living person, and this runs in place of `SCRIPTS`.
-pub unsafe fn place(
-    person: *const u8,
-    [x, y, z]: [f32; 3],
-    heading: f32,
-    far: bool,
-    goes_on: bool,
-) -> bool {
+pub unsafe fn place(person: *const u8, [x, y, z]: [f32; 3], heading: f32, far: bool) -> bool {
     type Place = unsafe extern "system" fn(*const u8, f32, f32, f32, u32, u8, u8, f32);
-    let mut flags = TURN;
+    let mut flags = TURN | KEEP_TASKS;
     if far {
         flags |= FAR;
-    }
-    if goes_on {
-        flags |= KEEP_TASKS;
     }
     unsafe {
         // Without the lock: what is waited for may need it.
