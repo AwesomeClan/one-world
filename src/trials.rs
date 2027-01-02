@@ -125,6 +125,7 @@ pub unsafe fn order(order: Order) {
             Order::Toast => tell(Visit::Joined, true),
             Order::World(part) => common::turn(part),
             Order::Second => second::turn(),
+            Order::Twin => crate::twin::turn(),
             Order::Log => crate::diary::turn(),
             _ => {}
         }
@@ -361,6 +362,7 @@ pub fn view(menu: &menu::Menu, now: Now, foot: &[String]) -> overlay::View {
             Order::Toggle => Some(now.on),
             Order::World(part) => Some(common::is_on(*part)),
             Order::Second => Some(second::is_on()),
+            Order::Twin => Some(crate::twin::is_on()),
             Order::Log => Some(crate::diary::state() == 1),
             _ => None,
         };

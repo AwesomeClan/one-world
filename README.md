@@ -44,6 +44,16 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.33. Both players should update; 0.17.32 and 0.17.33 do connect to each other, but each
+fix only works on the PC that has it. When both of you are the same character, the guest now
+really becomes the other one in their own game, also while the story still has that one locked.
+It happens by itself once the guest has stood or walked around for a few seconds, and not in a
+car, a cutscene or a mission. When the host changes, the guest changes back. If it fails twice,
+the guest stays who they are and only looks like the other one. The guest can switch it off: F4,
+"Be the other one when we are the same". It needs the host's save, see "Saves" below. On the
+host's screen a guest with a man's body moves again instead of standing stiff, and one crash of
+the guest's game with guns is guarded against. None of it has been tried in the game yet.
+
 New in 0.17.32. **Both players have to update: it does not connect to any older version.** The
 guest sees the host's explosions at their full size; before, they were tiny. A rocket is fired
 once more in the other game, so it should have flame, smoke and sound instead of being a bare
@@ -554,7 +564,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.32`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.33`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.
@@ -578,6 +588,10 @@ The guest plays on the host's newest save, which comes by itself while the
 guest's larp starts. The guest's own saves are kept in `saves-own`, in larp's data
 folder. To get them back, also before removing the mod: add the line `saves own`
 to `one-world-link.txt` and start larp once.
+
+If the guest was made the other character while the story had that one locked, the copy of the
+host's save goes back to how it was before that the next time the guest starts larp. The guest's
+own saves and the host's are not touched by it.
 
 A new key, in PowerShell:
 

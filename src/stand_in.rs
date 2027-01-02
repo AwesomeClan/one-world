@@ -17,6 +17,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 pub enum Make {
     Load(u64),
     Order(u32, u64, [f32; 3]),
+    /// The same for the body we see in place of our own.
+    OrderTwin(u32, u64, [f32; 3]),
     Delete(Handle),
 }
 
@@ -30,6 +32,11 @@ impl Make {
                 Make::Order(number, model, place) => {
                     if !hook::order_person(number, model, place) {
                         crate::say("the game can't make a body for the friend now");
+                    }
+                }
+                Make::OrderTwin(number, model, place) => {
+                    if !hook::order_twin(number, model, place) {
+                        crate::say("the game can't make a twin for us now");
                     }
                 }
                 Make::Delete(body) => hook::delete_person(body),
@@ -65,6 +72,8 @@ impl Orders {
 
 #[derive(Default)]
 pub struct StandIn {
+    /// It is the body we see in place of our own.
+    ours: bool,
     /// The model the body has or is to have.
     model: u64,
     /// Those that did not come: the friend is not shown with them again.
@@ -80,6 +89,27 @@ pub struct StandIn {
 }
 
 impl StandIn {
+    pub fn ours() -> Self {
+        /// The game tells of orders that failed by their number only.
+        const OTHERS: u32 = 1 << 30;
+        Self {
+            ours: true,
+            orders: Orders {
+                last: OTHERS,
+                many: 0,
+            },
+            ..Self::default()
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        if self.ours {
+            "our twin"
+        } else {
+            "the friend's body"
+        }
+    }
+
     /// Whether what we have stays through a frame in which we don't know where
     /// the friend is.
     pub fn waits(&mut self, unsure: bool, now: Instant) -> bool {
@@ -93,6 +123,15 @@ impl StandIn {
     /// Whether the friend can be shown with this model.
     pub fn can_be(&self, model: u64) -> bool {
         model != 0 && !self.never.contains(&model)
+    }
+
+    /// The body that is there is of no use.
+    pub fn refuse(&mut self, why: &str) {
+        let model = self.model;
+        if self.can_be(model) {
+            crate::say(&format!("{} can't be {model:x}: {why}", self.name()));
+            self.never.push(model);
+        }
     }
 
     /// One frame: the body if it is there, and what has to be done. `wanted`:
@@ -113,13 +152,18 @@ impl StandIn {
         }
         if let Some((number, why)) = hook::failed_person().filter(|f| self.orders.has(f.0)) {
             crate::say(&format!(
-                "the friend's body {number} did not come, reason {why}"
+                "{} {number} did not come, reason {why}",
+                self.name()
             ));
         }
-        for (number, handle) in hook::made_people() {
+        let made = match self.ours {
+            true => hook::made_twins(),
+            false => hook::made_people(),
+        };
+        for (number, handle) in made {
             if self.orders.has(number) && wanted.is_some() && self.body.is_none() {
                 self.body = Some(handle);
-                crate::say(&format!("the friend's body {number} is here"));
+                crate::say(&format!("{} {number} is here", self.name()));
                 self.ordered = None;
                 self.tries = 0;
             } else {
@@ -135,7 +179,7 @@ impl StandIn {
                 return (person, work);
             }
             self.body = None;
-            crate::say("the game took the friend's body away");
+            crate::say(&format!("the game took {} away", self.name()));
         }
         // An order would be thrown away behind a loading screen.
         if !hook::waits_for_loading() && self.ordered.is_none_or(|t| t.elapsed() >= LATE) {
@@ -151,7 +195,7 @@ impl StandIn {
                 None
             };
             if let Some(why) = why {
-                crate::say(&format!("the friend's body can't be {model:x}: {why}"));
+                crate::say(&format!("{} can't be {model:x}: {why}", self.name()));
                 if self.can_be(model) {
                     self.never.push(model);
                 }
@@ -164,9 +208,13 @@ impl StandIn {
                 self.ordered = Some(Instant::now());
                 self.tries += 1;
                 crate::say(&format!(
-                    "the friend's body {number} is ordered, model {model:x}"
+                    "{} {number} is ordered, model {model:x}",
+                    self.name()
                 ));
-                work.push(Make::Order(number, model, place));
+                work.push(match self.ours {
+                    true => Make::OrderTwin(number, model, place),
+                    false => Make::Order(number, model, place),
+                });
             } else if model != 0 {
                 self.loads.get_or_insert_with(Instant::now);
                 work.push(Make::Load(model));

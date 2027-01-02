@@ -5,6 +5,10 @@
 //! - `saves-own`: the guest's own. While it is there, `saves` is the host's.
 //! - `saves-new`: a complete set from the host, not in use yet.
 //! - `saves-shared`: the host's set that was in use last.
+//! - `saves-start`: the stories of the host's set as they were when the game
+//!   started last.
+//! - `saves-swapped`: a mark. The guest played a character the story has locked
+//!   (`swap.rs`), so those go back to `saves-start` at the next start.
 
 use std::fs;
 use std::io::{Error, Result};
@@ -149,6 +153,89 @@ fn unpack(mut rest: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     }
     let slots = out.iter().any(|(n, _)| n.contains("/SARC"));
     slots.then_some(out)
+}
+
+/// Every container of the story in there, with its path from `saves`.
+fn stories(saves: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut out = Vec::new();
+    for (title, at) in folders(saves)? {
+        for (profile, at) in folders(&at)? {
+            for (container, at) in folders(&at)? {
+                if wanted(&container) {
+                    out.push((Path::new(&title).join(&profile).join(container), at));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn copy_all(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_all(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+const START: &str = "saves-start";
+const SWAPPED: &str = "saves-swapped";
+
+/// What is saved from now on does not count, see `put_back`.
+pub fn mark(folder: &Path) -> Result<()> {
+    fs::write(folder.join(SWAPPED), b"")
+}
+
+/// The stories of the host's set as they were at the last start, if they were
+/// marked. Only before the game opens its saves. Stopped halfway it begins anew
+/// the next time.
+pub fn put_back(folder: &Path) -> Result<bool> {
+    let [live, own, start, mark] = ["saves", "saves-own", START, SWAPPED].map(|n| folder.join(n));
+    if !mark.exists() {
+        return Ok(false);
+    }
+    let all = if live.exists() && own.exists() && start.exists() {
+        stories(&start)?
+    } else {
+        Vec::new()
+    };
+    if !all.is_empty() {
+        for (_, at) in stories(&live)? {
+            fs::remove_dir_all(at)?;
+        }
+        for (path, at) in &all {
+            copy_all(at, &live.join(path))?;
+        }
+    }
+    fs::remove_file(mark)?;
+    Ok(!all.is_empty())
+}
+
+/// Keeps the stories of the host's set as they are now. False if it is not the
+/// host's set that is in place. Only before the game opens its saves.
+pub fn keep_start(folder: &Path) -> Result<bool> {
+    let [live, own, start, part] =
+        ["saves", "saves-own", START, "saves-start-part"].map(|n| folder.join(n));
+    if !live.exists() || !own.exists() {
+        return Ok(false);
+    }
+    remove(&part)?;
+    let all = stories(&live)?;
+    for (path, at) in &all {
+        copy_all(at, &part.join(path))?;
+    }
+    remove(&start)?;
+    if all.is_empty() {
+        return Ok(false);
+    }
+    fs::rename(part, start)?;
+    Ok(true)
 }
 
 fn remove(at: &Path) -> Result<()> {

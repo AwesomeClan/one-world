@@ -39,8 +39,48 @@ pub struct Layout {
     pub follows: Vec<i16>,
     /// Every bone while the body stands at rest, where known.
     pub rests: Vec<Option<Rest>>,
-    /// The body's bone that all of the face hangs on.
-    pub head: Option<usize>,
+    /// The names of the body's own bones, empty where unknown.
+    pub names: Vec<u32>,
+}
+
+/// Which bone of one body is which of another. The bodies of men and of women
+/// do not have the same number of bones, but the same names for most.
+pub struct Likeness {
+    /// How many bones the other body has.
+    from: usize,
+    /// For each bone of the one: which it is there.
+    to: Vec<Option<usize>>,
+}
+
+impl Likeness {
+    /// How many of the bones both have, of how many.
+    pub fn count(&self) -> (usize, usize) {
+        (self.to.iter().flatten().count(), self.to.len())
+    }
+}
+
+/// How `own` gets the pose of `from`. The face and the hair stay its own, or one
+/// would have the face of the other: what hangs on the head is left out.
+/// `None` when too little is known of them.
+pub fn likeness(own: &Layout, from: &Layout) -> Option<Likeness> {
+    /// Hands and feet, arms and legs, the spine and the neck are more than this.
+    const ENOUGH: usize = 40;
+    let head = own.names.iter().position(|n| *n == HEAD)?;
+    let mut known = HashMap::with_capacity(from.names.len());
+    for (bone, name) in from.names.iter().enumerate().filter(|b| *b.1 != 0) {
+        known.entry(*name).or_insert(bone);
+    }
+    let to: Vec<_> = (own.names.iter().enumerate())
+        .map(|(bone, name)| {
+            let in_face = above(bone, &own.parents, |up| up == head).is_some();
+            known.get(name).copied().filter(|_| !in_face)
+        })
+        .collect();
+    let like = Likeness {
+        from: from.names.len(),
+        to,
+    };
+    (like.to[head].is_some() && like.count().0 >= ENOUGH).then_some(like)
 }
 
 /// The name of that bone, as the game's files have it: `skel_head`.
@@ -223,7 +263,7 @@ impl Skeleton {
                 pieces: Vec::new(),
                 follows,
                 rests: Vec::new(),
-                head: None,
+                names: Vec::new(),
             });
         };
         let mut key = Key {
@@ -298,13 +338,13 @@ impl Skeleton {
         }
         let (body, more) = bones.split_at(self.base_bones);
         let follows = follows(body, more, &parents, self.base_bones);
-        let head = body.iter().position(|b| b.name == HEAD);
+        let names = body.iter().map(|b| b.name).collect();
         Layout {
             parents,
             pieces,
             follows,
             rests: turns,
-            head,
+            names,
         }
     }
 }
@@ -636,29 +676,24 @@ pub fn render_pose(own: &Body, from: &Source) -> Option<Transferred> {
     transfer_with_limit(own, from, true, None)
 }
 
-/// The same when it is the pose of somebody else's body: what hangs on `head`
-/// stays as it is on `own`, or one would have the face of the other.
-pub fn render_guise(own: &Body, from: &Source, head: usize) -> Option<Transferred> {
-    transfer_with_limit(own, from, true, Some(head))
-}
-
-/// Which of the body's bones hang on this one.
-fn hanging_on(own: &Body, bone: usize) -> Vec<bool> {
-    (0..own.base_bones)
-        .map(|b| above(b, own.parents, |up| up == bone).is_some())
-        .collect()
+/// The same when it is the pose of somebody else's body.
+pub fn render_guise(own: &Body, from: &Source, like: &Likeness) -> Option<Transferred> {
+    transfer_with_limit(own, from, true, Some(like))
 }
 
 fn transfer_with_limit(
     own: &Body,
     from: &Source,
     guard_cloth: bool,
-    head: Option<usize>,
+    like: Option<&Likeness>,
 ) -> Option<Transferred> {
-    if own.base_bones != from.base_bones {
+    let fits = match like {
+        Some(like) => (like.to.len(), like.from) == (own.base_bones, from.base_bones),
+        None => own.base_bones == from.base_bones,
+    };
+    if !fits {
         return None;
     }
-    let face = head.map_or_else(Vec::new, |head| hanging_on(own, head));
     let slot = |slots: &[i16], bone: usize, len: usize| {
         slots
             .get(bone)
@@ -680,8 +715,10 @@ fn transfer_with_limit(
     let clothes = same_clothes(own.pieces, &from.pieces);
     let source = |bone: usize| {
         let there = match bone.checked_sub(own.base_bones) {
-            None if face.get(bone) == Some(&true) => return None,
-            None => bone,
+            None => match like {
+                Some(like) => like.to[bone]?,
+                None => bone,
+            },
             Some(more) => from.base_bones + (*clothes.get(more)?)?,
         };
         slot(&from.slots, there, from.pose.len())
@@ -978,6 +1015,16 @@ impl Doors {
             }
         }
         many
+    }
+}
+
+/// All of a body, as it is seen from somewhere else: `place` and `turn` are
+/// where it stands from there.
+pub fn move_all(pose: &mut [Bone], place: [f32; 3], turn: [f32; 4]) {
+    for bone in pose.iter_mut().filter(|b| b.iter().all(|v| v.is_finite())) {
+        let (at, turned) = put_to((place, turn), [bone[4], bone[5], bone[6]], rotation(bone));
+        bone[..4].copy_from_slice(&turned);
+        bone[4..7].copy_from_slice(&at);
     }
 }
 

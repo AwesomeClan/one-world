@@ -11,6 +11,60 @@ pub(super) const TAKE_GUN: usize = 0x4A8_D3D0;
 pub(super) const AMMO: usize = 0x4A8_4F50;
 /// `(who, kind, how many, why)`
 pub(super) const SET_AMMO: usize = 0x4A9_0910;
+/// `fn(gun, which, what, list)`: adds what is fitted to a gun in one place.
+pub(super) const PARTS_ON: usize = 0x109_1720;
+pub(super) const PARTS_ON_BEGIN: usize = 6;
+pub(super) static OWN_PARTS_ON: AtomicUsize = AtomicUsize::new(0);
+/// In that list: how many, and how many fit in.
+const PARTS_COUNT: usize = 0x38;
+const PARTS_MOST: usize = 7;
+/// From where to where the game keeps what its things can do.
+const KNOWS_HOW: std::ops::Range<usize> = 0x5F4_1000..0x67E_2000;
+
+static GONE: AtomicU32 = AtomicU32::new(0);
+
+/// Fitted parts that were gone already when the game wanted to use them, since
+/// the last time.
+pub fn gone_parts() -> u32 {
+    GONE.swap(0, Ordering::Relaxed)
+}
+
+/// In place of `PARTS_ON`. The game's other threads ask for these while a gun is
+/// taken out of the world, and then use one that is gone: that ended the guest's
+/// game on 1 January 2027 (0x46D06E2).
+pub(super) unsafe extern "system" fn parts_on(
+    gun: *const u8,
+    which: u32,
+    what: u32,
+    list: *mut u8,
+) {
+    type Own = unsafe extern "system" fn(*const u8, u32, u32, *mut u8);
+    unsafe {
+        let own = OWN_PARTS_ON.load(Ordering::Acquire);
+        std::mem::transmute::<usize, Own>(own)(gun, which, what, list);
+        let count = list.add(PARTS_COUNT).cast::<i32>();
+        let many = usize::try_from(count.read()).unwrap_or(0);
+        if !(1..=PARTS_MOST).contains(&many) {
+            return;
+        }
+        let parts = list.cast::<*const usize>();
+        let base = BASE.load(Ordering::Acquire);
+        let mut left = 0;
+        for i in 0..many {
+            let part = parts.add(i).read();
+            if !part.is_null() && !KNOWS_HOW.contains(&part.read().wrapping_sub(base)) {
+                continue;
+            }
+            parts.add(left).write(part);
+            left += 1;
+        }
+        if left < many {
+            GONE.fetch_add((many - left) as u32, Ordering::Relaxed);
+            count.write(left as i32);
+        }
+    }
+}
+
 /// Says no when somebody can't own something.
 const NOT_DONE: usize = 0xAB3_CD80;
 

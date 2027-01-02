@@ -564,6 +564,8 @@ const MARK_ID: usize = 0x140;
 const IN_SCENE: usize = 0x3C0_E450;
 const GAME_CAM: usize = 0x3CD_4260;
 const FINAL_PLACE: usize = 0x3CD_2F10;
+/// `fn(thing, how much of it is seen, for this frame only) -> bool`
+const UNSEEN: usize = 0x25F_65E0;
 const FINAL_TURN: usize = 0x3CD_3090;
 const FINAL_WIDE: usize = 0x3CD_2FD0;
 const CAMERA_PLACE: usize = 0x3CD_6540;
@@ -954,7 +956,21 @@ const EVENTS_BLOCKED: usize = 0x4BCA690;
 const DUCKING_NOW: usize = 0x4BD0260;
 const RUNNING_NOW: usize = 0x44C1430;
 const SPRINTING_NOW: usize = 0x44C14B0;
-const EXPECTED: [(usize, &[u8]); 540] = [
+const EXPECTED: [(usize, &[u8]); 542] = [
+    (
+        UNSEEN,
+        &[
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x8b, 0x0d, 0xad, 0x7c, 0x5d,
+            0x08, 0xbf,
+        ],
+    ),
+    (
+        hook_guns::PARTS_ON,
+        &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48,
+            0x85, 0xc9,
+        ],
+    ),
     (
         SEE_CACHED,
         &[
@@ -6819,6 +6835,37 @@ pub unsafe fn object(thing: Handle) -> *const u8 {
     unsafe { game::<unsafe extern "system" fn(*const Handle) -> *const u8>(OBJECT_BY)(&thing) }
 }
 
+/// The game does not show it in this frame. Only the picture changes, and what
+/// it holds is still seen. False when the game has no room for one more.
+///
+/// # Safety
+/// `entity` is a living entity of this frame. See `set_clock`.
+pub unsafe fn unseen(entity: *const u8) -> bool {
+    type Show = unsafe extern "system" fn(*const u8, u32, u8) -> u8;
+    unsafe {
+        let _lock = ScriptLock::take();
+        game::<Show>(UNSEEN)(entity, 0, 1) != 0
+    }
+}
+
+/// Whether it was left out of the last picture.
+///
+/// # Safety
+/// `entity` is a living entity of this frame.
+pub unsafe fn was_unseen(entity: *const u8) -> bool {
+    unsafe { entity.add(0x90).read_volatile() == 0 }
+}
+
+/// Where the picture is taken from.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn eye() -> [f32; 3] {
+    let to = unsafe { call_wide(FINAL_PLACE, &mut [0]) };
+    let [x, y] = [to[0], to[0] >> 32].map(|v| f32::from_bits(v as u32));
+    [x, y, f32::from_bits(to[1] as u32)]
+}
+
 /// # Safety
 /// `entity` is a living entity of this frame.
 pub unsafe fn visible(entity: *const u8) -> bool {
@@ -7722,6 +7769,33 @@ unsafe extern "system" fn model_made(number: *const u32, _: u32, person: *const 
     unsafe { person_is_made(number, person, &MADE_MODELS) }
 }
 
+/// The same for the body that is drawn in place of our own.
+static MADE_TWINS: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
+
+pub fn made_twins() -> Vec<(u32, Handle)> {
+    std::mem::take(&mut *MADE_TWINS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+unsafe extern "system" fn twin_made(number: *const u32, _: u32, person: *const u8) {
+    unsafe {
+        // Before anything else of the mod looks who is there.
+        if !person.is_null()
+            && let Some(number) = number_in_list(person)
+        {
+            leave_out(number);
+        }
+        person_is_made(number, person, &MADE_TWINS);
+    }
+}
+
+/// See `made_twins`.
+///
+/// # Safety
+/// See `effect`.
+pub unsafe fn order_twin(number: u32, model: u64, place: [f32; 3]) -> bool {
+    unsafe { have_person_made(number, model, place, twin_made as *const c_void) }
+}
+
 /// Somebody to look at, see `made_models`.
 ///
 /// # Safety
@@ -7838,6 +7912,14 @@ unsafe fn have_person_made(
     }
 }
 
+/// Who is no person of their own, see `leave_out`. 0 for nobody.
+static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
+
+/// `everyone` does not have this one: it is only how we see ourselves.
+pub fn leave_out(number: u32) {
+    LEFT_OUT.store(number, Ordering::Relaxed);
+}
+
 /// Everyone (3) or every car (2) in the world, with their numbers: which place
 /// in the list, which kind, and how often the place was used.
 ///
@@ -7850,10 +7932,14 @@ pub unsafe fn everyone(kind: usize) -> Vec<(u32, *const u8)> {
             return Vec::new();
         };
         let mut memory = Memory::new();
+        let left_out = LEFT_OUT.load(Ordering::Relaxed);
         (0..list.count)
             .filter_map(|at| {
                 let used = list.used(at)?;
                 let number = at | (kind as u32) << 17 | used << 22;
+                if number == left_out {
+                    return None;
+                }
                 let one = list.first.add(at as usize * list.size);
                 // The game marks a place as used before there is memory for it.
                 (memory.has(one as usize, list.size) && is_intact(one)).then_some((number, one))
@@ -7972,6 +8058,14 @@ unsafe fn read_list(list: *const u8) -> Option<Everything> {
 pub unsafe fn number(entity: *const u8) -> Option<u32> {
     unsafe {
         let _lock = ScriptLock::take();
+        number_in_list(entity)
+    }
+}
+
+/// See `number`. Without the lock: a list stays where it is, and the entity's
+/// own place in it does not change while it lives.
+unsafe fn number_in_list(entity: *const u8) -> Option<u32> {
+    unsafe {
         let kind = entity.add(0x30).read();
         let list = list_of(kind.into()).filter(|_| kind == 2 || kind == 3)?;
         let at = (entity as usize).checked_sub(list.first as usize)? / list.size;
@@ -8023,6 +8117,19 @@ pub unsafe fn skeleton_of(entity: *const u8) -> *const u8 {
     type Find = unsafe extern "system" fn(*const u8) -> *const u8;
     unsafe {
         let _lock = ScriptLock::take();
+        let way = entity.cast::<*const u8>().read().add(SKELETON_OF);
+        way.cast::<Find>().read()(entity)
+    }
+}
+
+/// The same while something is drawn: another thread may wait for us with the
+/// lock in its hands.
+///
+/// # Safety
+/// `entity` is a living entity.
+pub unsafe fn skeleton_drawn(entity: *const u8) -> *const u8 {
+    type Find = unsafe extern "system" fn(*const u8) -> *const u8;
+    unsafe {
         let way = entity.cast::<*const u8>().read().add(SKELETON_OF);
         way.cast::<Find>().read()(entity)
     }
@@ -8459,7 +8566,7 @@ type Fight = (usize, usize, usize, &'static AtomicUsize);
 /// Which function, how much of it moves, what comes in its place, and where
 /// the way to the rest of it is kept.
 /// What `install` writes: four places of 64 bytes, then two for each hook.
-const HOOKS: usize = 83;
+const HOOKS: usize = 84;
 const STUBS: usize = (256 + HOOKS * 128).next_multiple_of(4096);
 
 fn fights() -> [Fight; HOOKS] {
@@ -8866,6 +8973,12 @@ fn fights() -> [Fight; HOOKS] {
             5,
             hook_tiny::hold::<2> as *const () as usize,
             &hook_tiny::OWN_HOLD[2],
+        ),
+        (
+            hook_guns::PARTS_ON,
+            hook_guns::PARTS_ON_BEGIN,
+            hook_guns::parts_on as *const () as usize,
+            &hook_guns::OWN_PARTS_ON,
         ),
     ]
 }

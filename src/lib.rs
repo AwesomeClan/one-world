@@ -64,8 +64,10 @@ pub mod stand_in;
 pub mod store;
 pub mod story;
 pub mod street;
+pub mod swap;
 pub mod talk;
 pub mod trains;
+pub mod twin;
 pub mod typing;
 mod tyres;
 pub mod voices;
@@ -140,6 +142,42 @@ struct Target {
     own: bool,
     /// The body is somebody else's than the pose: it keeps its own face.
     guise: bool,
+}
+
+/// Which bones of a body are which of ours. Worked out anew when one of the two
+/// is another.
+struct Like {
+    own: Arc<skeleton::Layout>,
+    from: Arc<skeleton::Layout>,
+    how: Option<skeleton::Likeness>,
+}
+
+impl Like {
+    /// For a body with this layout and a pose of a body like ours.
+    fn of<'a>(
+        known: &'a mut Option<Like>,
+        whose: &str,
+        own: &Arc<skeleton::Layout>,
+        from: &Arc<skeleton::Layout>,
+    ) -> Option<&'a skeleton::Likeness> {
+        if own.names.is_empty() || from.names.is_empty() {
+            return None;
+        }
+        known.take_if(|l| !Arc::ptr_eq(&l.own, own) || !Arc::ptr_eq(&l.from, from));
+        let new = || {
+            let how = skeleton::likeness(own, from);
+            let (own, from) = (own.clone(), from.clone());
+            say(&format!(
+                "{whose} is not who is played: {} bones for a pose of {}, both have {:?}; \
+                 the face stays its own",
+                own.names.len(),
+                from.names.len(),
+                how.as_ref().map(skeleton::Likeness::count),
+            ));
+            Like { own, from, how }
+        };
+        known.get_or_insert_with(new).how.as_ref()
+    }
 }
 
 /// A pose in place of the game's.
@@ -298,14 +336,28 @@ struct State {
     street_live: bool,
     counts: Counts,
     time: clock::Clock,
+    /// The body that we see in place of ours, and how it was drawn.
+    twin: Option<twin::Drawn>,
+    twin_posed: Option<Posed>,
+    twin_like: Option<Like>,
+    twin_fits: Option<bool>,
+    /// Our own pose in this frame, for that body.
+    mine: Option<Source>,
     /// How the friend's car goes here, for the log.
     glide: clock::Glide,
     asked_switch: Option<Instant>,
     effect: effect::Effect,
+    swap: swap::Swap,
     stand_in: stand_in::StandIn,
     /// Whose body the friend is to show us with, and what that one wears, while
     /// the host is our character.
     guise: Option<(u64, Clothes)>,
+    /// How our own body is made, and how the friend's is like it while they are
+    /// shown with somebody else's.
+    our_layout: Option<Arc<skeleton::Layout>>,
+    like: Option<Like>,
+    /// Since when that body does not take their pose.
+    misfit: Option<Instant>,
     follow: Follow,
     law: law::Law,
     /// The friend has a body of their own, not the other main character's.
@@ -441,6 +493,10 @@ unsafe fn dress(drawable: *const u8) {
     if !player && st.actor == Some(id) {
         return;
     }
+    if let Some(twin) = st.twin_posed.as_ref().filter(|p| p.skeleton == at as usize) {
+        unsafe { skeleton::dress(&skel, &twin.written, &picture) };
+        return;
+    }
     let passer = st.street.get(&id).filter(|_| !player);
     let posed = match passer {
         Some(passer) => &passer.posed,
@@ -466,6 +522,7 @@ unsafe fn look(drawable: *const u8) {
         && st.posed.is_none()
         && st.car_posed.is_none()
         && st.acts_posed.is_none()
+        && st.twin_posed.is_none()
         && st.arms.is_empty()
     {
         return;
@@ -561,13 +618,19 @@ unsafe fn look(drawable: *const u8) {
                 None => unsafe { dressed(&skel, drawable) },
                 Some(_) => unsafe { source_of(&skel) },
             };
+            st.mine = st.twin.is_some().then(|| body.clone());
             st.drawn = Some((place, heading, body));
+            st.our_layout = Some(unsafe { skel.layout() });
         }
         st.player = Some((place, Instant::now()));
         // Someone who became the player keeps the game's pose.
         st.posed.take_if(|p| p.skeleton == at as usize);
         let acts = st.acts.as_ref().filter(|_| on);
         unsafe { pose_as(&skel, at as usize, &mut st.acts_posed, acts) };
+        return;
+    }
+    if let Some(twin) = st.twin.filter(|t| t.id == id) {
+        unsafe { look_twin(st, on, twin, &skel, at as usize, entity) };
         return;
     }
 
@@ -599,7 +662,25 @@ unsafe fn look(drawable: *const u8) {
     }
     let pose = target.filter(|t| !t.led).map(|t| &t.pose);
     let guise = target.is_some_and(|t| t.guise);
-    match unsafe { pose_on(&skel, at as usize, &mut st.posed, pose, guise) } {
+    // Both play the same character, so the pose is of a body like ours.
+    let like = match &st.our_layout {
+        Some(ours) if guise && pose.is_some() => {
+            let layout = unsafe { skel.layout() };
+            Like::of(&mut st.like, "the friend's body", &layout, ours)
+        }
+        _ => None,
+    };
+    let shown = unsafe { pose_on(&skel, at as usize, &mut st.posed, pose, like) };
+    if guise && shown == Some(false) {
+        const MISFITS: Duration = Duration::from_secs(3);
+        if st.misfit.get_or_insert_with(Instant::now).elapsed() >= MISFITS {
+            st.misfit = None;
+            st.stand_in.refuse("it does not take their pose");
+        }
+    } else if shown.is_some() {
+        st.misfit = None;
+    }
+    match shown {
         Some(true) => {
             st.counts.posed += 1;
             st.counts.worn = st.posed.as_ref().map_or((0, 0), |p| (p.worn, p.along));
@@ -607,6 +688,49 @@ unsafe fn look(drawable: *const u8) {
         Some(false) => st.counts.other_body += 1,
         None => {}
     }
+}
+
+/// The body that we see in place of our own, about to be drawn: it has our pose,
+/// and is where we are, also if the game moved us since it was put there.
+///
+/// # Safety
+/// The skeleton and its entity are alive.
+unsafe fn look_twin(
+    st: &mut State,
+    on: bool,
+    twin: twin::Drawn,
+    skel: &Skeleton,
+    at: usize,
+    entity: *const u8,
+) {
+    let me = twin.me as *const u8;
+    if !on || unsafe { person_id(me) } != Some(twin.me_id) {
+        unsafe { pose_as(skel, at, &mut st.twin_posed, None) };
+        return;
+    }
+    let mine = st.mine.take().or_else(|| {
+        // It comes before us in this frame.
+        let own = unsafe { Skeleton::read(hook::skeleton_drawn(me)) }?;
+        st.our_layout = Some(unsafe { own.layout() });
+        Some(unsafe { source_of(&own) })
+    });
+    let Some(mut pose) = mine else { return };
+    // The friend needs it also if the game does not draw who is not seen.
+    let place = unsafe { place_of(me) };
+    st.player = Some((place, Instant::now()));
+    if st.drawn.is_none() {
+        st.drawn = Some((place, unsafe { heading_of(me) }, pose.clone()));
+    }
+    let [here, there] = [entity, me].map(|e| unsafe { hook::matrix(e) });
+    let [here, there] = [here, there].map(|m| (car::place_of(&m), car::turn_of(&m)));
+    let (place, turn) = skeleton::seen_from(here, there.0, there.1);
+    skeleton::move_all(&mut pose.pose, place, turn);
+    let layout = unsafe { skel.layout() };
+    let like = match &st.our_layout {
+        Some(ours) => Like::of(&mut st.twin_like, "our twin", &layout, ours),
+        None => None,
+    };
+    st.twin_fits = unsafe { pose_on(skel, at, &mut st.twin_posed, Some(&pose), like) };
 }
 
 /// # Safety
@@ -687,10 +811,10 @@ unsafe fn pose_as(
     posed: &mut Option<Posed>,
     to: Option<&Source>,
 ) -> Option<bool> {
-    unsafe { pose_on(skel, at, posed, to, false) }
+    unsafe { pose_on(skel, at, posed, to, None) }
 }
 
-/// `guise`: the pose is of another body than this one.
+/// `like`: the pose is of another body than this one.
 ///
 /// # Safety
 /// See `pose_as`.
@@ -699,7 +823,7 @@ unsafe fn pose_on(
     at: usize,
     posed: &mut Option<Posed>,
     to: Option<&Source>,
-    guise: bool,
+    like: Option<&skeleton::Likeness>,
 ) -> Option<bool> {
     let before = posed.take_if(|p| p.skeleton == at);
     if before.is_none() && to.is_none() {
@@ -724,18 +848,8 @@ unsafe fn pose_on(
         rests: &layout.rests,
         moved: hook::hangs(entity),
     };
-    let head = layout.head.filter(|_| guise);
-    if guise {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            say(&format!(
-                "the friend's body is not who they play: it keeps its own face, bone {head:?} of {}",
-                skel.base_bones
-            ));
-        }
-    }
-    let render = |to| match head {
-        Some(head) => skeleton::render_guise(&body, to, head),
+    let render = |to| match like {
+        Some(like) => skeleton::render_guise(&body, to, like),
         None => skeleton::render_pose(&body, to),
     };
     let Some(new) = to.and_then(render) else {
@@ -1026,6 +1140,8 @@ enum Step {
     Tyres(HashMap<usize, tyres::Shown>),
     /// What is the guest's own.
     Me(looks::Now),
+    /// How we see ourselves. `None`: as the game has us.
+    Twin(Option<twin::Now>),
     /// Where the friend's dot on the map is, if they are there.
     Dot(Option<[f32; 3]>),
     /// The marker the friend put on their map.
@@ -1098,6 +1214,7 @@ impl Step {
                 | Step::Things(_)
                 | Step::Dress(..)
                 | Step::Me(_)
+                | Step::Twin(Some(_))
         )
     }
 
@@ -1242,6 +1359,21 @@ impl Step {
                         st.guise = guise;
                     }
                 }
+                Step::Twin(now) => {
+                    let (guise, fits) = {
+                        let mut guard = state();
+                        let st = guard.get_or_insert_default();
+                        (st.guise.clone(), st.twin_fits.take())
+                    };
+                    let (drawn, gone) =
+                        with_twin(|t| (t.step(now, guise.as_ref(), fits), t.is_idle()));
+                    let mut guard = state();
+                    let st = guard.get_or_insert_default();
+                    (st.twin, st.mine) = (drawn, None);
+                    if gone {
+                        (st.twin_posed, st.twin_like) = (None, None);
+                    }
+                }
                 Step::Dot(place) => with_dot(|d| d.show(place)),
                 Step::Marker(place) => with_marker(|d| d.show(place)),
                 Step::Hands(host, me) => with_street(|s| s.note_hands(host, me)),
@@ -1326,6 +1458,12 @@ fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
 }
 
 static STREET: Mutex<Option<Street>> = Mutex::new(None);
+
+fn with_twin<T>(work: impl FnOnce(&mut twin::Twin) -> T) -> T {
+    static TWIN: Mutex<Option<twin::Twin>> = Mutex::new(None);
+    let mut twin = TWIN.lock().unwrap_or_else(PoisonError::into_inner);
+    work(twin.get_or_insert_default())
+}
 
 fn with_me<T>(work: impl FnOnce(&mut looks::Me) -> T) -> T {
     static ME: Mutex<Option<looks::Me>> = Mutex::new(None);
@@ -1632,6 +1770,47 @@ unsafe fn body_of(
     (body, work)
 }
 
+/// The same while the story has them locked. They come to us first.
+///
+/// # Safety
+/// In place of the game's scripts step.
+unsafe fn change_locked(
+    st: &mut State,
+    other: u32,
+    [me, real]: [Option<Someone>; 2],
+    facts: &hook::Facts,
+) -> Option<Step> {
+    if facts.character == 0 {
+        st.swap.is_hopeless();
+        return None;
+    }
+    let both = me.zip(real);
+    match both {
+        Some((me, real)) => {
+            st.no_one = None;
+            if let (false, step) = st.swap.bring(me, real) {
+                return step;
+            }
+        }
+        // If they do not come, the game has to do it alone.
+        None if st.no_one.get_or_insert_with(Instant::now).elapsed() < CHANGING => {
+            return waited(&mut st.asked_body).then_some(Step::Bring(facts.character));
+        }
+        None => st.no_one = None,
+    }
+    if !st.swap.begin(me, facts.played, other) {
+        return None;
+    }
+    if let Some((me, real)) = both
+        && let [from, to] = [me, real].map(|p| unsafe { place_of(p.person) })
+        && unsafe { hook::near_for_effect(from, to) }
+    {
+        st.effect.begin(other, true, Instant::now());
+        return Some(Step::Sweep(me.handle, real.handle));
+    }
+    Some(Step::Switch(other))
+}
+
 /// Makes us the other main character, with the game's own effect.
 ///
 /// # Safety
@@ -1855,6 +2034,9 @@ unsafe fn next_steps() -> Vec<Step> {
         if with_me(|m| m.is_fetching()) {
             unsafe { with_me(|m| m.stop()) };
         }
+        if with_twin(|t| !t.is_idle()) {
+            steps.push(Step::Twin(None));
+        }
         if with_dot(|d| d.is_there()) {
             steps.push(Step::Dot(None));
         }
@@ -1915,7 +2097,7 @@ unsafe fn next_steps() -> Vec<Step> {
         }
         return steps;
     }
-    let facts = unsafe { hook::facts() };
+    let mut facts = unsafe { hook::facts() };
     let me = unsafe { someone(facts.me as *const u8) };
     if let Some(link) = LINK.get() {
         unsafe { keep_time(link, me) };
@@ -1949,6 +2131,51 @@ unsafe fn next_steps() -> Vec<Step> {
     if host {
         let called = CALLED.swap(false, Ordering::Relaxed);
         unsafe { lead(friend.as_mut(), us.as_ref(), me, real, called) };
+    }
+    // The guest can be the other one also while the story has them locked.
+    let locked = !facts.available;
+    let mut swapping = None;
+    if !host {
+        let trip = TRAVEL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let idle = !story && !busy && !trip && !trials::flying() && !scenes::watches();
+        let calm = idle
+            && friend.as_ref().is_some_and(|f| f.shot.is_none())
+            && me.is_some_and(|m| unsafe {
+                !hook::dead(m.person) && hook::seat_of(m.person) < -1 && !hook::in_scene(m.handle)
+            });
+        let now = swap::Now {
+            me,
+            played: facts.played,
+            friend: (friend.as_ref().map(|f| f.character))
+                .filter(|c| hook::other_than(*c).is_some()),
+            locked,
+            calm,
+            body: real.is_some(),
+        };
+        let mut guard = state();
+        let swap = &mut guard.get_or_insert_default().swap;
+        let became = swap.see(&now);
+        facts.available |= match now.friend == Some(facts.played) {
+            true => swap.is_free(),
+            false => swap.is_done() && swap.has_body(),
+        };
+        swapping = swap.wants(&now);
+        drop(guard);
+        if let Some((who, back)) = became {
+            if let Some(to) = back {
+                say("swap: back to where we were");
+                travel(to);
+            }
+            let other = hook::other_than(who).map_or("the other one", name_of);
+            let words = match now.friend == Some(who) {
+                true => format!("You are {} again", name_of(who)),
+                false => format!("Your friend is {other}, so you are {} now", name_of(who)),
+            };
+            unsafe { hook::toast("One World", &words, 8.0) };
+        }
     }
     let (body, work) = unsafe { body_of(friend.as_ref(), &facts, real) };
     steps.extend(work.into_iter().map(Step::Body));
@@ -2306,7 +2533,7 @@ unsafe fn next_steps() -> Vec<Step> {
             (story, "mission"),
             (scenes::watches(), "scene"),
             (st.apart, "friend has a body of their own"),
-            (!facts.available, "other character locked"),
+            (locked, "other character locked"),
         ] {
             if is {
                 st.brief.push_str(&format!("; {what}"));
@@ -2387,7 +2614,7 @@ unsafe fn next_steps() -> Vec<Step> {
 
     let doubled = friend
         .as_ref()
-        .map(|f| f.character == facts.played && !facts.available);
+        .map(|f| f.character == facts.played && locked);
     if let Some(friend) = &friend
         && !HOST.load(Ordering::Relaxed)
     {
@@ -2399,8 +2626,11 @@ unsafe fn next_steps() -> Vec<Step> {
             say("the story does not let you change characters now, you stay who you are");
         }
         st.no_change &= friend.character == facts.played;
+        if let Some(other) = swapping.filter(|_| !st.effect.busy()) {
+            steps.extend(unsafe { change_locked(st, other, [me, real], &facts) });
+        }
         if friend.character == facts.played
-            && facts.available
+            && !locked
             && !st.effect.busy()
             && let Some(other) = hook::other_than(facts.played)
         {
@@ -2489,6 +2719,15 @@ unsafe fn next_steps() -> Vec<Step> {
             doubled,
             busy: story || trip || trials::flying() || scenes::watches(),
         }));
+    }
+    if !host {
+        // Only if we can't really be the other one.
+        let plays = me.filter(|_| hook::other_than(facts.played).is_some() && !swap::is_coming());
+        steps.push(Step::Twin(plays.map(|me| twin::Now {
+            me,
+            own: film || scenes::watches() || unsafe { hook::in_scene(me.handle) },
+            friend: !gone,
+        })));
     }
     match shown {
         Err(why) => st.hidden = why,
@@ -2587,6 +2826,8 @@ pub enum Order {
     World(usize),
     /// Whether the friend is a player for the game.
     Second,
+    /// Whether we see ourselves as the friend does.
+    Twin,
     /// Whether the guest's log goes to the host.
     Log,
     /// To type our name.
@@ -3205,6 +3446,12 @@ fn report(link: &Link, since: Duration) {
             engines.cars
         ));
     }
+    let gone = hook::hook_guns::gone_parts();
+    if gone > 0 {
+        say(&format!(
+            "  parts of guns that were gone already, kept from the game: {gone}"
+        ));
+    }
     let unfit = hook::unfit();
     if unfit > 0 {
         say(&format!(
@@ -3405,11 +3652,38 @@ fn arrange_saves() {
         .ok()
         .and_then(|t| setup::read(&t).ok())
         .is_some_and(|s| !s.host && s.shared_saves);
+    let clean = match saves::put_back(&folder) {
+        Ok(back) => {
+            if back {
+                say("saves: back to before you played the other character");
+            }
+            true
+        }
+        Err(e) => {
+            say(&format!(
+                "saves: what was saved as the other character stays: {e}"
+            ));
+            false
+        }
+    };
     match saves::arrange(&folder, shared) {
         Ok(Some(done)) => say(&format!("saves: {done}")),
         Ok(None) => {}
         Err(e) => say(&format!("saves: left as they are: {e}")),
     }
+    let kept = clean && shared && {
+        saves::keep_start(&folder).unwrap_or_else(|e| {
+            say(&format!("saves: no copy of this start: {e}"));
+            false
+        })
+    };
+    swap::is_safe(kept);
+}
+
+/// What the game saves from now on is not for the next start.
+fn mark_saves() -> std::io::Result<()> {
+    let folder = save_folder().ok_or_else(|| std::io::Error::other("no folder"))?;
+    saves::mark(&folder)
 }
 
 /// Which set of the host's is here already, next to the saves.

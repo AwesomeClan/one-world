@@ -107,6 +107,8 @@ struct Dressed {
 
 #[derive(Default)]
 pub struct Wardrobe {
+    /// It is for the body we see in place of our own.
+    twin: bool,
     mine: Clothes,
     wearer: Option<(u32, Handle)>,
     looked: Option<Instant>,
@@ -123,6 +125,18 @@ pub struct Wardrobe {
 }
 
 impl Wardrobe {
+    pub fn ours() -> Self {
+        Self {
+            twin: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the body wears something of what it is to wear.
+    pub fn is_dressed(&self) -> bool {
+        self.body.as_ref().is_some_and(|b| b.wears.is_some())
+    }
+
     /// Puts something on our own body.
     pub fn put(&mut self, clothes: Clothes) {
         (self.own, self.put_on) = (Some(clothes), None);
@@ -276,7 +290,8 @@ impl Wardrobe {
         match (worn, body) {
             (true, Some(body)) => {
                 crate::say(&format!(
-                    "clothes: the friend wears {} pieces now",
+                    "clothes: {} wears {} pieces now",
+                    if self.twin { "our twin" } else { "the friend" },
                     job.clothes.items.len()
                 ));
                 body.wears = Some(job.clothes);
