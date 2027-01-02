@@ -22,6 +22,13 @@ fn what_is_kept_comes_back_whole_or_not_at_all() {
         Kept {
             wears,
             own,
+            guise: Some((
+                0xFEDC_BA98_7654_3210,
+                Clothes {
+                    items: vec![[3, 4]],
+                    marks: Vec::new(),
+                },
+            )),
             cash: Some(1250),
             arms: Some(Arms {
                 guns: vec![

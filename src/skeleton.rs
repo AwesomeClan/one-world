@@ -39,7 +39,12 @@ pub struct Layout {
     pub follows: Vec<i16>,
     /// Every bone while the body stands at rest, where known.
     pub rests: Vec<Option<Rest>>,
+    /// The body's bone that all of the face hangs on.
+    pub head: Option<usize>,
 }
+
+/// The name of that bone, as the game's files have it: `skel_head`.
+const HEAD: u32 = 0x34C5_3E77;
 
 /// How a bone is turned and where it is while the body stands at rest.
 pub type Rest = ([f32; 4], [f32; 3]);
@@ -218,6 +223,7 @@ impl Skeleton {
                 pieces: Vec::new(),
                 follows,
                 rests: Vec::new(),
+                head: None,
             });
         };
         let mut key = Key {
@@ -292,11 +298,13 @@ impl Skeleton {
         }
         let (body, more) = bones.split_at(self.base_bones);
         let follows = follows(body, more, &parents, self.base_bones);
+        let head = body.iter().position(|b| b.name == HEAD);
         Layout {
             parents,
             pieces,
             follows,
             rests: turns,
+            head,
         }
     }
 }
@@ -621,17 +629,36 @@ pub unsafe fn as_drawn(from: &Skeleton, pose: &mut [Bone], drawn: &Skeleton) {
 
 /// `own` in the pose of `from`, `None` when the bodies do not match.
 pub fn transfer(own: &Body, from: &Source) -> Option<Transferred> {
-    transfer_with_limit(own, from, false)
+    transfer_with_limit(own, from, false, None)
 }
 
 pub fn render_pose(own: &Body, from: &Source) -> Option<Transferred> {
-    transfer_with_limit(own, from, true)
+    transfer_with_limit(own, from, true, None)
 }
 
-fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<Transferred> {
+/// The same when it is the pose of somebody else's body: what hangs on `head`
+/// stays as it is on `own`, or one would have the face of the other.
+pub fn render_guise(own: &Body, from: &Source, head: usize) -> Option<Transferred> {
+    transfer_with_limit(own, from, true, Some(head))
+}
+
+/// Which of the body's bones hang on this one.
+fn hanging_on(own: &Body, bone: usize) -> Vec<bool> {
+    (0..own.base_bones)
+        .map(|b| above(b, own.parents, |up| up == bone).is_some())
+        .collect()
+}
+
+fn transfer_with_limit(
+    own: &Body,
+    from: &Source,
+    guard_cloth: bool,
+    head: Option<usize>,
+) -> Option<Transferred> {
     if own.base_bones != from.base_bones {
         return None;
     }
+    let face = head.map_or_else(Vec::new, |head| hanging_on(own, head));
     let slot = |slots: &[i16], bone: usize, len: usize| {
         slots
             .get(bone)
@@ -653,6 +680,7 @@ fn transfer_with_limit(own: &Body, from: &Source, guard_cloth: bool) -> Option<T
     let clothes = same_clothes(own.pieces, &from.pieces);
     let source = |bone: usize| {
         let there = match bone.checked_sub(own.base_bones) {
+            None if face.get(bone) == Some(&true) => return None,
             None => bone,
             Some(more) => from.base_bones + (*clothes.get(more)?)?,
         };

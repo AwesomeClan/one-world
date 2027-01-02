@@ -1588,6 +1588,15 @@ impl Front {
             && self.is(self.me, attacker)
     }
 
+    /// In the guest's game: whether what an explosion does to them is up to the
+    /// host, who has the real one. Here it is only seen.
+    pub fn only_seen(&self, victim: usize, attacker: u32) -> bool {
+        !self.host
+            && attacker & NONE == NONE
+            && victim != 0
+            && (victim == self.me.0 || victim == self.car.0 || self.lent.contains_key(&victim))
+    }
+
     /// `blast`: something blew up near them just now.
     pub fn judge(&self, victim: usize, attacker: u32, blast: bool) -> Verdict {
         let nobody = attacker & NONE == NONE;

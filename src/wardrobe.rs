@@ -21,6 +21,9 @@ const SETTLES: Duration = Duration::from_millis(1500);
 const SETTLES_SLOWLY: Duration = Duration::from_secs(6);
 const LATELY: Duration = Duration::from_secs(60);
 const OFTEN: usize = 3;
+/// They have worn something else than what is shown for so long: whatever is
+/// newest goes on, also when it still changes.
+const AT_LAST: Duration = Duration::from_secs(10);
 
 /// What the friend wears, once it stays the same: a piece that came and went
 /// every second had all of it put on anew each time.
@@ -28,6 +31,14 @@ const OFTEN: usize = 3;
 pub struct Steady {
     last: Option<(Clothes, Instant)>,
     changes: Vec<Instant>,
+    /// Since when what is shown is not what they wear.
+    wrong: Option<Instant>,
+}
+
+/// Less than half of what is on: most likely somebody who is just changing, and
+/// naked when it goes on.
+fn is_bare(wanted: &Clothes, worn: &Clothes) -> bool {
+    wanted.items.len() * 2 < worn.items.len()
 }
 
 impl Steady {
@@ -54,12 +65,23 @@ impl Steady {
             self.last = Some((wanted.clone(), now));
         }
         let since = self.last.as_ref().map_or(now, |l| l.1);
-        let wait = match (worn, self.changes.len() > OFTEN) {
-            (None, _) => Duration::ZERO,
-            (_, false) => SETTLES,
-            (_, true) => SETTLES_SLOWLY,
+        let Some(worn) = worn else {
+            self.wrong = None;
+            return true;
         };
-        now - since >= wait
+        if worn == wanted {
+            self.wrong = None;
+            return true;
+        }
+        let wrong = now - *self.wrong.get_or_insert(now);
+        if is_bare(wanted, worn) {
+            return now - since >= SETTLES_SLOWLY;
+        }
+        let wait = match self.changes.len() > OFTEN {
+            false => SETTLES,
+            true => SETTLES_SLOWLY,
+        };
+        now - since >= wait || wrong >= AT_LAST
     }
 }
 

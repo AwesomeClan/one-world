@@ -2986,6 +2986,7 @@ fn the_friend_goes_along() {
         car: None,
         seat: None,
         character,
+        guise: 0,
         clock: 13 * 3600,
         body: pose(k),
         parts: None,
@@ -4917,7 +4918,7 @@ fn the_friend_goes_along() {
     still(20);
     assert_eq!(
         std::mem::take(&mut *EXPLODED.lock().unwrap()),
-        [(0, 50.0, 0.0)]
+        [(0, 50.0, 1.0)]
     );
     assert_eq!(OWN_BLASTS.load(SeqCst), 1, "this one is shown");
     assert_eq!(street_events(), []);
@@ -5704,9 +5705,15 @@ fn the_friend_goes_along() {
             put(game as *mut u8, 0x99A_AF70, list);
         }
         let all = grenades.map(|g| [g as u64, 1]);
-        assert_eq!(unsafe { hook::flying(None) }, all);
-        assert_eq!(unsafe { hook::flying(Some(van.entity)) }, all[1..]);
-        assert!(unsafe { hook::flying(Some(me.entity)) }.is_empty());
+        let of = |who: Option<*mut u8>| -> Vec<_> {
+            let all = unsafe { hook::flying() }.into_iter();
+            all.filter(|f| who.is_none_or(|w| f.owner == w.cast_const()))
+                .map(|f| f.thing)
+                .collect()
+        };
+        assert_eq!(of(None), all);
+        assert_eq!(of(Some(van.entity)), all[1..]);
+        assert!(of(Some(me.entity)).is_empty());
         ACTORS.lock().unwrap().clear();
         STARS.lock().unwrap().push((who, 4));
         assert_eq!(unsafe { hook::stars([who, 1]) }, 4);

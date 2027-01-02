@@ -135,6 +135,14 @@ unsafe fn about(name: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether what a weapon of this name fires is a thing that flies.
+///
+/// # Safety
+/// See `set_clock`.
+pub unsafe fn launches(name: u32) -> bool {
+    unsafe { about(name) }.is_some_and(|(fires, _)| FLIES.contains(&fires))
+}
+
 /// Whether it fires a jet.
 ///
 /// # Safety

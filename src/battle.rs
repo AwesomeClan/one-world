@@ -248,6 +248,8 @@ pub struct Battle {
     jets: Vec<(Shot, Instant)>,
     /// Weapons the log knows, and who fired them.
     seen: Vec<(u32, &'static str)>,
+    /// Explosions of the host's that the log has.
+    explosions: u32,
     /// What we bled in our own game just now.
     bled_here: Vec<(u32, Instant)>,
     /// Lines about hits that did not count, in this minute.
@@ -1463,11 +1465,18 @@ impl Battle {
                     self.counts.blasts[IN] += 1;
                     if scene.host {
                         let owner = body.filter(|_| !their.is_null()).map(|b| b.handle);
-                        unsafe { hook::explode(owner, &blast, blast.scale) };
+                        unsafe { hook::explode(owner, &blast) };
                     } else {
                         self.shown.push((Instant::now(), blast.place));
+                        if self.explosions < SORTS as u32 {
+                            self.explosions += 1;
+                            crate::say(&format!(
+                                "explosion: the host's, kind {}, is seen here at its full size {:.2}",
+                                blast.kind, blast.scale
+                            ));
+                        }
                         // The host's game decides what it does.
-                        unsafe { hook::explode(None, &blast, 0.0) };
+                        unsafe { hook::explode(None, &blast) };
                     }
                 }
                 Event::Sit(..) | Event::Go { .. } | Event::Flag(..) if !scene.host => {
@@ -1674,9 +1683,21 @@ impl Battle {
                     self.jets.push((shot, Instant::now()));
                     continue;
                 }
+                let rocket = unsafe { hook::hook_fire::launches(shot.weapon) };
+                if rocket && scene.host && shot.shooter != MINE {
+                    // It would go off here; it is seen as a thing that flies.
+                    continue;
+                }
+                if rocket {
+                    hook::rocket_shown();
+                }
                 let gun = unsafe { muzzle(shooter, shot.from) };
                 self.counts.flashes += u32::from(!gun.is_null());
                 unsafe { hook::fire(shooter, &shot, gun) };
+                if rocket {
+                    let who = unsafe { hook::person(shooter) } as usize;
+                    crate::with_rockets(|r| r.fired(who, shot.weapon));
+                }
             }
         }
         // One of those goes on until the next is here, or it is over.

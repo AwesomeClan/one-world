@@ -140,6 +140,9 @@ pub struct Player {
     pub seat: Option<Seat>,
     /// Who they play, as the game's number for the name.
     pub character: u32,
+    /// Whose body they are shown with, as the game's number for a model, and
+    /// `clothes` are for that one. 0: the body of who they play.
+    pub guise: u64,
     /// The time of day in their game, in seconds.
     pub clock: u32,
     pub body: Source,
@@ -532,6 +535,7 @@ pub fn moment(p: &Player) -> Moment {
         out.push(seat as u8);
     }
     out.extend(p.character.to_le_bytes());
+    out.extend(p.guise.to_le_bytes());
     out.extend(p.clock.to_le_bytes());
     let items = &p.clothes.items[..p.clothes.items.len().min(MOST_WORN)];
     let marks = &p.clothes.marks[..p.clothes.marks.len().min(MOST_MARKS)];
@@ -802,6 +806,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         None
     };
     let character = u32::from_le_bytes(r.take()?);
+    let guise = u64::from_le_bytes(r.take()?);
     let clock = u32::from_le_bytes(r.take()?);
     if clock >= DAY {
         return None;
@@ -912,6 +917,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Player> {
         car,
         seat,
         character,
+        guise,
         clock,
         body,
         parts,

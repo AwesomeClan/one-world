@@ -60,6 +60,7 @@ fn walker(seconds: f64) -> Player {
         car: None,
         seat: None,
         character: 7,
+        guise: 0x1234_5678_9ABC_DEF0,
         clock: 3600,
         body: Source {
             pose,

@@ -44,6 +44,16 @@ copies on one PC: connecting, seeing each other move, clothes, time of day, and 
 people and cars. Not tried there: driving together, weapons, stars and missions. Expect
 crashes, and try it outside a mission first.
 
+New in 0.17.32. **Both players have to update: it does not connect to any older version.** The
+guest sees the host's explosions at their full size; before, they were tiny. A rocket is fired
+once more in the other game, so it should have flame, smoke and sound instead of being a bare
+thing in the air. Your friend should not stand there half dressed for a minute any more after
+changing clothes, and a look from the street that does not fit your body is taken off again.
+When the host plays Lucia while Jason is still locked, the host now sees the guest as Jason, or
+as whoever the guest chose in the F4 menu, and not as a second Lucia. On the guest's own screen
+they stay Lucia. Nobody is picked from the street for the guest any more. None of it has been
+tried in the game yet.
+
 New in 0.17.31. Noclip in the test menu (F4) no longer crashes the game. It did so in 0.17.30 and
 before, and most likely also made the game hang minutes later. Both players should update;
 0.17.30 and 0.17.31 do connect to each other. The host's log now says when somebody with an old
@@ -544,7 +554,7 @@ Give it the link to this page. For the assistant:
   answer. Exit code 0 means installed; 1 means not, and it prints why.
 - If needed, add `-Larp "folder with larp-launcher.exe"`, `-Link "path to
   one-world-link.txt"` or `-Friend "address:port"` of the host.
-- To check: after larp starts, `mods\one-world.log` says `one world 0.17.31`, then
+- To check: after larp starts, `mods\one-world.log` says `one world 0.17.32`, then
   `ready, guest`, and `the friend is there` once both are connected.
 - If Windows asks about the network, the user should allow larp. The host's router has to
   forward the UDP port in the link file; the guest's router needs nothing.

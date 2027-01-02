@@ -46,6 +46,7 @@ pub mod pace;
 pub mod playback;
 pub mod props;
 pub mod riding;
+pub mod rockets;
 pub mod saves;
 pub mod scenes;
 pub mod seal;
@@ -137,6 +138,8 @@ struct Target {
     led: bool,
     /// Made for the friend.
     own: bool,
+    /// The body is somebody else's than the pose: it keeps its own face.
+    guise: bool,
 }
 
 /// A pose in place of the game's.
@@ -300,6 +303,9 @@ struct State {
     asked_switch: Option<Instant>,
     effect: effect::Effect,
     stand_in: stand_in::StandIn,
+    /// Whose body the friend is to show us with, and what that one wears, while
+    /// the host is our character.
+    guise: Option<(u64, Clothes)>,
     follow: Follow,
     law: law::Law,
     /// The friend has a body of their own, not the other main character's.
@@ -592,7 +598,8 @@ unsafe fn look(drawable: *const u8) {
             .add(degrees_apart(turned, unsafe { heading_of(entity) }));
     }
     let pose = target.filter(|t| !t.led).map(|t| &t.pose);
-    match unsafe { pose_as(&skel, at as usize, &mut st.posed, pose) } {
+    let guise = target.is_some_and(|t| t.guise);
+    match unsafe { pose_on(&skel, at as usize, &mut st.posed, pose, guise) } {
         Some(true) => {
             st.counts.posed += 1;
             st.counts.worn = st.posed.as_ref().map_or((0, 0), |p| (p.worn, p.along));
@@ -680,6 +687,20 @@ unsafe fn pose_as(
     posed: &mut Option<Posed>,
     to: Option<&Source>,
 ) -> Option<bool> {
+    unsafe { pose_on(skel, at, posed, to, false) }
+}
+
+/// `guise`: the pose is of another body than this one.
+///
+/// # Safety
+/// See `pose_as`.
+unsafe fn pose_on(
+    skel: &Skeleton,
+    at: usize,
+    posed: &mut Option<Posed>,
+    to: Option<&Source>,
+    guise: bool,
+) -> Option<bool> {
     let before = posed.take_if(|p| p.skeleton == at);
     if before.is_none() && to.is_none() {
         return None;
@@ -703,7 +724,21 @@ unsafe fn pose_as(
         rests: &layout.rests,
         moved: hook::hangs(entity),
     };
-    let Some(new) = to.and_then(|to| skeleton::render_pose(&body, to)) else {
+    let head = layout.head.filter(|_| guise);
+    if guise {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            say(&format!(
+                "the friend's body is not who they play: it keeps its own face, bone {head:?} of {}",
+                skel.base_bones
+            ));
+        }
+    }
+    let render = |to| match head {
+        Some(head) => skeleton::render_guise(&body, to, head),
+        None => skeleton::render_pose(&body, to),
+    };
+    let Some(new) = to.and_then(render) else {
         unsafe { skel.write(&own) };
         hook::hook_shapes::drawn_as(at, None);
         return to.map(|_| false);
@@ -1187,7 +1222,25 @@ impl Step {
                 }
                 Step::Me(now) => {
                     let mut wardrobe = WARDROBE.lock().unwrap_or_else(PoisonError::into_inner);
-                    with_me(|m| m.step(now, wardrobe.get_or_insert_default()));
+                    let guise = with_me(|m| {
+                        m.step(now, wardrobe.get_or_insert_default());
+                        // After a respawn it takes some seconds to be sure: who
+                        // we were for the friend stays until then.
+                        (m.is_other() || now.doubled == Some(false)).then(|| m.guise(now.character))
+                    });
+                    drop(wardrobe);
+                    let mut guard = state();
+                    let st = guard.get_or_insert_default();
+                    if let Some(guise) = guise.filter(|g| *g != st.guise) {
+                        say(&match &guise {
+                            Some((model, on)) => format!(
+                                "me: the friend sees us as {model:x} with {} pieces on",
+                                on.items.len()
+                            ),
+                            None => "me: the friend sees us as who we play".into(),
+                        });
+                        st.guise = guise;
+                    }
                 }
                 Step::Dot(place) => with_dot(|d| d.show(place)),
                 Step::Marker(place) => with_marker(|d| d.show(place)),
@@ -1257,6 +1310,12 @@ fn picked(id: u32) {
 /// The friend picked up what we had lying around.
 fn item_gone(id: u32) {
     with_props(|p| unsafe { p.gone(id) });
+}
+
+fn with_rockets<T>(act: impl FnOnce(&mut rockets::Rockets) -> T) -> T {
+    static ROCKETS: Mutex<Option<rockets::Rockets>> = Mutex::new(None);
+    let mut rockets = ROCKETS.lock().unwrap_or_else(PoisonError::into_inner);
+    act(rockets.get_or_insert_default())
 }
 
 fn with_props<T>(act: impl FnOnce(&mut props::Props) -> T) -> T {
@@ -1551,7 +1610,13 @@ unsafe fn body_of(
     }
     let wanted = friend
         .filter(|f| st.apart && here.is_some_and(|h| flat(f.place, h) <= IN_SIGHT))
-        .map(|f| (f.character, f.place));
+        .map(|f| {
+            let model = match st.stand_in.can_be(f.guise) {
+                true => f.guise,
+                false => unsafe { hook::model_of(f.character) },
+            };
+            (model, f.place)
+        });
     let unsure = st.apart && (friend.is_none() || here.is_none());
     if st.stand_in.waits(unsure, Instant::now()) {
         return (None, Vec::new());
@@ -1927,8 +1992,8 @@ unsafe fn next_steps() -> Vec<Step> {
     };
     // What the host's people throw is the host's too.
     props.extend(match me {
-        Some(_) if host => unsafe { hook::flying(None) },
-        Some(me) => unsafe { hook::flying(Some(me.person)) },
+        Some(_) if host => with_rockets(|r| unsafe { r.step(None) }),
+        Some(me) => with_rockets(|r| unsafe { r.step(Some(me.person)) }),
         None => Vec::new(),
     });
     let sticks = unsafe { sticks_to(&props) };
@@ -2178,12 +2243,16 @@ unsafe fn next_steps() -> Vec<Step> {
             aim: cars.aim,
             seat: st.seat.filter(|_| !cars.climbs),
             character: st.played,
+            guise: st.guise.as_ref().map_or(0, |g| g.0),
             clock: st.clock,
             body,
             parts: st.parts.clone().filter(|_| st.car.is_some()),
             slips: unsafe { hook::slips(st.ours as *const u8) },
             motor,
-            clothes: st.clothes.clone(),
+            clothes: match &st.guise {
+                Some(guise) => guise.1.clone(),
+                None => st.clothes.clone(),
+            },
             things,
             world,
             shot,
@@ -2346,6 +2415,7 @@ unsafe fn next_steps() -> Vec<Step> {
     // They keep their clothes in a scene.
     let acting = actor.zip(friend.as_ref().map(|f| f.clothes.clone()));
     let gone = friend.is_none();
+    let from = friend.as_ref().map(|f| f.place);
     let shown = match (friend, here) {
         (None, _) => Err("nothing comes from the friend"),
         (_, None) => Err("you are not in the world"),
@@ -2386,12 +2456,26 @@ unsafe fn next_steps() -> Vec<Step> {
     // Also those of a friend who is not shown: a dropped thing stays.
     // One of ours goes with them wherever they carry it.
     let near = |t: &&Thing| t.yours || here.is_some_and(|h| flat(t.place, h) <= IN_SIGHT);
-    let things = theirs.iter().chain(&guns).filter(near).copied().collect();
+    let things = with_rockets(|r| {
+        let all = theirs.iter().chain(&guns).filter(near);
+        all.filter(|t| t.yours || !r.hides(t.model, t.place, from))
+            .copied()
+            .collect()
+    });
     steps.push(Step::Things(things));
     let dressed = shown
         .as_ref()
         .ok()
-        .map(|(friend, body)| (*body, st.apart, friend.clothes.clone()))
+        .map(|(friend, body)| {
+            let on = match friend.guise {
+                0 => friend.clothes.clone(),
+                guise if st.apart && st.stand_in.can_be(guise) => friend.clothes.clone(),
+                // Those are for somebody else's body. This one is as ours is.
+                _ if st.apart && friend.character == facts.played => st.clothes.clone(),
+                _ => Clothes::default(),
+            };
+            (*body, st.apart, on)
+        })
         .or(acting.map(|(body, clothes)| (body, false, clothes)));
     steps.push(Step::Dress(me, dressed));
     if let Some(me) = me.filter(|_| !host && hook::other_than(facts.played).is_some()) {
@@ -2448,6 +2532,7 @@ unsafe fn next_steps() -> Vec<Step> {
                 still,
                 led: cars.led || held,
                 own: st.apart,
+                guise: st.apart && st.stand_in.can_be(friend.guise),
             });
         }
     }

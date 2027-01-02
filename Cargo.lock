@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "one-world"
-version = "0.17.31"
+version = "0.17.32"

@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 /// A body that was ordered and did not come.
 const LATE: Duration = Duration::from_secs(10);
+/// So often one is ordered before it is somebody else's turn.
+const TRIES: u8 = 2;
+/// And so long its model may take to load.
+const LOADS: Duration = Duration::from_secs(20);
 /// How long a body waits while nothing comes from the friend: a new one can
 /// take longer than the game hung.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -61,8 +65,13 @@ impl Orders {
 
 #[derive(Default)]
 pub struct StandIn {
-    /// Whose looks the body has.
-    character: u32,
+    /// The model the body has or is to have.
+    model: u64,
+    /// Those that did not come: the friend is not shown with them again.
+    never: Vec<u64>,
+    tries: u8,
+    /// Since when the model loads.
+    loads: Option<Instant>,
     body: Option<Handle>,
     ordered: Option<Instant>,
     orders: Orders,
@@ -81,17 +90,24 @@ impl StandIn {
         now - *self.unsure.get_or_insert(now) < PATIENCE
     }
 
-    /// One frame: the body if it is there, and what has to be done.
+    /// Whether the friend can be shown with this model.
+    pub fn can_be(&self, model: u64) -> bool {
+        model != 0 && !self.never.contains(&model)
+    }
+
+    /// One frame: the body if it is there, and what has to be done. `wanted`:
+    /// which model, and where.
     ///
     /// # Safety
     /// In place of the game's scripts step.
-    pub unsafe fn step(&mut self, wanted: Option<(u32, [f32; 3])>) -> (*const u8, Vec<Make>) {
+    pub unsafe fn step(&mut self, wanted: Option<(u64, [f32; 3])>) -> (*const u8, Vec<Make>) {
         let mut work = Vec::new();
-        let character = wanted.map_or(0, |w| w.0);
-        if character != self.character {
+        let model = wanted.map_or(0, |w| w.0);
+        if model != self.model {
             work.extend(self.body.take().map(Make::Delete));
-            self.character = character;
+            self.model = model;
             self.ordered = None;
+            (self.tries, self.loads) = (0, None);
             // What is still on its way is not for us any more.
             self.orders.forget();
         }
@@ -105,6 +121,7 @@ impl StandIn {
                 self.body = Some(handle);
                 crate::say(&format!("the friend's body {number} is here"));
                 self.ordered = None;
+                self.tries = 0;
             } else {
                 work.push(Make::Delete(handle));
             }
@@ -122,13 +139,36 @@ impl StandIn {
         }
         // An order would be thrown away behind a loading screen.
         if !hook::waits_for_loading() && self.ordered.is_none_or(|t| t.elapsed() >= LATE) {
-            let model = unsafe { hook::model_of(character) };
-            if model != 0 && unsafe { hook::model_loaded(model) } {
+            let loaded = model != 0 && unsafe { hook::model_loaded(model) };
+            // What it is for the game knows only once it is there.
+            let why = if self.tries >= TRIES {
+                Some("it did not come")
+            } else if loaded && !unsafe { hook::for_people(model) } {
+                Some("it is no model for people")
+            } else if !loaded && self.loads.is_some_and(|t| t.elapsed() >= LOADS) {
+                Some("it does not load")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                crate::say(&format!("the friend's body can't be {model:x}: {why}"));
+                if self.can_be(model) {
+                    self.never.push(model);
+                }
+                (self.tries, self.loads) = (0, None);
+                return (std::ptr::null(), work);
+            }
+            if loaded {
+                self.loads = None;
                 let number = self.orders.another();
                 self.ordered = Some(Instant::now());
-                crate::say(&format!("the friend's body {number} is ordered"));
+                self.tries += 1;
+                crate::say(&format!(
+                    "the friend's body {number} is ordered, model {model:x}"
+                ));
                 work.push(Make::Order(number, model, place));
             } else if model != 0 {
+                self.loads.get_or_insert_with(Instant::now);
                 work.push(Make::Load(model));
             }
         }

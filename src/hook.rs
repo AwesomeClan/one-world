@@ -902,6 +902,8 @@ const NO_TRAINS: usize = 0x8FE_C900;
 const FLYING: usize = 0x99A_AF70;
 const FLYING_THING: usize = 8;
 const FLYING_OWNER: usize = 0x2C;
+/// Written where it is set up (0x3B01160).
+const FLYING_WEAPON: usize = 0x168;
 /// The lamps of a car: which groups there are, which of them are on, and what
 /// the siren does.
 const LAMPS_OF: usize = 0x4E9_DBE0;
@@ -7756,6 +7758,20 @@ pub unsafe fn order_person(number: u32, model: u64, place: [f32; 3]) -> bool {
     unsafe { have_person_made(number, model, place, person_made as *const c_void) }
 }
 
+/// Whether this model is one for people. It has to be loaded.
+///
+/// # Safety
+/// See `effect`.
+pub unsafe fn for_people(model: u64) -> bool {
+    type Info = unsafe extern "system" fn(u64, *mut u32, u32) -> *const u8;
+    let mut index = [0xFFFFu32, 0];
+    unsafe {
+        let _lock = ScriptLock::take();
+        let info = game::<Info>(MODEL_INFO)(model, index.as_mut_ptr(), 0);
+        !info.is_null() && info.add(0x99).read() & 7 == 6
+    }
+}
+
 /// The same for the street, see `made_street_people`.
 ///
 /// # Safety
@@ -9372,6 +9388,10 @@ struct Caught {
     blasts: Vec<CaughtBlast>,
     /// Explosions of the last second.
     fresh: Vec<(Instant, [f32; 3])>,
+    /// Those of them in the guest's game that the host told about.
+    seen: Vec<(Instant, [f32; 3])>,
+    /// When a rocket of the friend's was last fired here once more.
+    rocket: Option<Instant>,
     /// Hits that count neither here nor there, for the log.
     refused: Vec<Refused>,
 }
@@ -9440,7 +9460,9 @@ pub fn set_front(front: Option<Front>) {
             (c.hits, c.shots, c.blasts) = Default::default();
         }
         c.front = front;
-        c.fresh.retain(|f| f.0.elapsed() < Duration::from_secs(1));
+        for all in [&mut c.fresh, &mut c.seen] {
+            all.retain(|f| f.0.elapsed() < Duration::from_secs(1));
+        }
     });
 }
 
@@ -10169,18 +10191,26 @@ unsafe fn judged(sum: *const u8, victim: *const u8) -> bool {
     let mut between = false;
     let verdict = caught(|c| {
         let front = c.front.as_ref()?;
-        let blown = !c.fresh.is_empty() && {
-            let at = car::place_of(&unsafe { matrix(victim) });
-            let new = |t: Instant| t.elapsed() < Duration::from_secs(1);
-            c.fresh
-                .iter()
-                .any(|f| new(f.0) && apart(f.1, at) < BLAST_REACH)
+        let near = |all: &[(Instant, [f32; 3])]| {
+            !all.is_empty() && {
+                let at = car::place_of(&unsafe { matrix(victim) });
+                let new = |t: Instant| t.elapsed() < Duration::from_secs(1);
+                all.iter().any(|f| new(f.0) && apart(f.1, at) < BLAST_REACH)
+            }
         };
+        let blown = near(&c.fresh);
         between = front.between_us(victim as usize, attacker);
         // Gas and fire go on for long after what brought them blew up.
         let weapon = unsafe { sum.add(0x7C).cast::<u32>().read() };
         let friend = victim as usize == front.friend.0;
         let lasts = || front.host && unsafe { hook_fire::lasts(weapon, friend) };
+        // The host tells what these did, as large as they look here. Fire is
+        // not told: it burns in both games.
+        if front.only_seen(victim as usize, attacker)
+            && (near(&c.seen) || unsafe { hook_fire::lasts(weapon, true) })
+        {
+            return Some(Verdict::Refuse);
+        }
         Some(front.judge(victim as usize, attacker, blown || lasts()))
     });
     if verdict == Some(Verdict::Refuse) && !between {
@@ -10362,6 +10392,19 @@ unsafe extern "system" fn blast(what: *const u8, how: u8, kind: u32) -> u64 {
             let Some(front) = &c.front else {
                 return false;
             };
+            // The friend's rocket is only seen here: where it really went off
+            // comes as a message.
+            let owner = now.owner;
+            if ours == Own::No
+                && owner != 0
+                && owner == front.friend.0
+                && c.rocket.is_some_and(|t| t.elapsed() < ROCKET_FLIES)
+            {
+                return true;
+            }
+            if !front.host && ours == Own::Told {
+                c.seen.push((Instant::now(), now.blast.place));
+            }
             // The guest's game makes none of its own while the host's counts.
             let refused = !front.host && front.live && ours == Own::No;
             // The host's come back to the guest, also those they asked for.
@@ -10398,13 +10441,31 @@ pub unsafe fn hurt(victim: *const u8, attacker: *const u8, hit: &Hit) {
     }
 }
 
-/// An explosion the other side told about. Without a `scale` it only shows.
+/// The longest a rocket is on its way.
+const ROCKET_FLIES: Duration = Duration::from_secs(20);
+
+/// A rocket of the friend's was fired here once more: it must not go off.
+pub fn rocket_shown() {
+    caught(|c| c.rocket = Some(Instant::now()));
+}
+
+/// Something of ours that flies, told like a shot.
+pub fn rocket_fired(shot: CaughtShot) {
+    caught(|c| {
+        if c.front.is_some() && c.shots.len() < MOST_CAUGHT {
+            c.shots.push(shot);
+        }
+    });
+}
+
+/// An explosion the other side told about, as large as it was there. What it
+/// does to people in the guest's game is refused, see `Front::only_seen`.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn explode(owner: Option<Handle>, b: &Blast, scale: f32) {
+pub unsafe fn explode(owner: Option<Handle>, b: &Blast) {
     let [x, y, z] = b.place.map(|v| u64::from(v.to_bits()));
-    let (xy, scale) = (x | y << 32, u64::from(scale.to_bits()));
+    let (xy, scale) = (x | y << 32, u64::from(b.scale.to_bits()));
     let (kind, shake) = (b.kind as u64, u64::from(b.shake.to_bits()));
     let (heard, unseen) = (b.heard.into(), b.unseen.into());
     by_us(Own::Told, || unsafe {
@@ -13580,13 +13641,25 @@ pub unsafe fn set_dark(on: bool) {
     }
 }
 
-/// Grenades, rockets and the like that are under way, of everybody or of one.
+/// A grenade, a rocket or the like that is under way.
+#[derive(Clone, Copy)]
+pub struct Flier {
+    pub thing: Handle,
+    pub model: u64,
+    /// Whoever fired or threw it, null when they are gone.
+    pub owner: *const u8,
+    /// The name of the weapon it came from.
+    pub weapon: u32,
+    pub place: [f32; 3],
+}
+
+/// All of them.
 ///
 /// # Safety
 /// See `set_clock`.
-pub unsafe fn flying(of: Option<*const u8>) -> Vec<Handle> {
+pub unsafe fn flying() -> Vec<Flier> {
     const MOST_FLYING: usize = 16;
-    let things: Vec<*const u8> = unsafe {
+    let things: Vec<(*const u8, *const u8, u32)> = unsafe {
         let _lock = ScriptLock::take();
         let at = (BASE.load(Ordering::Acquire) + FLYING) as *const *const u8;
         let Some(list) = read_list(at.read()) else {
@@ -13595,18 +13668,30 @@ pub unsafe fn flying(of: Option<*const u8>) -> Vec<Handle> {
         (0..list.count)
             .filter(|at| list.used(*at).is_some())
             .map(|at| list.first.add(at as usize * list.size))
-            .filter(|one| {
-                let owner = one.add(FLYING_OWNER).cast::<u32>().read();
-                of.is_none_or(|of| by_number(owner) == of)
+            .map(|one| {
+                let number = |at: usize| one.add(at).cast::<u32>().read();
+                (
+                    // The lowest bits of it mean something else.
+                    (one.add(FLYING_THING).cast::<usize>().read() & !15) as *const u8,
+                    by_number(number(FLYING_OWNER)),
+                    number(FLYING_WEAPON),
+                )
             })
-            // The lowest bits of it mean something else.
-            .map(|one| (one.add(FLYING_THING).cast::<usize>().read() & !15) as *const u8)
-            .filter(|thing| !thing.is_null())
+            .filter(|one| !one.0.is_null())
             .take(MOST_FLYING)
             .collect()
     };
-    let all = things.into_iter().map(|thing| unsafe { handle(thing) });
-    all.filter(|h| h[0] != 0).collect()
+    let all = things.into_iter().map(|(thing, owner, weapon)| unsafe {
+        let handle = handle(thing);
+        Flier {
+            thing: handle,
+            model: model(handle),
+            owner,
+            weapon,
+            place: car::place_of(&matrix(thing)),
+        }
+    });
+    all.filter(|f| f.thing[0] != 0).collect()
 }
 
 unsafe fn lamps_of(vehicle: *const u8) -> *mut u8 {

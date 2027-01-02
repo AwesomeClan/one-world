@@ -27,6 +27,7 @@ fn friend(x: f32) -> Player {
         car: None,
         seat: None,
         character: 2,
+        guise: 0,
         clock: 0,
         body: Source {
             pose: Vec::new(),
